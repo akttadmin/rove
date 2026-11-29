@@ -181,21 +181,212 @@ pub struct StreamingEvidence {
     pub spawn_region_received: bool,
 }
 
-const REQUEST_CHARACTER: [u8; 2] = [131, 49];
+const REQUEST_CHARACTER: [u8; 2] = [131, 8];
+const DELETE_PURE_OBJECT: [u8; 2] = [131, 12];
+const CFRAME_ACK: [u8; 2] = [131, 10];
+const INSTANCE_REMOVAL_GC: [u8; 2] = [131, 15];
+const STREAM_PREFETCH_REQUEST: [u8; 2] = [131, 25];
+const REPLICATION_FOCUS: [u8; 2] = [131, 26];
+const STREAM_CAPACITY_UPDATE: [u8; 2] = [131, 28];
+const REMOVE_REPLICATION_FOCUS: [u8; 2] = [131, 36];
+const REMOVE_FOCUS_FRUSTUM: [u8; 2] = [131, 40];
+const REGION_TERRAIN_LOD_REMOVAL: [u8; 2] = [131, 43];
 
-/// Ask the server to spawn our character (needed on streaming places that
-/// otherwise wait forever for this request).
+fn encode_varuint32(mut value: u32, out: &mut Vec<u8>) {
+    while value > 0x7f {
+        out.push(((value as u8) & 0x7f) | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
+}
+
+fn encode_zigzag32(value: i32, out: &mut Vec<u8>) {
+    let encoded = ((value << 1) ^ (value >> 31)) as u32;
+    encode_varuint32(encoded, out);
+}
+
+fn encode_stream_region_id(cell: [i32; 3], out: &mut Vec<u8>) {
+    if cell
+        .iter()
+        .all(|&v| (i32::from(i8::MIN)..=i32::from(i8::MAX)).contains(&v))
+    {
+        out.push(0);
+        for v in cell {
+            out.push(v as i8 as u8);
+        }
+    } else {
+        out.push(1);
+        for v in cell {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+}
+
+/// Ask the server to spawn our character (`RequestCharacterItem`, opcode `8`).
 pub fn request_character(player: Guid) -> Result<Vec<u8>, WireError> {
-    let mut packet = Vec::with_capacity(18);
+    request_character_with_options(player, 0, "")
+}
+
+/// Encode `RequestCharacterItem` (`[131, 8, u32 spawn_flags, u32_str avatar_token, Guid, 0]`).
+pub fn request_character_with_options(
+    player: Guid,
+    spawn_flags: u32,
+    avatar_token: &str,
+) -> Result<Vec<u8>, WireError> {
+    if avatar_token.len() > 65_536 {
+        return Err(WireError::new("RequestCharacter avatar token exceeds limit"));
+    }
+    let player_guid = guid(Some(player))?;
+    let mut packet = Vec::with_capacity(11 + avatar_token.len() + player_guid.len());
     packet.extend_from_slice(&REQUEST_CHARACTER);
-    packet.extend_from_slice(&guid(Some(player))?);
+    packet.extend_from_slice(&spawn_flags.to_le_bytes());
+    packet.extend_from_slice(&(avatar_token.len() as u32).to_le_bytes());
+    packet.extend_from_slice(avatar_token.as_bytes());
+    packet.extend_from_slice(&player_guid);
+    packet.push(0);
     Ok(packet)
 }
 
-const REPLICATION_FOCUS: [u8; 2] = [131, 26];
+/// Encode `DeletePureObjectItem` (`[131, 12, Guid, varuint32 token, 0]`).
+pub fn delete_pure_object(target: Guid, token: u32) -> Result<Vec<u8>, WireError> {
+    let target_guid = guid(Some(target))?;
+    let mut packet = Vec::with_capacity(8 + target_guid.len());
+    packet.extend_from_slice(&DELETE_PURE_OBJECT);
+    packet.extend_from_slice(&target_guid);
+    encode_varuint32(token, &mut packet);
+    packet.push(0);
+    Ok(packet)
+}
+
+/// Encode `CFrameAckItem` (`[131, 10, Guid, u16 prop_id, bool has_ver (+ zigzag32), i32 ack_step, 0]`).
+pub fn cframe_ack(
+    instance: Guid,
+    property_id: u16,
+    version: Option<i32>,
+    ack_step: i32,
+) -> Result<Vec<u8>, WireError> {
+    let inst_guid = guid(Some(instance))?;
+    let mut packet = Vec::with_capacity(15 + inst_guid.len());
+    packet.extend_from_slice(&CFRAME_ACK);
+    packet.extend_from_slice(&inst_guid);
+    packet.extend_from_slice(&property_id.to_le_bytes());
+    if let Some(ver) = version {
+        packet.push(1);
+        encode_zigzag32(ver, &mut packet);
+    } else {
+        packet.push(0);
+    }
+    packet.extend_from_slice(&ack_step.to_le_bytes());
+    packet.push(0);
+    Ok(packet)
+}
+
+/// Encode `GCJob::InstanceRemovalItem` (`[131, 15, Guid, 0]`).
+pub fn instance_removal_gc(instance: Guid) -> Result<Vec<u8>, WireError> {
+    let inst_guid = guid(Some(instance))?;
+    let mut packet = Vec::with_capacity(3 + inst_guid.len());
+    packet.extend_from_slice(&INSTANCE_REMOVAL_GC);
+    packet.extend_from_slice(&inst_guid);
+    packet.push(0);
+    Ok(packet)
+}
+
+/// Encode `ClientStreamCapacityUpdateItem` (`[131, 28, u8 flags, i32 memory_level, u16 max_regions, 0]`).
+pub fn client_stream_capacity_update(
+    quota_flags: u8,
+    memory_level: i32,
+    max_regions: u16,
+) -> Vec<u8> {
+    let mut packet = Vec::with_capacity(10);
+    packet.extend_from_slice(&STREAM_CAPACITY_UPDATE);
+    packet.push(quota_flags);
+    packet.extend_from_slice(&memory_level.to_le_bytes());
+    packet.extend_from_slice(&max_regions.to_le_bytes());
+    packet.push(0);
+    packet
+}
+
+/// Encode `GCJob::RegionTerrainLodRemovalItem` (`[131, 43, StreamRegion::Id, u8 lod_level, 0]`).
+pub fn region_terrain_lod_removal(region_cell: [i32; 3], lod_level: u8) -> Vec<u8> {
+    let mut packet = Vec::with_capacity(17);
+    packet.extend_from_slice(&REGION_TERRAIN_LOD_REMOVAL);
+    encode_stream_region_id(region_cell, &mut packet);
+    packet.push(lod_level);
+    packet.push(0);
+    packet
+}
+
+/// Encode a `RequestStreamAroundAsync` stream-prefetch packet (`[131, 25, 3xf32, f64, i32, 0]`).
+pub fn stream_prefetch_request(
+    center: [f32; 3],
+    radius: f64,
+    timeout: f32,
+) -> Result<Vec<u8>, WireError> {
+    if !center.iter().all(|v| v.is_finite()) || !radius.is_finite() || !timeout.is_finite() {
+        return Err(WireError::new("Non-finite stream prefetch request"));
+    }
+    let rounded = f64::from(timeout).round();
+    if !(f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&rounded) {
+        return Err(WireError::new("Stream prefetch timeout outside int32 range"));
+    }
+    let mut packet = Vec::with_capacity(27);
+    packet.extend_from_slice(&STREAM_PREFETCH_REQUEST);
+    for value in center {
+        packet.extend_from_slice(&value.to_le_bytes());
+    }
+    packet.extend_from_slice(&radius.to_le_bytes());
+    packet.extend_from_slice(&(rounded as i32).to_le_bytes());
+    packet.push(0);
+    Ok(packet)
+}
+
+/// Encode a replication-focus removal packet (`[131, 36, id_le_bytes, 0]`).
+pub fn remove_replication_focus(id: u32) -> Vec<u8> {
+    let mut packet = Vec::with_capacity(7);
+    packet.extend_from_slice(&REMOVE_REPLICATION_FOCUS);
+    packet.extend_from_slice(&id.to_le_bytes());
+    packet.push(0);
+    packet
+}
+
+/// Encode a focus-frustum removal packet (`[131, 40, id_le_bytes, 0]`).
+pub fn remove_focus_frustum(id: u32) -> Vec<u8> {
+    let mut packet = Vec::with_capacity(7);
+    packet.extend_from_slice(&REMOVE_FOCUS_FRUSTUM);
+    packet.extend_from_slice(&id.to_le_bytes());
+    packet.push(0);
+    packet
+}
+
+/// Encode one `StreamReplicationFocusItem` (`[131, 26, u32 id, StreamRegion::Id, i32 max_radius, f32 opt_radius, bool, bool, u32 step_id, 0]`).
+pub fn replication_focus_region(
+    id: u32,
+    region_cell: [i32; 3],
+    max_radius: i32,
+    opportunistic_radius: Option<f32>,
+    flags: [bool; 2],
+    step_id: u32,
+) -> Result<Vec<u8>, WireError> {
+    let opt = opportunistic_radius.unwrap_or(-1.0);
+    if !opt.is_finite() {
+        return Err(WireError::new("Non-finite replication focus"));
+    }
+    let mut packet = Vec::with_capacity(34);
+    packet.extend_from_slice(&REPLICATION_FOCUS);
+    packet.extend_from_slice(&id.to_le_bytes());
+    encode_stream_region_id(region_cell, &mut packet);
+    packet.extend_from_slice(&max_radius.to_le_bytes());
+    packet.extend_from_slice(&opt.to_le_bytes());
+    packet.push(u8::from(flags[0]));
+    packet.push(u8::from(flags[1]));
+    packet.extend_from_slice(&step_id.to_le_bytes());
+    packet.push(0);
+    Ok(packet)
+}
 
 /// Encode one replication-focus update telling the streamer where to send
-/// terrain and instances. `id` cycles per update (server echoes it back).
+/// terrain and instances, converting world-space `center` studs (`64`-stud grid)
+/// and `radius` into `StreamRegion::Id` + `i32` max radius.
 pub fn replication_focus(
     id: u32,
     center: [f32; 3],
@@ -205,18 +396,19 @@ pub fn replication_focus(
     if !center.iter().all(|v| v.is_finite()) || !radius.is_finite() {
         return Err(WireError::new("Non-finite replication focus"));
     }
-    let mut packet = Vec::with_capacity(32);
-    packet.extend_from_slice(&REPLICATION_FOCUS);
-    packet.extend_from_slice(&id.to_le_bytes());
-    packet.push(1); // floating-point coordinates
-    for value in center {
-        packet.extend_from_slice(&value.to_le_bytes());
+    let mut cell = [0i32; 3];
+    for (slot, coord) in cell.iter_mut().zip(center) {
+        let grid = (f64::from(coord) / 64.0).floor();
+        if !(f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&grid) {
+            return Err(WireError::new("Replication focus coordinate outside int32 range"));
+        }
+        *slot = grid as i32;
     }
-    packet.extend_from_slice(&radius.to_le_bytes());
-    packet.extend_from_slice(&(-1.0f32).to_le_bytes()); // no optional distance
-    packet.extend_from_slice(&[0, 0]); // both flags false
-    packet.extend_from_slice(&timeout_ms.to_le_bytes());
-    Ok(packet)
+    let rounded_radius = f64::from(radius).round();
+    if !(f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&rounded_radius) {
+        return Err(WireError::new("Replication focus radius outside int32 range"));
+    }
+    replication_focus_region(id, cell, rounded_radius as i32, None, [false, false], timeout_ms)
 }
 
 /// Encode the narrow GameplayPaused=false update after explicit spawn evidence.
@@ -421,5 +613,171 @@ mod tests {
         );
         assert!(streaming_ready((1, 7), 0x1234, 9, StreamingEvidence::default()).is_err());
         assert!(streaming_ready((1, 7), 0x1234, 8, evidence).is_err());
+    }
+
+    fn empty_schema() -> crate::schema::Schema {
+        crate::schema::Schema {
+            version: 3,
+            flags: 0,
+            enums: vec![],
+            classes: vec![],
+            properties: vec![],
+            events: vec![],
+            strings: vec![],
+            names: vec![],
+            lr_types: vec![],
+            parent_property_id: 0,
+            decoded_bytes: 0,
+        }
+    }
+
+    #[test]
+    fn stream_prefetch_request_encodes_and_round_trips_through_replication_decoder() {
+        let packet = stream_prefetch_request([12.5, -4.0, 128.25], 256.5, 5.0).unwrap();
+        assert_eq!(packet.len(), 27);
+        assert_eq!(&packet[..2], &[131, 25]);
+        assert_eq!(*packet.last().unwrap(), 0);
+
+        let decoder = crate::replication::ReplicationDecoder::new(empty_schema());
+        let tx = decoder.packet(&packet).unwrap();
+        assert_eq!(
+            tx.metadata,
+            vec![serde_json::json!({
+                "kind": "prefetch_request",
+                "center": [12.5, -4.0, 128.25],
+                "radius": 256.5,
+                "timeout": 5,
+            })]
+        );
+
+        assert!(stream_prefetch_request([f32::NAN, 0.0, 0.0], 64.0, 1.0).is_err());
+        assert!(stream_prefetch_request([0.0, f32::INFINITY, 0.0], 64.0, 1.0).is_err());
+        assert!(stream_prefetch_request([0.0, 0.0, 0.0], f64::NAN, 1.0).is_err());
+        assert!(stream_prefetch_request([0.0, 0.0, 0.0], 64.0, f32::NEG_INFINITY).is_err());
+    }
+
+    #[test]
+    fn ida_client_to_server_items_encode_and_round_trip_through_replication_decoder() {
+        let decoder = crate::replication::ReplicationDecoder::new(empty_schema());
+
+        let req = request_character((1, 7)).unwrap();
+        assert_eq!(
+            req,
+            vec![131, 8, 0, 0, 0, 0, 0, 0, 0, 0, 1, 7, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            decoder.packet(&req).unwrap().metadata,
+            vec![serde_json::json!({
+                "kind": "request_character",
+                "key": {"$ref": "1:7"},
+                "spawn_flags": 0,
+                "avatar_token": "",
+            })]
+        );
+
+        let del_pure = delete_pure_object((1, 19), 300).unwrap();
+        assert_eq!(
+            decoder.packet(&del_pure).unwrap().metadata,
+            vec![serde_json::json!({
+                "kind": "delete_pure_object",
+                "key": {"$ref": "1:19"},
+                "token": 300,
+            })]
+        );
+
+        let ack_ver = cframe_ack((1, 42), 12, Some(-5), 1024).unwrap();
+        assert_eq!(
+            decoder.packet(&ack_ver).unwrap().metadata,
+            vec![serde_json::json!({
+                "kind": "cframe_ack",
+                "key": {"$ref": "1:42"},
+                "property_index": 12,
+                "version": -5,
+                "ack_step": 1024,
+            })]
+        );
+
+        let rm_inst = instance_removal_gc((1, 88)).unwrap();
+        assert_eq!(
+            decoder.packet(&rm_inst).unwrap().metadata,
+            vec![serde_json::json!({
+                "kind": "remove_instance_gc",
+                "key": {"$ref": "1:88"},
+            })]
+        );
+
+        let cap = client_stream_capacity_update(3, 512, 64);
+        assert_eq!(
+            decoder.packet(&cap).unwrap().metadata,
+            vec![serde_json::json!({
+                "kind": "stream_capacity_update",
+                "flags": 3,
+                "memory_level": 512,
+                "max_regions": 64,
+            })]
+        );
+
+        let lod_rm = region_terrain_lod_removal([-200, 5, 300], 2);
+        assert_eq!(
+            decoder.packet(&lod_rm).unwrap().metadata,
+            vec![serde_json::json!({
+                "kind": "remove_region_terrain_lod",
+                "coordinate": [-200, 5, 300],
+                "lod": 2,
+            })]
+        );
+
+        // World-space center (cell * 64 + 32) converts cleanly to StreamRegion::Id + i32 radius + End Item (0).
+        let focus_narrow = replication_focus(7, [32.0, -32.0, 96.0], 256.0, 500).unwrap();
+        assert_eq!(
+            decoder.packet(&focus_narrow).unwrap().metadata,
+            vec![serde_json::json!({
+                "kind": "replication_focus",
+                "id": 7,
+                "center": [0, -1, 1],
+                "radius": 256,
+                "optional_float": null,
+                "flags": [false, false],
+                "timeout": 500,
+            })]
+        );
+
+        let focus_wide =
+            replication_focus_region(8, [-500, 0, 500], 512, Some(128.0), [true, false], 99)
+                .unwrap();
+        assert_eq!(
+            decoder.packet(&focus_wide).unwrap().metadata,
+            vec![serde_json::json!({
+                "kind": "replication_focus",
+                "id": 8,
+                "center": [-500, 0, 500],
+                "radius": 512,
+                "optional_float": 128.0,
+                "flags": [true, false],
+                "timeout": 99,
+            })]
+        );
+    }
+
+    #[test]
+    fn remove_focus_and_frustum_packets_encode_and_round_trip_through_replication_decoder() {
+        let rm_focus = remove_replication_focus(0x1234_5678);
+        assert_eq!(rm_focus, vec![131, 36, 0x78, 0x56, 0x34, 0x12, 0]);
+
+        let rm_frustum = remove_focus_frustum(0xdead_beef);
+        assert_eq!(rm_frustum, vec![131, 40, 0xef, 0xbe, 0xad, 0xde, 0]);
+
+        let decoder = crate::replication::ReplicationDecoder::new(empty_schema());
+        let focus_tx = decoder.packet(&rm_focus).unwrap();
+        assert_eq!(
+            focus_tx.metadata,
+            vec![serde_json::json!({"kind": "remove_focus", "id": 0x1234_5678u32})]
+        );
+
+        let frustum_tx = decoder.packet(&rm_frustum).unwrap();
+        assert_eq!(
+            frustum_tx.metadata,
+            vec![serde_json::json!({"kind": "remove_frustum", "id": 0xdead_beefu32})]
+        );
     }
 }

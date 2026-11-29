@@ -11,6 +11,7 @@ use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
     rc::{Rc, Weak},
+    sync::Arc,
 };
 
 use super::{
@@ -20,7 +21,8 @@ use super::{
 
 const MAX_CATALOG_ENTRIES: usize = 16384;
 const MAX_CATALOG_BYTES: usize = 16 * 1024 * 1024;
-const MAX_SOURCE: usize = 128 * 1024;
+/// Largest script Source or bytecode handled (see `bytecode_format::MAX_BYTES`).
+const MAX_SOURCE: usize = crate::bytecode_format::MAX_BYTES;
 const MAX_BUNDLE_ENTRIES: usize = 256;
 const MAX_BUNDLE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_LOCAL_SOURCES_BYTES: usize = 4 * 1024 * 1024;
@@ -65,8 +67,25 @@ struct CompiledScriptClosure {
     environment: RegistryKey,
 }
 
+#[derive(PartialEq, Eq)]
+struct ReconcileStamp {
+    world_ptr: usize,
+    sequence: u64,
+    actor_runnable_revision: u64,
+    joint_topology_revision: u64,
+    node_count: usize,
+    catalog_gen_ptr: usize,
+    lifecycle_revision: u64,
+    initial_ready: bool,
+    templates_ready: bool,
+    actor_id: Option<String>,
+    local_player: Option<String>,
+    character: Option<String>,
+}
+
 #[derive(Default)]
 struct Lifecycle {
+    #[allow(dead_code)]
     world: Option<Weak<RefCell<world::World>>>,
     catalog: Map<String, Json>,
     local_sources: Map<String, Json>,
@@ -81,6 +100,35 @@ struct Lifecycle {
     initial_ready: bool,
     templates_ready: bool,
     bootstrap_errors: Vec<String>,
+    lifecycle_revision: u64,
+    reconcile_stamp: Option<ReconcileStamp>,
+    has_deferred_starts: bool,
+    cached_status: Option<Json>,
+    #[cfg(test)]
+    reconcile_scan_count: usize,
+}
+
+impl Lifecycle {
+    #[inline]
+    fn bump_revision(&mut self) {
+        self.lifecycle_revision = self.lifecycle_revision.wrapping_add(1);
+        self.reconcile_stamp = None;
+        self.cached_status = None;
+    }
+
+    #[inline]
+    fn invalidate_status(&mut self) {
+        self.cached_status = None;
+    }
+
+    fn status_json_cached(&mut self) -> Json {
+        if let Some(cached) = &self.cached_status {
+            return cached.clone();
+        }
+        let built = status_json(self);
+        self.cached_status = Some(built.clone());
+        built
+    }
 }
 
 fn err(message: impl Into<String>) -> mlua::Error {
@@ -404,34 +452,6 @@ fn source_item(lifecycle: &Lifecycle, ctx: &WorldRef, id: &str) -> Result<Json> 
         if let Some(source) = node.local_overrides.get("Source").and_then(Json::as_str) {
             return Ok(json!({"source":source,"authored_override":true}));
         }
-        // A received Source property is the downloaded script text for this
-        // node; use it whether or not the node is server-owned. Locally
-        // created objects additionally expose their authored default.
-        if std::env::var_os("ROVE_SRC_TRACE").is_some() {
-            eprintln!("SRC id={id} origin={} props={:?} proj={:?}",
-                lifecycle.origins.contains_key(id),
-                node.properties.get("Source").map(|v| v.as_str().map(str::len)),
-                node.projected.as_ref().and_then(|p| p.property("Source").ok().flatten()).map(|v| v.as_str().map(str::len)));
-        }
-        if !lifecycle.origins.contains_key(id) {
-            // Source can live on the projected record for received scripts.
-            let received_source = node
-                .projected
-                .as_ref()
-                .and_then(|p| p.property("Source").ok().flatten())
-                .and_then(|v| v.as_str().map(str::to_owned))
-                .filter(|source| !source.is_empty());
-            let source = node
-                .properties
-                .get("Source")
-                .and_then(Json::as_str)
-                .filter(|source| !source.is_empty())
-                .map(str::to_owned)
-                .or(received_source);
-            if let Some(source) = source {
-                return Ok(json!({"source":source}));
-            }
-        }
     }
     if let Some(item) = lifecycle.builtin_sources.get(id).filter(|item| has_script_code(item)) {
         return Ok(item.clone());
@@ -443,16 +463,6 @@ fn source_item(lifecycle: &Lifecycle, ctx: &WorldRef, id: &str) -> Result<Json> 
         .nodes
         .get(id)
         .and_then(|n| n.projected.as_ref().map(|p| p.id().to_owned()));
-    if std::env::var_os("ROVE_SRC_TRACE").is_some() {
-        eprintln!(
-            "SRCKEY id={id} net={network_key:?} in_catalog={:?} has_code={:?}",
-            network_key.as_deref().map(|k| lifecycle.catalog.contains_key(k)),
-            network_key
-                .as_deref()
-                .and_then(|k| lifecycle.catalog.get(k))
-                .map(|i| has_script_code(i))
-        );
-    }
     if let Some(item) = network_key
         .as_deref()
         .and_then(|key| lifecycle.catalog.get(key))
@@ -462,6 +472,26 @@ fn source_item(lifecycle: &Lifecycle, ctx: &WorldRef, id: &str) -> Result<Json> 
     }
     if let Some(item) = lifecycle.catalog.get(id).filter(|item| has_script_code(item)) {
         return Ok(item.clone());
+    }
+    // Fall back to a received/local `Source` property when the catalog has no
+    // admitted code entry (for example snapshot/delta fixtures or live scripts
+    // whose container signature uses a newer format than the V1 catalog key).
+    if !lifecycle.origins.contains_key(id) {
+        if let Some(node) = ctx.borrow().nodes.get(id) {
+            let received_source = node
+                .projected
+                .as_ref()
+                .and_then(|p| p.property("Source").ok().flatten())
+                .and_then(|v| received_source_item(&v));
+            let source = node
+                .properties
+                .get("Source")
+                .and_then(received_source_item)
+                .or(received_source);
+            if let Some(item) = source {
+                return Ok(item);
+            }
+        }
     }
     let mut origin = lifecycle.origins.get(id).cloned();
     for _ in 0..64 {
@@ -482,6 +512,121 @@ fn source_item(lifecycle: &Lifecycle, ctx: &WorldRef, id: &str) -> Result<Json> 
     Err(err("code_unavailable"))
 }
 
+fn hex_encode_bytes(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn bytes_from_hex_object(value: &Json) -> Option<Vec<u8>> {
+    let hex = value.get("$bytes_hex")?.as_str()?;
+    if hex.len() > MAX_SOURCE * 2 || hex.len() % 2 != 0 {
+        return None;
+    }
+    hex_decode(hex).ok()
+}
+
+fn prepare_unpacked_container(raw: &[u8]) -> Option<Json> {
+    if raw.is_empty() || raw.len() > MAX_SOURCE {
+        return None;
+    }
+    let unpacked = crate::program_check::unpack_container(raw).ok()?;
+    if unpacked.is_empty() || unpacked.len() > MAX_SOURCE {
+        return None;
+    }
+    let normalized = crate::bytecode_format::normalize(&unpacked, Some(203))
+        .or_else(|_| crate::bytecode_format::normalize(&unpacked, None))
+        .map(|n| n.bytes)
+        .unwrap_or_else(|_| unpacked.clone());
+    Some(json!({
+        "bytecode_hex": hex_encode_bytes(&normalized),
+        "original_bytecode_hex": hex_encode_bytes(&unpacked),
+        "normalized_sha256": sha256_hex(&normalized),
+        "original_sha256": sha256_hex(&unpacked),
+    }))
+}
+
+fn prepare_received_bytecode(raw: &[u8]) -> Option<Json> {
+    if raw.is_empty() || raw.len() > MAX_SOURCE {
+        return None;
+    }
+    if let Some(item) = prepare_unpacked_container(raw) {
+        return Some(item);
+    }
+    if looks_like_bytecode(raw) {
+        let normalized = crate::bytecode_format::normalize(raw, None)
+            .map(|n| n.bytes)
+            .unwrap_or_else(|_| raw.to_vec());
+        return Some(json!({
+            "bytecode_hex": hex_encode_bytes(&normalized),
+            "original_bytecode_hex": hex_encode_bytes(raw),
+            "normalized_sha256": sha256_hex(&normalized),
+            "original_sha256": sha256_hex(raw),
+        }));
+    }
+    None
+}
+
+fn received_source_item(value: &Json) -> Option<Json> {
+    if let Some(source) = value
+        .as_str()
+        .filter(|source| !source.is_empty() && source.len() <= MAX_SOURCE)
+    {
+        if let Some(item) = prepare_received_bytecode(source.as_bytes()) {
+            return Some(item);
+        }
+        return Some(json!({"source": source}));
+    }
+    if let Some(raw) = bytes_from_hex_object(value).filter(|raw| !raw.is_empty()) {
+        if let Some(item) = prepare_received_bytecode(&raw) {
+            return Some(item);
+        }
+        if let Ok(text) = std::str::from_utf8(&raw) {
+            if !text.is_empty() {
+                return Some(json!({"source": text}));
+            }
+        }
+        return Some(json!({"bytecode_hex": hex_encode_bytes(&raw)}));
+    }
+    if let Some([first_val, second_val]) = value.as_array().map(Vec::as_slice) {
+        let (Some(first), Some(second)) = (
+            bytes_from_hex_object(first_val),
+            bytes_from_hex_object(second_val),
+        ) else {
+            return None;
+        };
+        let total = first.len().saturating_add(second.len());
+        if total == 0 || total > MAX_SOURCE {
+            return None;
+        }
+        let joined = [first.as_slice(), second.as_slice()].concat();
+        for candidate in [joined.as_slice(), first.as_slice(), second.as_slice()] {
+            if let Some(item) = prepare_unpacked_container(candidate) {
+                return Some(item);
+            }
+        }
+        for candidate in [joined.as_slice(), first.as_slice(), second.as_slice()] {
+            if looks_like_bytecode(candidate) {
+                if let Ok(normalized) = crate::bytecode_format::normalize(candidate, None) {
+                    return Some(json!({
+                        "bytecode_hex": hex_encode_bytes(&normalized.bytes),
+                        "original_bytecode_hex": hex_encode_bytes(candidate),
+                        "normalized_sha256": sha256_hex(&normalized.bytes),
+                        "original_sha256": sha256_hex(candidate),
+                    }));
+                }
+            }
+        }
+        if let Some(item) = prepare_received_bytecode(&joined) {
+            return Some(item);
+        }
+        if let Ok(text) = std::str::from_utf8(&joined) {
+            if !text.is_empty() {
+                return Some(json!({"source": text}));
+            }
+        }
+    }
+    None
+}
+
 fn has_script_code(item: &Json) -> bool {
     item.get("source").and_then(Json::as_str).is_some()
         || item.get("bytecode_hex").and_then(Json::as_str).is_some_and(|hex| !hex.is_empty())
@@ -496,17 +641,23 @@ pub(super) fn record_clone(lua: &Lua, source_id: &str, clone_id: &str) -> Result
     else {
         return Ok(());
     };
-    state
-        .borrow_mut()
-        .origins
-        .insert(clone_id.to_owned(), source_id.to_owned());
+    let mut guard = state.borrow_mut();
+    guard.origins.insert(clone_id.to_owned(), source_id.to_owned());
+    guard.bump_revision();
     Ok(())
 }
 
 /// Received `Source` can be raw Luau bytecode rather than text; detect the
 /// chunk signature so it is loaded instead of fed to the text compiler.
 pub(super) fn looks_like_bytecode(bytes: &[u8]) -> bool {
-    bytes.len() > 4 && (4..=14).contains(&bytes[0]) && bytes[1] <= 3
+    // Versions the VM loads (3..=14); from version 4 the second byte is the
+    // type-info version (1..=3). Text never starts with these control bytes.
+    bytes.len() > 4
+        && match bytes[0] {
+            3 => true,
+            4..=14 => (1..=3).contains(&bytes[1]),
+            _ => false,
+        }
 }
 
 fn compile_item(lua: &Lua, name: &str, item: &Json) -> Result<Function> {
@@ -548,8 +699,8 @@ fn compile_for_instance(
     let class = ctx
         .borrow()
         .nodes
-        .get(id)
-        .map(|node| node.class_name.clone())
+        .class_name(id)
+        .map(ToOwned::to_owned)
         .ok_or_else(|| err("script is not in this world"))?;
     if !matches!(class.as_str(), "LocalScript" | "Script" | "ModuleScript") {
         return Err(err("script Instance required"));
@@ -675,48 +826,162 @@ fn enum_number(value: Option<Json>) -> Option<i64> {
 }
 
 fn has_ancestor_class(world: &world::World, id: &str, class: &str) -> bool {
-    let mut cursor = world.nodes.get(id).and_then(|n| n.parent.clone());
-    let mut seen = HashSet::new();
+    let mut cursor = world.nodes.parent(id).flatten();
+    let limit = world.nodes.len();
+    let mut steps = 0usize;
     while let Some(current) = cursor {
-        if !seen.insert(current.clone()) {
-            break;
-        }
-        let Some(node) = world.nodes.get(&current) else {
+        let Some(node_class) = world.nodes.class_name(&current) else {
             break;
         };
-        if node.class_name == class {
+        if node_class == class {
             return true;
         }
-        cursor = node.parent.clone();
+        steps += 1;
+        if steps > limit {
+            break;
+        }
+        cursor = world.nodes.parent(&current).flatten();
     }
     false
 }
 
 fn in_game(world: &world::World, id: &str) -> bool {
     has_ancestor_class(world, id, "DataModel")
-        || world
-            .nodes
-            .get(id)
-            .is_some_and(|node| node.class_name == "DataModel")
+        || world.nodes.class_name(id) == Some("DataModel")
+}
+
+fn current_local_player_str(world: &world::World) -> Option<&str> {
+    world
+        .snapshot
+        .get("local_player")
+        .and_then(Json::as_str)
+        .filter(|id| world.nodes.is_live(id) && world.nodes.class_name(id) == Some("Player"))
+}
+
+fn current_character_for_player(world: &world::World, player_id: Option<&str>) -> Option<String> {
+    let player_id = player_id?;
+    world
+        .nodes
+        .with_node(player_id, |node| ref_id(property(node, "Character")))
+        .flatten()
 }
 
 fn local_player_and_character(ctx: &WorldRef) -> (Option<String>, Option<String>) {
     let world = ctx.borrow();
-    let player = world
-        .snapshot
-        .get("local_player")
-        .and_then(Json::as_str)
-        .filter(|id| world.nodes.get(*id).is_some_and(|node| {
-            !node.destroyed && node.class_name == "Player"
-        }))
-        .map(str::to_owned);
-    let character = player
-        .as_ref()
-        .and_then(|id| world.nodes.get(id))
-        .and_then(|n| ref_id(property(n, "Character")));
+    let player = current_local_player_str(&world).map(str::to_owned);
+    let character = current_character_for_player(&world, player.as_deref());
     (player, character)
 }
 
+fn eligible_in(
+    world: &world::World,
+    actor_id: Option<&str>,
+    id: &str,
+    player: Option<&str>,
+    character: Option<&str>,
+) -> (bool, &'static str) {
+    let Some((destroyed, disabled, class_kind, run_context_client, first_parent)) =
+        world.nodes.with_node(id, |node| {
+            let disabled = property(node, "Disabled").and_then(|v| v.as_bool()) == Some(true)
+                || property(node, "Enabled").and_then(|v| v.as_bool()) == Some(false);
+            let class_kind = match node.class_name.as_str() {
+                "LocalScript" => 1u8,
+                "Script" => 2u8,
+                _ => 0u8,
+            };
+            let run_context_client =
+                class_kind == 2 && enum_number(property(node, "RunContext")) == Some(2);
+            (
+                node.destroyed,
+                disabled,
+                class_kind,
+                run_context_client,
+                node.parent.clone(),
+            )
+        })
+    else {
+        return (false, "missing_instance");
+    };
+    if destroyed {
+        return (false, "destroyed");
+    }
+    if !in_game(world, id) {
+        return (false, "outside_game");
+    }
+    if disabled {
+        return (false, "disabled");
+    }
+    if let Some(actor_id) = actor_id {
+        if class_kind != 1 && !run_context_client {
+            return (false, "actor_class_or_runcontext");
+        }
+        let mut cursor = first_parent;
+        let limit = world.nodes.len();
+        let mut steps = 0usize;
+        while let Some(current) = cursor {
+            let Some(parent_class) = world.nodes.class_name(&current) else {
+                break;
+            };
+            if parent_class == "Actor" {
+                return if current == actor_id {
+                    (true, "eligible")
+                } else {
+                    (false, "different_actor")
+                };
+            }
+            steps += 1;
+            if steps > limit {
+                break;
+            }
+            cursor = world.nodes.parent(&current).flatten();
+        }
+        return (false, "no_actor_ancestor");
+    }
+    if has_ancestor_class(world, id, "Actor") {
+        return (false, "actor_owned");
+    }
+    if class_kind == 2 {
+        return if run_context_client {
+            (true, "eligible")
+        } else {
+            (false, "script_runcontext_not_client")
+        };
+    }
+    if class_kind != 1 {
+        return (false, "unsupported_class");
+    }
+    let mut cursor = first_parent;
+    let limit = world.nodes.len();
+    let mut steps = 0usize;
+    while let Some(parent_id) = cursor {
+        let Some(parent_class) = world.nodes.class_name(&parent_id) else {
+            break;
+        };
+        let parent_parent = world.nodes.parent(&parent_id).flatten();
+        if parent_class == "ReplicatedFirst" || Some(parent_id.as_str()) == character {
+            return (true, "eligible");
+        }
+        if Some(parent_id.as_str()) == player {
+            return (false, "local_script_outside_client_container");
+        }
+        if parent_parent.as_deref() == player
+            && matches!(
+                parent_class,
+                "PlayerScripts" | "PlayerGui" | "Backpack"
+            )
+        {
+            return (true, "eligible");
+        }
+        steps += 1;
+        if steps > limit {
+            break;
+        }
+        cursor = parent_parent;
+    }
+    (false, "local_script_outside_client_container")
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn eligible(
     ctx: &WorldRef,
     actor_id: Option<&str>,
@@ -725,78 +990,7 @@ fn eligible(
     character: Option<&str>,
 ) -> (bool, &'static str) {
     let world = ctx.borrow();
-    let Some(node) = world.nodes.get(id) else {
-        return (false, "missing_instance");
-    };
-    if node.destroyed {
-        return (false, "destroyed");
-    }
-    if !in_game(&world, id) {
-        return (false, "outside_game");
-    }
-    if property(node, "Disabled").and_then(|v| v.as_bool()) == Some(true)
-        || property(node, "Enabled").and_then(|v| v.as_bool()) == Some(false)
-    {
-        return (false, "disabled");
-    }
-    if let Some(actor_id) = actor_id {
-        if node.class_name != "LocalScript"
-            && !(node.class_name == "Script"
-                && enum_number(property(node, "RunContext")) == Some(2))
-        {
-            return (false, "actor_class_or_runcontext");
-        }
-        let mut cursor = node.parent.clone();
-        while let Some(current) = cursor {
-            let Some(parent) = world.nodes.get(&current) else {
-                break;
-            };
-            if parent.class_name == "Actor" {
-                return if current == actor_id {
-                    (true, "eligible")
-                } else {
-                    (false, "different_actor")
-                };
-            }
-            cursor = parent.parent.clone();
-        }
-        return (false, "no_actor_ancestor");
-    }
-    if has_ancestor_class(&world, id, "Actor") {
-        return (false, "actor_owned");
-    }
-    if node.class_name == "Script" {
-        return if enum_number(property(node, "RunContext")) == Some(2) {
-            (true, "eligible")
-        } else {
-            (false, "script_runcontext_not_client")
-        };
-    }
-    if node.class_name != "LocalScript" {
-        return (false, "unsupported_class");
-    }
-    let mut cursor = node.parent.clone();
-    while let Some(parent_id) = cursor {
-        let Some(parent_node) = world.nodes.get(&parent_id) else {
-            break;
-        };
-        if parent_node.class_name == "ReplicatedFirst" || Some(parent_id.as_str()) == character {
-            return (true, "eligible");
-        }
-        if Some(parent_id.as_str()) == player && matches!(node.class_name.as_str(), "LocalScript") {
-            return (false, "local_script_outside_client_container");
-        }
-        if parent_node.parent.as_deref() == player
-            && matches!(
-                parent_node.class_name.as_str(),
-                "PlayerScripts" | "PlayerGui" | "Backpack"
-            )
-        {
-            return (true, "eligible");
-        }
-        cursor = parent_node.parent.clone();
-    }
-    (false, "local_script_outside_client_container")
+    eligible_in(&world, actor_id, id, player, character)
 }
 
 fn cancel_thread(lua: &Lua, thread: &Thread) -> Result<()> {
@@ -813,11 +1007,15 @@ fn cancel_thread(lua: &Lua, thread: &Thread) -> Result<()> {
 /// queued work from the destroyed script owners is closed immediately.
 pub(super) fn destroy_script_instances(lua: &Lua, ids: &[String]) -> Result<()> {
     let self_destroyed = scheduler::destroy_script_owners(lua, ids)?;
-    if let Some(state) = lua
-        .app_data_ref::<Rc<RefCell<Lifecycle>>>()
-        .map(|state| state.clone())
-    {
-        state.borrow_mut().self_destroyed.extend(self_destroyed);
+    if !self_destroyed.is_empty() {
+        if let Some(state) = lua
+            .app_data_ref::<Rc<RefCell<Lifecycle>>>()
+            .map(|state| state.clone())
+        {
+            let mut guard = state.borrow_mut();
+            guard.self_destroyed.extend(self_destroyed);
+            guard.bump_revision();
+        }
     }
     Ok(())
 }
@@ -978,6 +1176,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> Result<()> {
                         waiters: vec![caller.clone()],
                         waiting_for: None,
                     });
+                    state.invalidate_status();
                     if let Some(owner_id) = owner_module {
                         if let Some(owner) = state.modules.get_mut(&owner_id) {
                             owner.waiting_for = Some(id.clone());
@@ -993,11 +1192,13 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> Result<()> {
                 let (function, environment) = match compile_for_instance(lua, &ctx, &id, module.clone(), &require_state) {
                     Ok(compiled) => compiled,
                     Err(error) => {
-                        if let Some(entry) = require_state.borrow_mut().modules.get_mut(&id) {
+                        let mut guard = require_state.borrow_mut();
+                        if let Some(entry) = guard.modules.get_mut(&id) {
                             entry.state = ModuleState::Failed;
                             entry.error = Some(error.to_string());
                             entry.waiters.clear();
                         }
+                        guard.invalidate_status();
                         return Ok((true, Value::Nil, Some(error.to_string())));
                     }
                 };
@@ -1046,6 +1247,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> Result<()> {
                                 candidate.waiting_for = None;
                             }
                         }
+                        state.invalidate_status();
                         (waiters, response)
                     };
                     for thread in resume {
@@ -1066,11 +1268,13 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> Result<()> {
                         }
                     }
                     Err(error) => {
-                        if let Some(entry) = require_state.borrow_mut().modules.get_mut(&id) {
+                        let mut guard = require_state.borrow_mut();
+                        if let Some(entry) = guard.modules.get_mut(&id) {
                             entry.state = ModuleState::Failed;
                             entry.error = Some(error.to_string());
                             entry.waiters.clear();
                         }
+                        guard.invalidate_status();
                         return Ok((true, Value::Nil, Some(error.to_string())));
                     }
                 }
@@ -1092,139 +1296,132 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> Result<()> {
 
     let weak_world = Rc::downgrade(ctx);
     let get_closure_state = state.clone();
-    globals.set(
-        "getscriptclosure",
-        lua.create_function(move |lua, value: Value| -> Result<Value> {
-            let ctx = weak_world
-                .upgrade()
-                .ok_or_else(|| err("world has been released"))?;
-            if !world::instance_belongs_to(&value, &ctx) {
-                return Err(err("getscriptclosure expects an Instance from this VM"));
+    let get_script_closure = lua.create_function(move |lua, value: Value| -> Result<Value> {
+        let ctx = weak_world
+            .upgrade()
+            .ok_or_else(|| err("world has been released"))?;
+        if !world::instance_belongs_to(&value, &ctx) {
+            return Err(err("getscriptclosure expects an Instance from this VM"));
+        }
+        let id = world::instance_id(&value).ok_or_else(|| err("script Instance required"))?;
+        match compile_for_instance(lua, &ctx, &id, value, &get_closure_state) {
+            Ok((function, _)) => {
+                // Clone the closure through the VM API, preserving its
+                // admitted Proto and environment without consulting a
+                // mutable executor-global function.
+                let clone: Function = unsafe {
+                    lua.exec_raw((function,), |state| {
+                        let slot = mlua::ffi::lua_gettop(state);
+                        mlua::ffi::lua_clonefunction(state, slot);
+                        mlua::ffi::lua_getfenv(state, slot);
+                        mlua::ffi::lua_setfenv(state, -2);
+                        mlua::ffi::lua_remove(state, slot);
+                    })?
+                };
+                Ok(Value::Function(clone))
             }
-            let id = world::instance_id(&value).ok_or_else(|| err("script Instance required"))?;
-            match compile_for_instance(lua, &ctx, &id, value, &get_closure_state) {
-                Ok((function, _)) => {
-                    // Clone the closure through the VM API, preserving its
-                    // admitted Proto and environment without consulting a
-                    // mutable executor-global function.
-                    let clone: Function = unsafe {
-                        lua.exec_raw((function,), |state| {
-                            let slot = mlua::ffi::lua_gettop(state);
-                            mlua::ffi::lua_clonefunction(state, slot);
-                            mlua::ffi::lua_getfenv(state, slot);
-                            mlua::ffi::lua_setfenv(state, -2);
-                            mlua::ffi::lua_remove(state, slot);
-                        })?
-                    };
-                    Ok(Value::Function(clone))
-                }
-                Err(mlua::Error::RuntimeError(message)) if message == "code_unavailable" => {
-                    Ok(Value::Nil)
-                }
-                Err(error) => Err(error),
+            Err(mlua::Error::RuntimeError(message)) if message == "code_unavailable" => {
+                Ok(Value::Nil)
             }
-        })?,
-    )?;
-    globals.set(
-        "getscriptfunction",
-        globals.get::<Value>("getscriptclosure")?,
-    )?;
+            Err(error) => Err(error),
+        }
+    })?;
+    super::closures::mark_executor_closure(lua, &get_script_closure)?;
+    globals.set("getscriptclosure", get_script_closure.clone())?;
+    globals.set("getscriptfunction", get_script_closure)?;
 
     let weak_world = Rc::downgrade(ctx);
     let module_state = state.clone();
-    globals.set(
-        "getloadedmodules",
-        lua.create_function(move |lua, ()| {
-            let ids: Vec<String> = module_state
-                .borrow()
-                .modules
-                .iter()
-                .filter(|(_, e)| e.state == ModuleState::Loaded)
-                .map(|(id, _)| id.clone())
-                .collect();
-            let ctx = weak_world
-                .upgrade()
-                .ok_or_else(|| err("world has been released"))?;
-            let out = lua.create_table_with_capacity(ids.len(), 0)?;
-            for (i, id) in ids.into_iter().enumerate() {
-                out.raw_set(i + 1, world::instance(lua, &ctx, &id)?)?;
-            }
-            Ok(out)
-        })?,
-    )?;
+    let get_loaded_modules = lua.create_function(move |lua, ()| {
+        let ids: Vec<String> = module_state
+            .borrow()
+            .modules
+            .iter()
+            .filter(|(_, e)| e.state == ModuleState::Loaded)
+            .map(|(id, _)| id.clone())
+            .collect();
+        let ctx = weak_world
+            .upgrade()
+            .ok_or_else(|| err("world has been released"))?;
+        let out = lua.create_table_with_capacity(ids.len(), 0)?;
+        for (i, id) in ids.into_iter().enumerate() {
+            out.raw_set(i + 1, world::instance(lua, &ctx, &id)?)?;
+        }
+        Ok(out)
+    })?;
+    super::closures::mark_executor_closure(lua, &get_loaded_modules)?;
+    globals.set("getloadedmodules", get_loaded_modules)?;
     let weak_world = Rc::downgrade(ctx);
     let running_state = state.clone();
-    globals.set(
-        "getrunningscripts",
-        lua.create_function(move |lua, ()| {
-            let mut ids: HashSet<String> = running_state
+    let get_running_scripts = lua.create_function(move |lua, ()| {
+        let mut ids: HashSet<String> = running_state
+            .borrow()
+            .modules
+            .iter()
+            .filter(|(_, e)| e.state == ModuleState::Loading)
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.extend(
+            running_state
                 .borrow()
-                .modules
+                .scripts
                 .iter()
-                .filter(|(_, e)| e.state == ModuleState::Loading)
-                .map(|(id, _)| id.clone())
-                .collect();
-            ids.extend(
-                running_state
-                    .borrow()
-                    .scripts
-                    .iter()
-                    .filter(|(_, e)| {
-                        e.active
-                            && e.thread.as_ref().is_some_and(|t| {
-                                t.status() != ThreadStatus::Finished
-                                    && t.status() != ThreadStatus::Error
-                            })
-                    })
-                    .map(|(id, _)| id.clone()),
-            );
-            // getrunningscripts is scoped to this VM's global state. Include
-            // its actual active scheduler-owned threads and deduplicate them
-            // against the lifecycle's running-entry map.
-            ids.extend(super::script_threads::running_script_ids(lua)?);
-            let ctx = weak_world
-                .upgrade()
-                .ok_or_else(|| err("world has been released"))?;
-            ids.retain(|id| ctx.borrow().nodes.contains_key(id));
-            let out = lua.create_table_with_capacity(ids.len(), 0)?;
-            for (i, id) in ids.into_iter().enumerate() {
-                out.raw_set(i + 1, world::instance(lua, &ctx, &id)?)?;
-            }
-            Ok(out)
-        })?,
-    )?;
+                .filter(|(_, e)| {
+                    e.active
+                        && e.thread.as_ref().is_some_and(|t| {
+                            t.status() != ThreadStatus::Finished
+                                && t.status() != ThreadStatus::Error
+                        })
+                })
+                .map(|(id, _)| id.clone()),
+        );
+        // getrunningscripts is scoped to this VM's global state. Include
+        // its actual active scheduler-owned threads and deduplicate them
+        // against the lifecycle's running-entry map.
+        ids.extend(super::script_threads::running_script_ids(lua)?);
+        let ctx = weak_world
+            .upgrade()
+            .ok_or_else(|| err("world has been released"))?;
+        ids.retain(|id| ctx.borrow().nodes.contains_key(id));
+        let out = lua.create_table_with_capacity(ids.len(), 0)?;
+        for (i, id) in ids.into_iter().enumerate() {
+            out.raw_set(i + 1, world::instance(lua, &ctx, &id)?)?;
+        }
+        Ok(out)
+    })?;
+    super::closures::mark_executor_closure(lua, &get_running_scripts)?;
+    globals.set("getrunningscripts", get_running_scripts)?;
     let weak_world = Rc::downgrade(ctx);
     let state_for_env = state.clone();
-    globals.set(
-        "getsenv",
-        lua.create_function(move |lua, value: Value| {
-            let ctx = weak_world
-                .upgrade()
-                .ok_or_else(|| err("world has been released"))?;
-            if !world::instance_belongs_to(&value, &ctx) {
-                return Err(err("script Instance required"));
-            }
-            let id = world::instance_id(&value).ok_or_else(|| err("script Instance required"))?;
-            if !ctx.borrow().nodes.get(&id).is_some_and(|node| {
-                !node.destroyed
-                    && matches!(node.class_name.as_str(), "Script" | "LocalScript" | "ModuleScript")
-            }) {
-                return Err(err("script Instance required"));
-            }
-            let state = state_for_env.borrow();
-            if let Some(entry) = state.modules.get(&id).and_then(|e| e.environment.as_ref()) {
-                return lua.registry_value::<Value>(entry);
-            }
-            if let Some(entry) = state.scripts.get(&id) {
-                return lua.registry_value(&entry.environment);
-            }
-            drop(state);
-            if is_running_in_actor_vm(lua, &id)? {
-                return Ok(Value::Nil);
-            }
-            Err(err("script has no instantiated environment"))
-        })?,
-    )?;
+    let get_senv = lua.create_function(move |lua, value: Value| {
+        let ctx = weak_world
+            .upgrade()
+            .ok_or_else(|| err("world has been released"))?;
+        if !world::instance_belongs_to(&value, &ctx) {
+            return Err(err("script Instance required"));
+        }
+        let id = world::instance_id(&value).ok_or_else(|| err("script Instance required"))?;
+        if !ctx.borrow().nodes.get(&id).is_some_and(|node| {
+            !node.destroyed
+                && matches!(node.class_name.as_str(), "Script" | "LocalScript" | "ModuleScript")
+        }) {
+            return Err(err("script Instance required"));
+        }
+        let state = state_for_env.borrow();
+        if let Some(entry) = state.modules.get(&id).and_then(|e| e.environment.as_ref()) {
+            return lua.registry_value::<Value>(entry);
+        }
+        if let Some(entry) = state.scripts.get(&id) {
+            return lua.registry_value(&entry.environment);
+        }
+        drop(state);
+        if is_running_in_actor_vm(lua, &id)? {
+            return Ok(Value::Nil);
+        }
+        Err(err("script has no instantiated environment"))
+    })?;
+    super::closures::mark_executor_closure(lua, &get_senv)?;
+    globals.set("getsenv", get_senv)?;
 
     let weak_world = Rc::downgrade(ctx);
     let register_state = state.clone();
@@ -1236,7 +1433,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> Result<()> {
             return Err(err("script Instance required"));
         }
         if source.len() > MAX_SOURCE {
-            return Err(err("script source exceeds 128 KiB"));
+            return Err(err("script source exceeds 8 MiB"));
         }
         let id = world::instance_id(&instance).ok_or_else(|| err("script Instance required"))?;
         if ctx.borrow().nodes.get(&id).is_none_or(|n| {
@@ -1261,6 +1458,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> Result<()> {
             return Err(err("local source catalog exceeds 4 MiB"));
         }
         state.local_sources = proposed;
+        state.bump_revision();
         Ok(())
     })?;
     let client: Table = globals.get("client").unwrap_or(lua.create_table()?);
@@ -1269,15 +1467,15 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> Result<()> {
     client.set(
         "scriptStatus",
         lua.create_function(move |lua, ()| {
-            super::values::from_json(lua, &status_json(&status_state.borrow()))
+            let status = status_state.borrow_mut().status_json_cached();
+            super::values::from_json(lua, &status)
         })?,
     )?;
     globals.set("client", client)?;
     let engine = engine_environment(lua)?;
-    globals.set(
-        "getrenv",
-        lua.create_function(move |_, ()| Ok(engine.clone()))?,
-    )?;
+    let get_renv = lua.create_function(move |_, ()| Ok(engine.clone()))?;
+    super::closures::mark_executor_closure(lua, &get_renv)?;
+    globals.set("getrenv", get_renv)?;
     Ok(())
 }
 
@@ -1293,8 +1491,8 @@ pub(super) fn script_code(lua: &Lua, ctx: &WorldRef, value: Value) -> Result<Jso
     let class = ctx
         .borrow()
         .nodes
-        .get(&id)
-        .map(|node| node.class_name.clone())
+        .class_name(&id)
+        .map(ToOwned::to_owned)
         .ok_or_else(|| err("script Instance required"))?;
     if !matches!(class.as_str(), "Script" | "LocalScript" | "ModuleScript") {
         return Err(err("script Instance required"));
@@ -1322,7 +1520,9 @@ pub fn set_actor_id(lua: &Lua, actor_id: Option<String>) -> Result<()> {
         .app_data_ref::<Rc<RefCell<Lifecycle>>>()
         .ok_or_else(|| err("script lifecycle is not installed"))?
         .clone();
-    state.borrow_mut().actor_id = actor_id;
+    let mut guard = state.borrow_mut();
+    guard.actor_id = actor_id;
+    guard.bump_revision();
     Ok(())
 }
 
@@ -1330,8 +1530,7 @@ fn find_named_child(ctx: &WorldRef, parent: &str, name: &str) -> Option<String> 
     world::children(ctx, parent).into_iter().find(|id| {
         ctx.borrow()
             .nodes
-            .get(id)
-            .is_some_and(|node| node.name == name)
+            .name_matches(id, name)
     })
 }
 
@@ -1346,6 +1545,7 @@ fn map_clone_origins(
         return;
     }
     state.origins.insert(clone.to_owned(), source.to_owned());
+    state.bump_revision();
     let source_children = world::children(ctx, source);
     let clone_children = world::children(ctx, clone);
     for (a, b) in source_children.iter().zip(clone_children.iter()) {
@@ -1368,8 +1568,8 @@ fn mirror_children(
         let name = ctx
             .borrow()
             .nodes
-            .get(&child)
-            .map(|n| n.name.clone())
+            .header_name(&child)
+            .map(std::borrow::Cow::into_owned)
             .unwrap_or_default();
         if find_named_child(ctx, &target, &name).is_some() {
             continue;
@@ -1384,10 +1584,11 @@ fn mirror_children(
             }
             Ok(Value::Nil) => {}
             Ok(_) => return Err(err("Clone returned a non-Instance value")),
-            Err(e) => state
-                .borrow_mut()
-                .bootstrap_errors
-                .push(format!("template {name}: {e}")),
+            Err(e) => {
+                let mut guard = state.borrow_mut();
+                guard.bootstrap_errors.push(format!("template {name}: {e}"));
+                guard.invalidate_status();
+            }
         }
     }
     Ok(())
@@ -1402,7 +1603,12 @@ fn install_builtins(
     let entries = state.borrow().builtins.clone();
     let overridden: HashSet<String> = world::children(ctx, target)
         .into_iter()
-        .filter_map(|id| ctx.borrow().nodes.get(&id).map(|n| n.name.clone()))
+        .filter_map(|id| {
+            ctx.borrow()
+                .nodes
+                .header_name(&id)
+                .map(std::borrow::Cow::into_owned)
+        })
         .collect();
     let mut created: HashMap<String, String> = HashMap::new();
     for entry in entries {
@@ -1440,7 +1646,9 @@ fn install_builtins(
             world::set_property(lua, ctx, &id, "Parent", json!({"$ref":parent}))?;
             created.insert(key.clone(), id.clone());
             if index + 1 == path.len() {
-                state.borrow_mut().builtin_sources.insert(id, entry.clone());
+                let mut guard = state.borrow_mut();
+                guard.builtin_sources.insert(id, entry.clone());
+                guard.bump_revision();
             }
         }
     }
@@ -1516,169 +1724,251 @@ fn prepare_templates(lua: &Lua, ctx: &WorldRef, state: &Rc<RefCell<Lifecycle>>) 
     Ok(())
 }
 
+fn refresh_running_script_statuses(state: &mut Lifecycle) {
+    let mut changed = false;
+    for entry in state.scripts.values_mut() {
+        if entry.active && entry.state == "running" {
+            match entry.thread.as_ref().map(Thread::status) {
+                Some(ThreadStatus::Finished) => {
+                    entry.state = "completed".into();
+                    changed = true;
+                }
+                Some(ThreadStatus::Error) => {
+                    entry.state = "failed".into();
+                    entry.error = Some("script task failed".into());
+                    changed = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    if changed {
+        state.invalidate_status();
+    }
+}
+
 /// Reconcile eligible local scripts after replication or a local instance change.
 pub fn reconcile(lua: &Lua, ctx: &WorldRef) -> Result<Json> {
     let state = lua
         .app_data_ref::<Rc<RefCell<Lifecycle>>>()
         .ok_or_else(|| err("script lifecycle is not installed"))?
         .clone();
-    if let Some(ready) = ctx
-        .borrow()
-        .snapshot
-        .get("initial_replication_complete")
-        .and_then(Json::as_bool)
-    {
-        state.borrow_mut().initial_ready = ready;
+    let (can_fast_path, snapshot_ready) = {
+        let world = ctx.borrow();
+        let snapshot_ready = world
+            .snapshot
+            .get("initial_replication_complete")
+            .and_then(Json::as_bool);
+        let guard = state.borrow();
+        let effective_ready = snapshot_ready.unwrap_or(guard.initial_ready);
+        let player_str = current_local_player_str(&world);
+        let needs_templates = effective_ready
+            && !guard.templates_ready
+            && guard.actor_id.is_none()
+            && player_str.is_some();
+        let fast = !needs_templates
+            && !guard.has_deferred_starts
+            && guard.reconcile_stamp.as_ref().is_some_and(|stamp| {
+                stamp.world_ptr == Rc::as_ptr(ctx) as usize
+                    && stamp.sequence == world.sequence
+                    && stamp.actor_runnable_revision == world.actor_runnable_revision
+                    && stamp.joint_topology_revision == world.joint_topology_revision
+                    && stamp.node_count == world.nodes.len()
+                    && stamp.catalog_gen_ptr
+                        == Arc::as_ptr(&world.script_catalog_generation) as usize
+                    && stamp.lifecycle_revision == guard.lifecycle_revision
+                    && stamp.initial_ready == effective_ready
+                    && stamp.templates_ready == guard.templates_ready
+                    && stamp.actor_id == guard.actor_id
+                    && stamp.local_player.as_deref() == player_str
+                    && stamp.character == current_character_for_player(&world, player_str)
+            });
+        (fast, snapshot_ready)
+    };
+    if can_fast_path {
+        let mut guard = state.borrow_mut();
+        refresh_running_script_statuses(&mut guard);
+        return Ok(guard.status_json_cached());
+    }
+
+    if let Some(ready) = snapshot_ready {
+        let mut guard = state.borrow_mut();
+        if guard.initial_ready != ready {
+            guard.initial_ready = ready;
+        }
     }
     if state.borrow().initial_ready {
         prepare_templates(lua, ctx, &state)?;
     }
-    let admitted_script_ids: HashSet<String> = ctx
-        .borrow()
-        .nodes
-        .values()
-        .filter(|node| {
-            !node.destroyed
-                && matches!(
-                    node.class_name.as_str(),
-                    "Script" | "LocalScript" | "ModuleScript"
-                )
-        })
-        .map(|node| node.id.clone())
-        .collect();
-    state
-        .borrow_mut()
-        .compiled_script_closures
-        .retain(|id, _| admitted_script_ids.contains(id));
-    let (player, character) = local_player_and_character(ctx);
-    let actor = state.borrow().actor_id.clone();
-    let script_ids: Vec<String> = ctx
-        .borrow()
-        .nodes
-        .matching_class(|class| matches!(class, "Script" | "LocalScript"))
-        .map(|node| node.id.clone())
-        .collect();
-    let mut starts = 0usize;
-    for id in script_ids {
-        let (should_run, reason) = {
-            let (eligible, reason) = eligible(
-                ctx,
-                actor.as_deref(),
-                &id,
-                player.as_deref(),
-                character.as_deref(),
-            );
-            (
-                eligible && state.borrow().initial_ready,
-                if state.borrow().initial_ready {
-                    reason
-                } else {
-                    "initial_replication_incomplete"
-                },
-            )
-        };
-        let disabled = {
-            let world = ctx.borrow();
-            world.nodes.get(&id).is_none_or(|n| n.destroyed)
-                || world.nodes.get(&id).is_some_and(|n| {
-                    property(n, "Disabled").and_then(|v| v.as_bool()) == Some(true)
-                        || property(n, "Enabled").and_then(|v| v.as_bool()) == Some(false)
-                })
-        };
-        let active = state.borrow().scripts.get(&id).is_some_and(|e| e.active);
-        let self_destroy_continuation = state.borrow().self_destroyed.contains(&id);
-        if active && (!should_run || disabled) && !self_destroy_continuation {
-            if let Some(thread) = state
-                .borrow()
-                .scripts
-                .get(&id)
-                .and_then(|e| e.thread.clone())
-            {
-                cancel_thread(lua, &thread)?;
-            }
-            if let Some(entry) = state.borrow_mut().scripts.get_mut(&id) {
-                entry.active = false;
-                entry.thread = None;
-                entry.state = "stopped".into();
-                entry.error = Some(if disabled {
-                    "disabled".into()
-                } else {
-                    reason.into()
-                });
-            }
-        }
-        if should_run
-            && !disabled
-            && !state.borrow().scripts.get(&id).is_some_and(|e| e.active)
-            && starts < 8
+    {
+        let world = ctx.borrow();
+        let mut guard = state.borrow_mut();
+        #[cfg(test)]
         {
-            let instance = world::instance(lua, ctx, &id)?;
-            match compile_for_instance(lua, ctx, &id, instance, &state) {
-                Ok((function, environment)) => {
-                    let thread = scheduler::enqueue_owned(
-                        lua,
-                        function,
-                        MultiValue::new(),
-                        format!("script:{id}"),
-                    )?;
-                    let key = lua.create_registry_value(environment)?;
-                    state.borrow_mut().scripts.insert(
-                        id.clone(),
-                        ScriptEntry {
-                            id: id.clone(),
-                            thread: Some(thread),
-                            environment: key,
-                            state: "running".into(),
-                            error: None,
-                            active: true,
-                        },
-                    );
-                    starts += 1;
-                }
-                Err(error) => {
-                    let text = error.to_string();
-                    let unavailable = text.contains("code_unavailable")
-                        || text.contains("code unavailable")
-                        || text.contains("verification_pending");
-                    let classification = if unavailable { "blocked" } else { "failed" };
-                    state.borrow_mut().scripts.insert(
-                        id.clone(),
-                        ScriptEntry {
-                            id: id.clone(),
-                            thread: None,
-                            environment: lua.create_registry_value(lua.create_table()?)?,
-                            state: classification.into(),
-                            error: Some(text),
-                            active: !unavailable,
-                        },
-                    );
-                    if !unavailable {
-                        starts += 1;
-                    }
-                }
-            }
+            guard.reconcile_scan_count = guard.reconcile_scan_count.saturating_add(1);
+        }
+        if !guard.compiled_script_closures.is_empty() {
+            guard.compiled_script_closures.retain(|id, _| {
+                world.nodes.is_live(id)
+                    && matches!(
+                        world.nodes.class_name(id),
+                        Some("Script" | "LocalScript" | "ModuleScript")
+                    )
+            });
         }
     }
-    {
-        let mut state = state.borrow_mut();
-        for entry in state.scripts.values_mut() {
-            if entry.active {
-                match entry.thread.as_ref().map(Thread::status) {
-                    Some(ThreadStatus::Finished) => {
-                        entry.state = "completed".into();
+    let (player, character) = local_player_and_character(ctx);
+    let actor = state.borrow().actor_id.clone();
+    let has_any_scripts = {
+        let world = ctx.borrow();
+        !state.borrow().scripts.is_empty()
+            || world.nodes.first_live_id_of_class("LocalScript").is_some()
+            || world.nodes.first_live_id_of_class("Script").is_some()
+    };
+    let mut deferred_starts = false;
+    if has_any_scripts {
+        // Same table-ordered IDs as a matching_class scan, cached between pumps.
+        let script_ids: Vec<String> = ctx.borrow().nodes.class_ids_any(&["Script", "LocalScript"]);
+        let mut starts = 0usize;
+        for id in script_ids {
+            let (should_run, reason, disabled) = {
+                let world = ctx.borrow();
+                let initial_ready = state.borrow().initial_ready;
+                let (eligible_flag, reason) = eligible_in(
+                    &world,
+                    actor.as_deref(),
+                    &id,
+                    player.as_deref(),
+                    character.as_deref(),
+                );
+                let disabled = world
+                    .nodes
+                    .with_node(&id, |n| {
+                        n.destroyed
+                            || property(n, "Disabled").and_then(|v| v.as_bool()) == Some(true)
+                            || property(n, "Enabled").and_then(|v| v.as_bool()) == Some(false)
+                    })
+                    .unwrap_or(true);
+                (
+                    eligible_flag && initial_ready,
+                    if initial_ready {
+                        reason
+                    } else {
+                        "initial_replication_incomplete"
+                    },
+                    disabled,
+                )
+            };
+            let (active, self_destroy_continuation) = {
+                let guard = state.borrow();
+                (
+                    guard.scripts.get(&id).is_some_and(|e| e.active),
+                    guard.self_destroyed.contains(&id),
+                )
+            };
+            if active && (!should_run || disabled) && !self_destroy_continuation {
+                if let Some(thread) = state
+                    .borrow()
+                    .scripts
+                    .get(&id)
+                    .and_then(|e| e.thread.clone())
+                {
+                    cancel_thread(lua, &thread)?;
+                }
+                let mut guard = state.borrow_mut();
+                if let Some(entry) = guard.scripts.get_mut(&id) {
+                    entry.active = false;
+                    entry.thread = None;
+                    entry.state = "stopped".into();
+                    entry.error = Some(if disabled {
+                        "disabled".into()
+                    } else {
+                        reason.into()
+                    });
+                }
+                guard.invalidate_status();
+            }
+            let already_active = state.borrow().scripts.get(&id).is_some_and(|e| e.active);
+            if should_run && !disabled && !already_active {
+                if starts >= 8 {
+                    deferred_starts = true;
+                    continue;
+                }
+                let instance = world::instance(lua, ctx, &id)?;
+                match compile_for_instance(lua, ctx, &id, instance, &state) {
+                    Ok((function, environment)) => {
+                        let thread = scheduler::enqueue_owned_shared(
+                            lua,
+                            function,
+                            MultiValue::new(),
+                            Arc::from(format!("script:{id}")),
+                        )?;
+                        let key = lua.create_registry_value(environment)?;
+                        let mut guard = state.borrow_mut();
+                        guard.scripts.insert(
+                            id.clone(),
+                            ScriptEntry {
+                                id: id.clone(),
+                                thread: Some(thread),
+                                environment: key,
+                                state: "running".into(),
+                                error: None,
+                                active: true,
+                            },
+                        );
+                        guard.invalidate_status();
+                        starts += 1;
                     }
-                    Some(ThreadStatus::Error) => {
-                        entry.state = "failed".into();
-                        entry.error = Some("script task failed".into());
+                    Err(error) => {
+                        let text = error.to_string();
+                        let unavailable = text.contains("code_unavailable")
+                            || text.contains("code unavailable")
+                            || text.contains("verification_pending");
+                        let classification = if unavailable { "blocked" } else { "failed" };
+                        let env_key = lua.create_registry_value(lua.create_table()?)?;
+                        let mut guard = state.borrow_mut();
+                        guard.scripts.insert(
+                            id.clone(),
+                            ScriptEntry {
+                                id: id.clone(),
+                                thread: None,
+                                environment: env_key,
+                                state: classification.into(),
+                                error: Some(text),
+                                active: !unavailable,
+                            },
+                        );
+                        guard.invalidate_status();
+                        if !unavailable {
+                            starts += 1;
+                        }
                     }
-                    _ => {}
                 }
             }
         }
     }
     let status = {
-        let state = state.borrow();
-        status_json(&state)
+        let world = ctx.borrow();
+        let final_player = current_local_player_str(&world).map(str::to_owned);
+        let final_character = current_character_for_player(&world, final_player.as_deref());
+        let mut guard = state.borrow_mut();
+        refresh_running_script_statuses(&mut guard);
+        guard.has_deferred_starts = deferred_starts;
+        guard.reconcile_stamp = Some(ReconcileStamp {
+            world_ptr: Rc::as_ptr(ctx) as usize,
+            sequence: world.sequence,
+            actor_runnable_revision: world.actor_runnable_revision,
+            joint_topology_revision: world.joint_topology_revision,
+            node_count: world.nodes.len(),
+            catalog_gen_ptr: Arc::as_ptr(&world.script_catalog_generation) as usize,
+            lifecycle_revision: guard.lifecycle_revision,
+            initial_ready: guard.initial_ready,
+            templates_ready: guard.templates_ready,
+            actor_id: guard.actor_id.clone(),
+            local_player: final_player,
+            character: final_character,
+        });
+        guard.status_json_cached()
     };
     Ok(status)
 }
@@ -1698,11 +1988,83 @@ pub fn update_sources(lua: &Lua, delta: &Json) -> Result<()> {
         .app_data_ref::<Rc<RefCell<Lifecycle>>>()
         .ok_or_else(|| err("script lifecycle is not installed"))?
         .clone();
-    if std::env::var_os("ROVE_SRC_TRACE").is_some() {
-        eprintln!("CATALOG {} entries sample={:?}", catalog.len(), catalog.keys().take(3).collect::<Vec<_>>());
-    }
-    state.borrow_mut().catalog = catalog;
+    let mut guard = state.borrow_mut();
+    guard.catalog = catalog;
+    guard.bump_revision();
     Ok(())
+}
+
+#[cfg(test)]
+mod reconcile_fast_path_tests {
+    use super::*;
+    use crate::rust_host::{scheduler, world::World};
+
+    #[test]
+    fn reconcile_fast_path_skips_world_scans_until_script_topology_or_state_changes() {
+        let mut nodes = vec![
+            json!({"id":"game","class_name":"DataModel","name":"game","server_owned":true}),
+            json!({"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game","server_owned":true}),
+            json!({"id":"rf","class_name":"ReplicatedFirst","name":"ReplicatedFirst","parent":"game","server_owned":true}),
+            json!({"id":"ls","class_name":"LocalScript","name":"Boot","parent":"rf","server_owned":true}),
+            json!({"id":"extra","class_name":"LocalScript","name":"Extra","parent":"rf","server_owned":true,"properties":{"Disabled":true}}),
+        ];
+        for i in 0..250 {
+            nodes.push(json!({"id":format!("p{i}"),"class_name":"Part","name":"Part","parent":"ws","properties":{"Anchored":true}}));
+        }
+        let snapshot = json!({
+            "version": 1,
+            "sequence": 1,
+            "initial_replication_complete": true,
+            "nodes": nodes,
+            "script_sources": {
+                "ls": {"source": "_G.boot_runs = (_G.boot_runs or 0) + 1"},
+                "extra": {"source": "_G.extra_runs = (_G.extra_runs or 0) + 1"}
+            }
+        });
+        let world = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
+        let lua = Lua::new();
+        super::super::integrity::install(&lua).unwrap();
+        let sched = Rc::new(RefCell::new(scheduler::Scheduler::new()));
+        scheduler::install(&lua, &sched).unwrap();
+        super::super::world::install(&lua, &world).unwrap();
+        super::super::source_helpers::install(&lua, &world).unwrap();
+        install(&lua, &world).unwrap();
+
+        let status = reconcile(&lua, &world).unwrap();
+        assert_eq!(status["running"], 1);
+        let lifecycle = lua.app_data_ref::<Rc<RefCell<Lifecycle>>>().unwrap().clone();
+        assert_eq!(lifecycle.borrow().reconcile_scan_count, 1);
+
+        // Repeated idle frames must hit the fast path without rescanning world nodes,
+        // while still transitioning finished script coroutines to `completed`.
+        scheduler::step(
+            &lua,
+            &sched,
+            std::time::Instant::now(),
+            std::time::Duration::from_millis(20),
+        );
+        for _ in 0..32 {
+            let s = reconcile(&lua, &world).unwrap();
+            assert_eq!(s["completed"], 1);
+        }
+        assert_eq!(
+            lifecycle.borrow().reconcile_scan_count,
+            1,
+            "unchanged world must skip script reconciliation scans"
+        );
+
+        // Enabling the disabled script bumps actor_runnable_revision and starts it.
+        world::set_property(&lua, &world, "extra", "Disabled", json!(false)).unwrap();
+        let status = reconcile(&lua, &world).unwrap();
+        assert_eq!(status["running"], 1);
+        assert_eq!(status["completed"], 1);
+        assert_eq!(lifecycle.borrow().reconcile_scan_count, 2);
+
+        for _ in 0..16 {
+            reconcile(&lua, &world).unwrap();
+        }
+        assert_eq!(lifecycle.borrow().reconcile_scan_count, 2);
+    }
 }
 
 #[cfg(test)]

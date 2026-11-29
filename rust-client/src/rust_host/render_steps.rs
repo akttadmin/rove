@@ -38,7 +38,7 @@ fn error(message: &str) -> mlua::Error {
 }
 
 fn bind(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
-    if ctx.borrow().nodes.get(id).map(|n| n.class_name.as_str()) != Some("RunService") {
+    if ctx.borrow().nodes.class_name(id) != Some("RunService") {
         return Err(error("BindToRenderStep requires RunService"));
     }
     let mut args = args.into_iter();
@@ -79,7 +79,7 @@ fn bind(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<M
 }
 
 fn unbind(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
-    if ctx.borrow().nodes.get(id).map(|n| n.class_name.as_str()) != Some("RunService") {
+    if ctx.borrow().nodes.class_name(id) != Some("RunService") {
         return Err(error("UnbindFromRenderStep requires RunService"));
     }
     let mut args = args.into_iter();
@@ -87,7 +87,11 @@ fn unbind(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result
         Some(Value::String(s)) => {
             let name = s.to_str()?.to_string();
             let steps = state(lua);
-            steps.borrow_mut().items.retain(|(_, n), _| n != &name);
+            let mut steps = steps.borrow_mut();
+            steps.items.retain(|(_, n), _| n != &name);
+            if steps.items.is_empty() {
+                steps.items = BTreeMap::new();
+            }
         }
         _ => return Err(error("UnbindFromRenderStep expects a name string")),
     }
@@ -95,7 +99,7 @@ fn unbind(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result
 }
 
 fn unbind_all(lua: &Lua, _ctx: &WorldRef, _id: &str, _args: MultiValue) -> mlua::Result<MultiValue> {
-    state(lua).borrow_mut().items.clear();
+    state(lua).borrow_mut().items = BTreeMap::new();
     Ok(MultiValue::new())
 }
 
@@ -114,6 +118,9 @@ pub(crate) fn replay(lua: &Lua, elapsed: f64) -> mlua::Result<()> {
     let callbacks = {
         let steps = state(lua);
         let steps = steps.borrow();
+        if steps.items.is_empty() {
+            return Ok(());
+        }
         steps
             .items
             .values()

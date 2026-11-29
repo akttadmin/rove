@@ -198,9 +198,10 @@ fn protected(ctx: &WorldRef, id: &str) -> bool {
         }
         cursor = world.nodes.live_parent(&id);
     }
-    let protected = world.header_order().any(|key| {
+    // Cached ForceField IDs instead of walking every instance per damage or
+    // received Health change.
+    let protected = world.nodes.class_ids("ForceField").iter().any(|key| {
         world.nodes.is_live(key)
-            && world.nodes.class_name(key) == Some("ForceField")
             && world
                 .nodes
                 .live_parent(key)
@@ -424,8 +425,10 @@ mod tests {
             Some(0),
         );
         assert_eq!(health.0.get(&0), Some(&("hum".into(), 0., true)));
-        assert_eq!(ctx.borrow().nodes.materialized_count(), before + 1);
+        // Property reads use a temporary Node, so even the touched record
+        // stays a lazy entry.
+        assert_eq!(ctx.borrow().nodes.materialized_count(), before);
         assert!(protected(&ctx, "hum"));
-        assert_eq!(ctx.borrow().nodes.materialized_count(), before + 1);
+        assert_eq!(ctx.borrow().nodes.materialized_count(), before);
     }
 }

@@ -5,8 +5,8 @@
 //! json is just for the public boundary.
 
 use crate::packed_properties::{
-    packed_value_layout_bytes, CompactSharedProperty, CompactCreatedProperties, PackedProperties, SharedPayloadResolver,
-    SharedPropertyValue,
+    intern_property_key, packed_value_layout_bytes, CompactCreatedProperties,
+    CompactSharedProperty, PackedProperties, SharedPayloadResolver, SharedPropertyValue,
 };
 use crate::shared_payload::SharedPayload;
 use serde_json::{Map, Number, Value};
@@ -59,7 +59,29 @@ impl NodeMap {
     }
     fn remove(&mut self, id: &str) -> Option<(Arc<NodeRecord>, usize)> {
         let hash = self.hash(id);
-        self.entries.find_entry(hash, |(node, _)| node.id.as_ref() == id).ok().map(|entry| entry.remove().0)
+        let removed = self
+            .entries
+            .find_entry(hash, |(node, _)| node.id.as_ref() == id)
+            .ok()
+            .map(|entry| entry.remove().0);
+        if removed.is_some() {
+            self.maybe_shrink();
+        }
+        removed
+    }
+    fn maybe_shrink(&mut self) {
+        let len = self.entries.len();
+        let cap = self.entries.capacity();
+        if len == 0 {
+            if cap > 0 {
+                self.entries = hashbrown::HashTable::new();
+            }
+        } else if cap >= 16 && cap > len.saturating_mul(4) {
+            let hashes = &self.hashes;
+            self.entries.shrink_to(len.saturating_mul(2).max(4), |(node, _)| {
+                std::hash::BuildHasher::hash_one(hashes, node.id.as_ref())
+            });
+        }
     }
     fn values(&self) -> impl Iterator<Item = &Arc<NodeRecord>> {
         self.entries.iter().map(|(node, _)| node)
@@ -95,20 +117,23 @@ thread_local! {
 }
 
 struct BoundedJsonBytes {
-    bytes: Vec<u8>,
+    buf: [u8; MAX_INTERNED_METADATA_BYTES],
+    len: usize,
     exceeded: bool,
 }
 
 impl io::Write for BoundedJsonBytes {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if self.bytes.len().saturating_add(bytes.len()) > MAX_INTERNED_METADATA_BYTES {
+        let next_len = self.len.saturating_add(bytes.len());
+        if next_len > MAX_INTERNED_METADATA_BYTES {
             self.exceeded = true;
             return Err(io::Error::new(
                 io::ErrorKind::Other,
                 "metadata interning bound",
             ));
         }
-        self.bytes.extend_from_slice(bytes);
+        self.buf[self.len..next_len].copy_from_slice(bytes);
+        self.len = next_len;
         Ok(bytes.len())
     }
 
@@ -117,44 +142,70 @@ impl io::Write for BoundedJsonBytes {
     }
 }
 
-fn bounded_metadata_bytes(map: &Map<String, Value>) -> Option<Vec<u8>> {
+fn with_bounded_metadata_bytes<R>(
+    map: &Map<String, Value>,
+    f: impl FnOnce(Option<&[u8]>) -> R,
+) -> R {
+    if map.is_empty() {
+        return f(Some(b"{}"));
+    }
     let mut writer = BoundedJsonBytes {
-        bytes: Vec::new(),
+        buf: [0u8; MAX_INTERNED_METADATA_BYTES],
+        len: 0,
         exceeded: false,
     };
     match serde_json::to_writer(&mut writer, map) {
-        Ok(()) => Some(writer.bytes),
-        Err(_) if writer.exceeded => None,
-        Err(_) => None,
+        Ok(()) => f(Some(&writer.buf[..writer.len])),
+        Err(_) if writer.exceeded => f(None),
+        Err(_) => f(None),
     }
 }
 
-fn intern_packed_metadata(map: &Map<String, Value>) -> Result<Arc<MetadataBacking>, String> {
-    PackedProperties::validate_map(map)?;
-    let Some(canonical) = bounded_metadata_bytes(map) else {
-        return Ok(Arc::new(MetadataBacking::Packed(PackedProperties::new_validated(map)?)));
-    };
+fn intern_empty_metadata() -> Arc<MetadataBacking> {
     let mut hasher = DefaultHasher::new();
-    canonical.hash(&mut hasher);
+    b"{}".as_slice().hash(&mut hasher);
     let hash = hasher.finish();
-    if let Some(shared) =
-        PACKED_METADATA_INTERN.with(|cell| cell.borrow_mut().find(hash, &canonical))
-    {
-        return Ok(shared);
+    if let Some(shared) = PACKED_METADATA_INTERN.with(|cell| cell.borrow_mut().find(hash, b"{}")) {
+        return shared;
     }
-    let packed = Arc::new(MetadataBacking::Packed(PackedProperties::new_validated(map)?));
+    let packed = Arc::new(MetadataBacking::Packed(PackedProperties::empty()));
     PACKED_METADATA_INTERN.with(|cell| cell.borrow_mut().insert(hash, &packed));
-    Ok(packed)
+    packed
+}
+
+fn intern_packed_metadata(map: &Map<String, Value>) -> Result<Arc<MetadataBacking>, String> {
+    if map.is_empty() {
+        return Ok(intern_empty_metadata());
+    }
+    PackedProperties::validate_map(map)?;
+    with_bounded_metadata_bytes(map, |canonical| {
+        let Some(canonical) = canonical else {
+            return Ok(Arc::new(MetadataBacking::Packed(
+                PackedProperties::new_validated(map)?,
+            )));
+        };
+        let mut hasher = DefaultHasher::new();
+        canonical.hash(&mut hasher);
+        let hash = hasher.finish();
+        if let Some(shared) =
+            PACKED_METADATA_INTERN.with(|cell| cell.borrow_mut().find(hash, canonical))
+        {
+            return Ok(shared);
+        }
+        let packed = Arc::new(MetadataBacking::Packed(PackedProperties::new_validated(map)?));
+        PACKED_METADATA_INTERN.with(|cell| cell.borrow_mut().insert(hash, &packed));
+        Ok(packed)
+    })
 }
 
 impl MetadataInterner {
     fn find(&mut self, hash: u64, canonical: &[u8]) -> Option<Arc<MetadataBacking>> {
         let entries = self.buckets.get_mut(&hash)?;
         entries.retain(|entry| entry.strong_count() > 0);
-        entries.iter().filter_map(Weak::upgrade).find(|existing| {
-            serde_json::to_vec(&existing.unpack()).expect("packed metadata map serializes")
-                == canonical
-        })
+        entries
+            .iter()
+            .filter_map(Weak::upgrade)
+            .find(|existing| existing.matches_canonical_json(canonical))
     }
 
     fn insert(&mut self, hash: u64, packed: &Arc<MetadataBacking>) {
@@ -180,6 +231,12 @@ impl MetadataInterner {
             entries.retain(|entry| entry.strong_count() > 0);
             !entries.is_empty()
         });
+        if self.buckets.capacity() >= 64
+            && self.buckets.capacity() > self.buckets.len().saturating_mul(4)
+        {
+            let target = self.buckets.len().saturating_mul(2);
+            self.buckets.shrink_to(target);
+        }
         self.skipped_new_keys = 0;
     }
 
@@ -213,6 +270,9 @@ enum MetadataBacking {
 struct PackedMetadata(Arc<MetadataBacking>);
 
 impl PackedMetadata {
+    fn empty() -> Self {
+        Self(intern_empty_metadata())
+    }
     fn new(map: &Map<String, Value>) -> Result<Self, String> {
         match intern_packed_metadata(map) {
             Ok(value) => Ok(Self(value)),
@@ -224,6 +284,7 @@ impl PackedMetadata {
     fn unpack(&self) -> Map<String, Value> { self.0.unpack() }
     fn get(&self, key: &str) -> Option<Value> { self.0.get(key) }
     fn get_path(&self, path: &[&str]) -> Option<Value> { self.0.get_path(path) }
+    fn get_path_u64(&self, section: &str, key: &str) -> Option<u64> { self.0.get_path_u64(section, key) }
     fn stored_bytes(&self) -> usize { self.0.stored_bytes() }
     fn packed_backing(&self) -> Option<&Arc<MetadataBacking>> {
         matches!(self.0.as_ref(), MetadataBacking::Packed(_)).then_some(&self.0)
@@ -231,6 +292,16 @@ impl PackedMetadata {
 }
 
 impl MetadataBacking {
+    fn matches_canonical_json(&self, canonical: &[u8]) -> bool {
+        match self {
+            Self::Packed(value) => value.matches_canonical_json(canonical),
+            Self::Deep(value) => serde_json::to_vec(value)
+                .expect("deep metadata map serializes")
+                .as_slice()
+                == canonical,
+        }
+    }
+
     fn unpack(&self) -> Map<String, Value> {
         match self {
             Self::Packed(value) => value.unpack(),
@@ -256,6 +327,13 @@ impl MetadataBacking {
                 }
                 Some(selected.clone())
             }
+        }
+    }
+
+    fn get_path_u64(&self, section: &str, key: &str) -> Option<u64> {
+        match self {
+            Self::Packed(value) => value.get_path_u64(section, key),
+            Self::Deep(value) => value.get(section)?.as_object()?.get(key)?.as_u64(),
         }
     }
 
@@ -289,21 +367,45 @@ enum Slot<T> {
     Value(T),
 }
 
+/// A one-word shared class name. Class names repeat across nearly every
+/// node, so the record keeps a thin pointer to an interned `Arc<str>`; that
+/// inner Arc is what `name` shares when an instance keeps its default Name.
+#[derive(Clone, Debug)]
+struct ClassName(Arc<Arc<str>>);
+
+impl std::ops::Deref for ClassName {
+    type Target = Arc<str>;
+    fn deref(&self) -> &Arc<str> {
+        &self.0
+    }
+}
+
+impl PartialEq for ClassName {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || self.0.as_ref() == other.0.as_ref()
+    }
+}
+
 #[derive(Clone, Debug)]
 struct NodeRecord {
     id: Arc<str>,
-    class_name: Arc<str>,
+    class_name: ClassName,
     name: Option<Arc<str>>,
     parent: Option<Arc<str>>,
-    flags: u8,
     properties: PackedProperties,
     // Encodes the received metadata object into the same compact COW backing
     // used for properties. Large per-node origin and attribute maps otherwise
     // allocate a separate JSON tree for every replicated instance.
     metadata: PackedMetadata,
-    // Internal provenance for runtime projection; intentionally not serialized.
-    created_sequence: u64,
+    // Presence flags in the top byte; the low 56 bits are the internal created
+    // sequence (provenance for runtime projection, intentionally not
+    // serialized). One word keeps the record at 112 bytes, so its Arc fits
+    // the allocator's 128-byte class instead of 160.
+    seq_flags: u64,
 }
+
+/// Largest created sequence a record can hold beside its flags byte.
+const MAX_CREATED_SEQUENCE: u64 = (1 << 56) - 1;
 
 const NAME_PRESENT: u8 = 1;
 const PARENT_PRESENT: u8 = 2;
@@ -316,89 +418,147 @@ impl<T> Slot<T> {
 }
 
 impl NodeRecord {
+    #[inline]
+    fn flags(&self) -> u8 {
+        (self.seq_flags >> 56) as u8
+    }
+    #[inline]
+    fn set_flags(&mut self, flags: u8) {
+        self.seq_flags = (self.seq_flags & MAX_CREATED_SEQUENCE) | (u64::from(flags) << 56);
+    }
+    #[inline]
+    fn created_sequence_value(&self) -> u64 {
+        self.seq_flags & MAX_CREATED_SEQUENCE
+    }
+    fn set_created_sequence(&mut self, sequence: u64) -> Result<(), String> {
+        if sequence > MAX_CREATED_SEQUENCE {
+            return Err("world create sequence exceeds 2^56".into());
+        }
+        self.seq_flags = (self.seq_flags & !MAX_CREATED_SEQUENCE) | sequence;
+        self.set_flags(self.flags() | CREATED_SEQUENCE_PRESENT);
+        Ok(())
+    }
     fn name_slot(&self) -> Slot<&Arc<str>> {
         match self.name.as_ref() {
             Some(value) => Slot::Value(value),
-            None if self.flags & NAME_PRESENT != 0 => Slot::Null,
+            None if self.flags() & NAME_PRESENT != 0 => Slot::Null,
             None => Slot::Missing,
         }
     }
     fn parent_slot(&self) -> Slot<&Arc<str>> {
         match self.parent.as_ref() {
             Some(value) => Slot::Value(value),
-            None if self.flags & PARENT_PRESENT != 0 => Slot::Null,
+            None if self.flags() & PARENT_PRESENT != 0 => Slot::Null,
             None => Slot::Missing,
         }
     }
     fn set_name(&mut self, name: Slot<Arc<str>>) {
-        if matches!(name, Slot::Missing) { self.flags &= !NAME_PRESENT; }
-        else { self.flags |= NAME_PRESENT; }
+        if matches!(name, Slot::Missing) { self.set_flags(self.flags() & !NAME_PRESENT); }
+        else { self.set_flags(self.flags() | NAME_PRESENT); }
         self.name = name.into_value();
     }
 
-    fn parse(value: &Value, pool: &mut InternPool) -> Result<Self, String> {
-        Self::parse_with_shared(value, pool, None)
-    }
-
-    fn parse_with_shared(
+    fn parse_in_world(
         value: &Value,
         pool: &mut InternPool,
         shared: Option<&SharedPayloadResolver<'_>>,
+        existing_world: Option<&WorldData>,
     ) -> Result<Self, String> {
         let object = value.as_object().ok_or("world node must be an object")?;
-        let id = required_string(object.get("id"), "node id")?;
-        let class_name = required_string(object.get("class_name"), "node class_name")?;
-        let name = object
-            .get("name")
-            .map(|v| parse_name_slot(v, pool))
-            .transpose()?
-            .unwrap_or(Slot::Missing);
-        let parent = object
-            .get("parent")
-            .map(|v| parse_parent_slot(v, pool))
-            .transpose()?
-            .unwrap_or(Slot::Missing);
+        let id = required_str(object.get("id"), "node id")?;
+        let class_name_str = required_str(object.get("class_name"), "node class_name")?;
+        let name_raw = match object.get("name") {
+            None => Slot::Missing,
+            Some(v) => validate_name_slot(v)?,
+        };
+        let parent_raw = match object.get("parent") {
+            None => Slot::Missing,
+            Some(v) => validate_parent_slot(v)?,
+        };
 
         let properties_present = object.contains_key("properties");
         let properties_value = object.get("properties");
         let properties_null = matches!(properties_value, Some(Value::Null));
         let properties = match properties_value {
-            Some(Value::Object(values)) if crate::lightweight::enabled() =>
-                PackedProperties::new_with_shared(&crate::lightweight::filter_map(values), shared)?,
+            Some(Value::Object(values)) if crate::lightweight::enabled() => {
+                PackedProperties::new_filtered_with_shared(values, shared, |key| {
+                    !crate::lightweight::omitted(key)
+                })?
+            }
             Some(Value::Object(values)) => PackedProperties::new_with_shared(values, shared)?,
-            None | Some(Value::Null) => PackedProperties::new(&Map::new())?,
+            None | Some(Value::Null) => PackedProperties::empty(),
             Some(_) => return Err(format!("node {id:?} properties must be an object or null")),
         };
 
-        let mut metadata = Map::new();
-        for (key, value) in object {
-            if matches!(
+        let has_extra_metadata = object.keys().any(|key| {
+            !matches!(
                 key.as_str(),
                 "id" | "class_name" | "name" | "parent" | "properties"
-            ) {
-                continue;
+            )
+        });
+        let packed_metadata = if !has_extra_metadata {
+            PackedMetadata::empty()
+        } else {
+            let mut metadata = Map::new();
+            for (key, value) in object {
+                if matches!(
+                    key.as_str(),
+                    "id" | "class_name" | "name" | "parent" | "properties"
+                ) {
+                    continue;
+                }
+                let value = if crate::lightweight::enabled()
+                    && matches!(key.as_str(), "origins" | "property_revisions")
+                {
+                    value
+                        .as_object()
+                        .map(|values| Value::Object(crate::lightweight::filter_map(values)))
+                        .unwrap_or_else(|| value.clone())
+                } else {
+                    value.clone()
+                };
+                metadata.insert(key.clone(), value);
             }
-            let value = if crate::lightweight::enabled() && matches!(key.as_str(),"origins"|"property_revisions") {
-                value.as_object().map(|values|Value::Object(crate::lightweight::filter_map(values)))
-                    .unwrap_or_else(||value.clone())
-            } else { value.clone() };
-            metadata.insert(key.clone(), value);
-        }
+            PackedMetadata::new(&metadata)?
+        };
+
+        let class_name = pool.class(class_name_str);
+        // ~80%+ of replicated instances keep their default Name == ClassName;
+        // clone the just-interned Arc<str> without a second hash or pool lock.
+        let name = match name_raw {
+            Slot::Missing => Slot::Missing,
+            Slot::Null => Slot::Null,
+            Slot::Value(s) if s == class_name.as_ref() => Slot::Value(Arc::clone(&class_name)),
+            Slot::Value(s) => Slot::Value(pool.get(s)),
+        };
+        let parent = match parent_raw {
+            Slot::Missing => Slot::Missing,
+            Slot::Null => Slot::Null,
+            Slot::Value(s) => {
+                if let Some(parent_node) = existing_world.and_then(|world| world.get(s)) {
+                    Slot::Value(Arc::clone(&parent_node.id))
+                } else {
+                    Slot::Value(pool.get(s))
+                }
+            }
+        };
+
         Ok(Self {
             // Node IDs are unique. Sharing the record/order Arc is enough;
             // a weak interner bucket per leaf costs more than it can save.
-            // Parent strings, class names and names still use the interner.
-            id: Arc::from(id.as_str()),
-            class_name: pool.get(&class_name),
-            flags: u8::from(!matches!(name, Slot::Missing)) * NAME_PRESENT
-                | u8::from(!matches!(parent, Slot::Missing)) * PARENT_PRESENT
-                | u8::from(properties_present) * PROPERTIES_PRESENT
-                | u8::from(properties_null) * PROPERTIES_NULL,
+            // Parent strings reuse live parent IDs or fall back to the interner.
+            id: Arc::from(id),
+            class_name,
+            seq_flags: u64::from(
+                u8::from(!matches!(name, Slot::Missing)) * NAME_PRESENT
+                    | u8::from(!matches!(parent, Slot::Missing)) * PARENT_PRESENT
+                    | u8::from(properties_present) * PROPERTIES_PRESENT
+                    | u8::from(properties_null) * PROPERTIES_NULL,
+            ) << 56,
             name: name.into_value(),
             parent: parent.into_value(),
             properties,
-            metadata: PackedMetadata::new(&metadata)?,
-            created_sequence: 0,
+            metadata: packed_metadata,
         })
     }
 
@@ -425,7 +585,7 @@ impl NodeRecord {
         shared: Option<&SharedPayloadResolver<'_>>,
     ) -> Result<(), String> {
         self.properties.set_with_shared(key, value, shared)?;
-        self.flags = (self.flags | PROPERTIES_PRESENT) & !PROPERTIES_NULL;
+        self.set_flags((self.flags() | PROPERTIES_PRESENT) & !PROPERTIES_NULL);
         Ok(())
     }
 
@@ -436,7 +596,7 @@ impl NodeRecord {
         shared: Option<&SharedPayloadResolver<'_>>,
     ) -> Result<(), String> {
         self.properties.set_ref_with_shared(key, value, shared)?;
-        self.flags = (self.flags | PROPERTIES_PRESENT) & !PROPERTIES_NULL;
+        self.set_flags((self.flags() | PROPERTIES_PRESENT) & !PROPERTIES_NULL);
         Ok(())
     }
 
@@ -448,7 +608,7 @@ impl NodeRecord {
     ) -> Result<(), String> {
         self.properties
             .set_shared_payload(key, payload, force_bytes)?;
-        self.flags = (self.flags | PROPERTIES_PRESENT) & !PROPERTIES_NULL;
+        self.set_flags((self.flags() | PROPERTIES_PRESENT) & !PROPERTIES_NULL);
         Ok(())
     }
 
@@ -457,13 +617,13 @@ impl NodeRecord {
             return Ok(());
         }
         self.properties.set_shared_payloads(values)?;
-        self.flags = (self.flags | PROPERTIES_PRESENT) & !PROPERTIES_NULL;
+        self.set_flags((self.flags() | PROPERTIES_PRESENT) & !PROPERTIES_NULL);
         Ok(())
     }
 
     fn set_parent(&mut self, parent: Slot<Arc<str>>) {
-        if matches!(parent, Slot::Missing) { self.flags &= !PARENT_PRESENT; }
-        else { self.flags |= PARENT_PRESENT; }
+        if matches!(parent, Slot::Missing) { self.set_flags(self.flags() & !PARENT_PRESENT); }
+        else { self.set_flags(self.flags() | PARENT_PRESENT); }
         self.parent = parent.into_value();
     }
 
@@ -492,8 +652,8 @@ impl NodeRecord {
                 object.insert("parent".into(), Value::String(parent.to_string()));
             }
         }
-        if self.flags & PROPERTIES_PRESENT != 0 {
-            if self.flags & PROPERTIES_NULL != 0 {
+        if self.flags() & PROPERTIES_PRESENT != 0 {
+            if self.flags() & PROPERTIES_NULL != 0 {
                 object.insert("properties".into(), Value::Null);
             } else {
                 let values = self.properties.unpack();
@@ -507,15 +667,25 @@ impl NodeRecord {
     }
 
     fn estimated_bytes(&self, seen_strings: &mut HashSet<*const ()>) -> usize {
-        let properties = self.properties.stored_bytes();
-        let metadata = self.metadata.stored_bytes();
+        // `size_of::<Self>()` already counts the inline `PackedProperties` and
+        // `PackedMetadata` fields; add only out-of-line property buffers and
+        // count each shared `Arc<MetadataBacking>` allocation once.
+        let properties_heap = self
+            .properties
+            .stored_bytes()
+            .saturating_sub(size_of::<PackedProperties>());
+        let metadata_heap = if seen_strings.insert(Arc::as_ptr(&self.metadata.0) as *const ()) {
+            self.metadata.stored_bytes() + 2 * size_of::<usize>()
+        } else {
+            0
+        };
         size_of::<Self>()
             + interned_string_bytes(&self.id, seen_strings)
             + interned_string_bytes(&self.class_name, seen_strings)
             + slot_string_bytes(&self.name, seen_strings)
             + slot_string_bytes(&self.parent, seen_strings)
-            + properties
-            + metadata
+            + properties_heap
+            + metadata_heap
             + 2 * size_of::<usize>()
     }
 }
@@ -548,6 +718,10 @@ struct InternPool {
 #[derive(Default)]
 struct InternPoolState {
     buckets: HashMap<u64, InternBucket>,
+    // Thin class handles keyed by their interned string's address. A live
+    // handle keeps that string alive, so a live entry's key cannot be reused.
+    classes: HashMap<usize, std::sync::Weak<Arc<str>>>,
+    class_prune_at: usize,
     // Round-robin hash queue contains each current bucket once. This avoids a
     // full HashMap sweep during ordinary lookups.
     prune_order: VecDeque<u64>,
@@ -605,6 +779,25 @@ impl InternBucket {
 }
 
 impl InternPool {
+    fn class(&mut self, value: &str) -> ClassName {
+        let name = self.get(value);
+        let key = Arc::as_ptr(&name) as *const u8 as usize;
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = state.classes.get(&key).and_then(std::sync::Weak::upgrade) {
+            return ClassName(existing);
+        }
+        if state.classes.len() >= state.class_prune_at.max(64) {
+            state.classes.retain(|_, handle| handle.strong_count() > 0);
+            state.class_prune_at = state.classes.len() * 2;
+        }
+        let handle = Arc::new(name);
+        state.classes.insert(key, Arc::downgrade(&handle));
+        ClassName(handle)
+    }
+
     fn get(&mut self, value: &str) -> Arc<str> {
         let mut hasher = DefaultHasher::new();
         value.hash(&mut hasher);
@@ -699,18 +892,36 @@ impl InternPoolState {
                 self.prune_order.push_back(hash);
             }
         }
-        if self.prune_order.capacity() >= INTERN_SHRINK_MIN_CAPACITY
-            && self.prune_order.len() <= INTERN_SHRINK_MAX_LEN
-        {
-            self.prune_order.shrink_to_fit();
+        if self.prune_order.capacity() >= INTERN_SHRINK_MIN_CAPACITY {
+            if self.prune_order.len() <= INTERN_SHRINK_MAX_LEN {
+                self.prune_order.shrink_to_fit();
+            } else if self.prune_order.capacity() > self.prune_order.len().saturating_mul(4) {
+                let target = self.prune_order.len().saturating_mul(2);
+                self.prune_order.shrink_to(target);
+            }
         }
         // This runs only when the table is sparse; HashMap::shrink_to_fit may
         // still inspect old capacity, so entry-check limits are not a strict
         // worst-case bound on total maintenance time.
-        if self.buckets.capacity() >= INTERN_SHRINK_MIN_CAPACITY
+        if self.buckets.capacity() >= INTERN_SHRINK_MIN_CAPACITY {
+            if self.buckets.len() <= INTERN_SHRINK_MAX_LEN {
+                self.buckets.shrink_to_fit();
+            } else if self.buckets.capacity() > self.buckets.len().saturating_mul(4) {
+                let target = self.buckets.len().saturating_mul(2);
+                self.buckets.shrink_to(target);
+            }
+        }
+        if self.classes.capacity() >= INTERN_SHRINK_MIN_CAPACITY
             && self.buckets.len() <= INTERN_SHRINK_MAX_LEN
         {
-            self.buckets.shrink_to_fit();
+            self.classes.retain(|_, handle| handle.strong_count() > 0);
+            if self.classes.len() <= INTERN_SHRINK_MAX_LEN {
+                self.classes.shrink_to_fit();
+            } else if self.classes.capacity() > self.classes.len().saturating_mul(4) {
+                let target = self.classes.len().saturating_mul(2);
+                self.classes.shrink_to(target);
+            }
+            self.class_prune_at = self.classes.len() * 2;
         }
     }
 
@@ -759,6 +970,29 @@ impl ReceiptOrder {
     fn get_mut(&mut self, position: usize) -> Option<&mut Option<Arc<str>>> {
         if position >= self.len { return None; }
         Arc::make_mut(&mut self.chunks[position / Self::CHUNK]).get_mut(position % Self::CHUNK)
+    }
+    fn trim_trailing_empty(&mut self) {
+        while let Some(last) = self.chunks.last() {
+            if last.iter().all(Option::is_none) {
+                self.chunks.pop();
+            } else {
+                break;
+            }
+        }
+        if self.chunks.is_empty() {
+            self.len = 0;
+            self.chunks.shrink_to_fit();
+        } else {
+            let full_before_last = (self.chunks.len() - 1) * Self::CHUNK;
+            let last_len = self.chunks.last().unwrap().len();
+            self.len = full_before_last + last_len;
+            if self.chunks.capacity() >= 16
+                && self.chunks.capacity() > self.chunks.len().saturating_mul(4)
+            {
+                let target = self.chunks.len().saturating_mul(2);
+                self.chunks.shrink_to(target);
+            }
+        }
     }
     fn storage_bytes(&self) -> usize {
         self.chunks.capacity() * size_of::<Arc<Vec<Option<Arc<str>>>>>()
@@ -823,11 +1057,41 @@ impl WorldData {
         let removed = Arc::make_mut(&mut self.shards[index]).remove(id);
         let Some((record, position)) = removed else { return false };
         self.node_count = self.node_count.saturating_sub(1);
-        if let Some(slot) = Arc::make_mut(&mut self.order).get_mut(position) {
+        if self.node_count == 0 {
+            self.order = Arc::new(ReceiptOrder::default());
+        } else if let Some(slot) = Arc::make_mut(&mut self.order).get_mut(position) {
             *slot = None;
         }
         drop(record);
         true
+    }
+
+    fn compact_if_sparse(&mut self) {
+        if self.node_count == 0 {
+            if self.order.len() > 0 || self.order.chunks.capacity() > 0 {
+                self.order = Arc::new(ReceiptOrder::default());
+            }
+            return;
+        }
+        Arc::make_mut(&mut self.order).trim_trailing_empty();
+        if self.order.len() >= 1024 && self.order.len() > self.node_count.saturating_mul(4) {
+            let mut compacted = ReceiptOrder::default();
+            for id in self.order.iter().flatten() {
+                let new_pos = compacted.len();
+                compacted.push(Some(Arc::clone(id)));
+                let shard_idx = Self::shard_index(id);
+                let shard = Arc::make_mut(&mut self.shards[shard_idx]);
+                let hash = shard.hash(id);
+                if let Some((_, pos)) = shard
+                    .entries
+                    .find_mut(hash, |(node, _)| node.id.as_ref() == id.as_ref())
+                {
+                    *pos = new_pos;
+                }
+            }
+            compacted.chunks.shrink_to_fit();
+            self.order = Arc::new(compacted);
+        }
     }
 
     fn estimated_bytes(&self) -> usize {
@@ -907,7 +1171,7 @@ impl WorldStore {
         }
         data.metadata = Arc::new(metadata);
         for value in nodes {
-            let node = NodeRecord::parse(value, &mut pool)?;
+            let node = NodeRecord::parse_in_world(value, &mut pool, None, Some(&data))?;
             if data.get(&node.id).is_some() {
                 return Err(format!("duplicate world node id {:?}", node.id));
             }
@@ -938,6 +1202,7 @@ impl WorldStore {
         self.apply_delta_internal(delta, shared, &[], &[])
     }
 
+    #[cfg(test)]
     pub(crate) fn apply_compact_delta(
         &mut self,
         delta: &Value,
@@ -1014,8 +1279,24 @@ impl WorldStore {
                 let mut changed = (*record).clone();
                 for (key, value) in fields {
                     match key.as_str() {
-                        "Parent" => changed.set_parent(parse_parent_slot(value, &mut self.pool)?),
-                        "Name" => changed.set_name(parse_name_slot(value, &mut self.pool)?),
+                        "Parent" => {
+                            let next_parent = resolve_parent_slot(
+                                value,
+                                changed.parent.as_ref(),
+                                Some(&next),
+                                &mut self.pool,
+                            )?;
+                            changed.set_parent(next_parent);
+                        }
+                        "Name" => {
+                            let next_name = resolve_name_slot(
+                                value,
+                                &changed.class_name,
+                                changed.name.as_ref(),
+                                &mut self.pool,
+                            )?;
+                            changed.set_name(next_name);
+                        }
                         _ => changed.set_property_ref_with_shared(key, value, shared)?,
                     }
                 }
@@ -1024,6 +1305,8 @@ impl WorldStore {
             self.pending_sets = still;
         }
         let mut last_action_sequence = self.data.sequence;
+        let mut lazy_children: Option<HashMap<Arc<str>, Vec<Arc<str>>>> = None;
+        let mut removed_any = false;
         for (action_index, action) in actions.iter().enumerate() {
             let object = action
                 .as_object()
@@ -1050,8 +1333,12 @@ impl WorldStore {
             match kind {
                 "create" => {
                     let node_value = object.get("node").ok_or("create action node is missing")?;
-                    let mut node =
-                        NodeRecord::parse_with_shared(node_value, &mut self.pool, shared)?;
+                    let mut node = NodeRecord::parse_in_world(
+                        node_value,
+                        &mut self.pool,
+                        shared,
+                        Some(&next),
+                    )?;
                     if let Some(binding) = creates.remove(&action_index) {
                         let headers = node_value.get("properties").and_then(Value::as_object)
                             .ok_or("compact create properties header must be an object")?;
@@ -1061,9 +1348,13 @@ impl WorldStore {
                             }
                         }
                         node.properties = if crate::lightweight::enabled() {
-                            PackedProperties::new(&crate::lightweight::filter_map(&binding.properties.unpack()))?
-                        } else { binding.properties.as_ref().clone() };
-                        node.flags = (node.flags | PROPERTIES_PRESENT) & !PROPERTIES_NULL;
+                            binding
+                                .properties
+                                .filter_retained(|key| !crate::lightweight::omitted(key))?
+                        } else {
+                            binding.properties.as_ref().clone()
+                        };
+                        node.set_flags((node.flags() | PROPERTIES_PRESENT) & !PROPERTIES_NULL);
                     }
                     if let Some(properties) =
                         node_value.get("properties").and_then(Value::as_object)
@@ -1075,7 +1366,7 @@ impl WorldStore {
                             {
                                 if crate::lightweight::omitted(property) { continue; }
                                 shared_values.push(SharedPropertyValue {
-                                    key: property.clone(),
+                                    key: intern_property_key(property),
                                     payload,
                                     force_bytes,
                                 });
@@ -1083,32 +1374,30 @@ impl WorldStore {
                         }
                         node.set_shared_properties(shared_values)?;
                     }
-                    node.created_sequence = sequence;
-                    node.flags |= CREATED_SEQUENCE_PRESENT;
-                    let action_id = match object.get("id") {
-                        Some(value) => {
-                            let id = required_string(Some(value), "create id")?;
-                            if node.id.as_ref() != id {
-                                return Err("create action id differs from node id".into());
-                            }
-                            id
-                        }
-                        None => node.id.to_string(),
-                    };
-                    if let Some(existing) = next.get(&action_id) {
-                        if existing.class_name != node.class_name {
-                            return Err(format!("replicated instance {action_id:?} changed class"));
+                    node.set_created_sequence(sequence)?;
+                    if let Some(value) = object.get("id") {
+                        let id = required_str(Some(value), "create id")?;
+                        if node.id.as_ref() != id {
+                            return Err("create action id differs from node id".into());
                         }
                     }
+                    let existing_present = if let Some(existing) = next.get(&node.id) {
+                        if existing.class_name != node.class_name {
+                            return Err(format!("replicated instance {:?} changed class", node.id));
+                        }
+                        true
+                    } else {
+                        false
+                    };
                     let attributes = crate::received_attributes::creation(
                         node.property("AttributesReplicate").as_ref(),
-                        next.get(&action_id).is_none()
+                        !existing_present
                             && node_value.get("attributes_known").is_none()
                             && node_value["received_creation_complete"] == Value::Bool(true),
                     );
                     let tags = crate::received_tags::creation(
                         node.property("Tags").as_ref(),
-                        next.get(&action_id).is_none()
+                        !existing_present
                             && node_value.get("collection_tags_known").is_none()
                             && node_value.get("collection_tags").is_none()
                             && node_value["received_creation_complete"] == Value::Bool(true),
@@ -1120,17 +1409,18 @@ impl WorldStore {
                         node.metadata = PackedMetadata::new(&metadata)?;
                     }
                     next.insert(node);
+                    lazy_children = None;
                     if next.node_count > MAX_NODES {
                         return Err("world delta exceeds 400000 nodes".into());
                     }
                 }
                 "set" => {
-                    let id = required_string(object.get("id"), "set id")?;
+                    let id = required_str(object.get("id"), "set id")?;
                     let fields = object
                         .get("fields")
                         .and_then(Value::as_object)
                         .ok_or("set action fields must be an object")?;
-                    let Some(record) = next.get(&id).cloned() else {
+                    let Some(record) = next.get(id).cloned() else {
                         compact_by_action.retain(|(index, _), _| *index != action_index);
                         if self.pending_sets.len() >= 20_000 {
                             self.pending_sets.remove(0);
@@ -1146,9 +1436,24 @@ impl WorldStore {
                         }
                         match key.as_str() {
                             "Parent" => {
-                                changed.set_parent(parse_parent_slot(value, &mut self.pool)?)
+                                let next_parent = resolve_parent_slot(
+                                    value,
+                                    changed.parent.as_ref(),
+                                    Some(&next),
+                                    &mut self.pool,
+                                )?;
+                                changed.set_parent(next_parent);
+                                lazy_children = None;
                             }
-                            "Name" => changed.set_name(parse_name_slot(value, &mut self.pool)?),
+                            "Name" => {
+                                let next_name = resolve_name_slot(
+                                    value,
+                                    &changed.class_name,
+                                    changed.name.as_ref(),
+                                    &mut self.pool,
+                                )?;
+                                changed.set_name(next_name);
+                            }
                             _ => {
                                 if let Some((payload, force_bytes)) =
                                     compact_by_action.remove(&(action_index, key.as_str()))
@@ -1217,11 +1522,15 @@ impl WorldStore {
                     next.replace_record(changed);
                 }
                 "remove" => {
-                    let id = required_string(object.get("id"), "remove id")?;
-                    remove_subtree(&mut next, &id);
+                    let id = required_str(object.get("id"), "remove id")?;
+                    if next.get(id).is_some() {
+                        let children = lazy_children.get_or_insert_with(|| build_children_map(&next));
+                        remove_subtree_with_children(&mut next, children, id);
+                        removed_any = true;
+                    }
                 }
                 "attribute" => {
-                    let id = required_string(object.get("id"), "attribute id")?;
+                    let id = required_str(object.get("id"), "attribute id")?;
                     let update = object
                         .get("attribute_update")
                         .and_then(Value::as_object)
@@ -1231,7 +1540,7 @@ impl WorldStore {
                         .get("known")
                         .and_then(Value::as_bool)
                         .ok_or("attribute known flag must be a boolean")?;
-                    if let Some(record) = next.get(&id).cloned() {
+                    if let Some(record) = next.get(id).cloned() {
                         let mut changed = record.as_ref().clone();
                         let mut metadata = changed.metadata.unpack();
                         let mut attributes = metadata
@@ -1273,6 +1582,17 @@ impl WorldStore {
         }
         if !creates.is_empty() {
             return Err("compact create binding did not match an action".into());
+        }
+        if removed_any {
+            next.compact_if_sparse();
+        }
+        if self.pending_sets.is_empty() && self.pending_sets.capacity() > 0 {
+            self.pending_sets.shrink_to_fit();
+        } else if self.pending_sets.capacity() >= 64
+            && self.pending_sets.capacity() > self.pending_sets.len().saturating_mul(4)
+        {
+            let target = self.pending_sets.len().saturating_mul(2);
+            self.pending_sets.shrink_to(target);
         }
         next.sequence = target_sequence;
         self.data = Arc::new(next);
@@ -1326,12 +1646,20 @@ impl WorldStore {
                 .is_some_and(|sequence| sequence <= through_sequence)
         }) {
             let data = Arc::make_mut(&mut self.data);
-            Arc::make_mut(&mut data.events).retain(|event| {
+            let events = Arc::make_mut(&mut data.events);
+            events.retain(|event| {
                 event
                     .get("sequence")
                     .and_then(Value::as_u64)
                     .is_none_or(|sequence| sequence > through_sequence)
             });
+            if events.is_empty() && events.capacity() > 0 {
+                *events = Vec::new();
+            } else if events.capacity() >= 64 && events.capacity() > events.len().saturating_mul(4)
+            {
+                let target = events.len().saturating_mul(2).max(16);
+                events.shrink_to(target);
+            }
         }
     }
 
@@ -1556,8 +1884,18 @@ impl WorldView {
             return self.reparent_value(id, &value);
         }
         if key == "Name" {
-            let name = parse_name_slot(&value, &mut InternPool::default())?;
             let mut record = self.node(id).ok_or("view node not found")?.clone();
+            let name = match validate_name_slot(&value)? {
+                Slot::Missing => Slot::Missing,
+                Slot::Null => Slot::Null,
+                Slot::Value(s) if s == record.class_name.as_ref() => {
+                    Slot::Value(Arc::clone(&record.class_name))
+                }
+                Slot::Value(s) if record.name.as_deref() == Some(s) => {
+                    Slot::Value(Arc::clone(record.name.as_ref().unwrap()))
+                }
+                Slot::Value(s) => Slot::Value(Arc::from(s)),
+            };
             record.set_name(name);
             self.overlay.insert(record.id.clone(), Arc::new(record));
             return Ok(());
@@ -1569,7 +1907,18 @@ impl WorldView {
     }
 
     fn reparent_value(&mut self, id: &str, value: &Value) -> Result<(), String> {
-        let parent = parse_parent_slot(value, &mut InternPool::default())?;
+        let parsed = validate_parent_slot(value)?;
+        let parent = match parsed {
+            Slot::Missing => Slot::Missing,
+            Slot::Null => Slot::Null,
+            Slot::Value(s) => {
+                if let Some(existing) = self.node(s) {
+                    Slot::Value(Arc::clone(&existing.id))
+                } else {
+                    Slot::Value(Arc::from(s))
+                }
+            }
+        };
         let mut record = self.node(id).ok_or("view node not found")?.clone();
         record.set_parent(parent);
         self.overlay.insert(record.id.clone(), Arc::new(record));
@@ -1577,7 +1926,16 @@ impl WorldView {
     }
 
     pub fn reparent(&mut self, id: &str, parent: Option<&str>) -> Result<(), String> {
-        let parent = parent.map_or(Slot::Null, |value| Slot::Value(Arc::from(value)));
+        let parent = match parent {
+            None => Slot::Null,
+            Some(s) => {
+                if let Some(existing) = self.node(s) {
+                    Slot::Value(Arc::clone(&existing.id))
+                } else {
+                    Slot::Value(Arc::from(s))
+                }
+            }
+        };
         let mut record = self.node(id).ok_or("view node not found")?.clone();
         record.set_parent(parent);
         self.overlay.insert(record.id.clone(), Arc::new(record));
@@ -1592,10 +1950,10 @@ impl WorldView {
         for candidate in self.ids() {
             if let Some(parent) = self
                 .node(candidate.as_ref())
-                .and_then(NodeRecord::parent_id)
+                .and_then(|node| node.parent.as_ref())
             {
                 children
-                    .entry(Arc::from(parent))
+                    .entry(Arc::clone(parent))
                     .or_default()
                     .push(candidate);
             }
@@ -1615,6 +1973,14 @@ impl WorldView {
         for id in seen {
             self.overlay.remove(id.as_ref());
             self.removed.insert(id);
+        }
+        if self.overlay.is_empty() && self.overlay.capacity() >= 16 {
+            self.overlay.shrink_to_fit();
+        } else if self.overlay.capacity() >= 64
+            && self.overlay.capacity() > self.overlay.len().saturating_mul(4)
+        {
+            let target = self.overlay.len().saturating_mul(2);
+            self.overlay.shrink_to(target);
         }
         Ok(())
     }
@@ -1642,6 +2008,51 @@ impl WorldView {
                 .map(|id| id.len() + size_of::<Arc<str>>())
                 .sum::<usize>()
             + self.new_order.len() * size_of::<Arc<str>>()
+    }
+
+    /// The `to_snapshot` document without its `nodes` array: top-level
+    /// metadata plus this view's sequence.
+    pub fn snapshot_header(&self) -> Map<String, Value> {
+        let mut object = Map::new();
+        for (key, value) in self.base.metadata.iter() {
+            object.insert(key.to_string(), value.as_ref().clone());
+        }
+        object.insert("sequence".into(), Value::Number(Number::from(self.sequence)));
+        object
+    }
+
+    /// Materialize `to_snapshot`'s nodes one at a time, in the same order.
+    /// A caller that reduces each node (for example by dropping property
+    /// sections another view already shares) never holds the whole world as
+    /// JSON, which for large places is several KiB per instance.
+    pub fn for_each_snapshot_node(
+        &self,
+        mut visit: impl FnMut(Value) -> Result<(), String>,
+    ) -> Result<usize, String> {
+        let mut count = 0;
+        for id in self.base.order.iter().flatten() {
+            if self.removed.contains(id.as_ref()) {
+                continue;
+            }
+            let node = match self.overlay.get(id.as_ref()) {
+                Some(overlay) => overlay.as_ref(),
+                None => match self.base.get(id) {
+                    Some(node) => node.as_ref(),
+                    None => continue,
+                },
+            };
+            visit(node.to_json())?;
+            count += 1;
+        }
+        for id in &self.new_order {
+            if !self.removed.contains(id.as_ref()) && self.base.get(id).is_none() {
+                if let Some(node) = self.overlay.get(id) {
+                    visit(node.to_json())?;
+                    count += 1;
+                }
+            }
+        }
+        Ok(count)
     }
 
     pub fn to_snapshot(&self) -> Value {
@@ -1714,7 +2125,7 @@ impl ReadOnlyNode {
 
     /// Receipt sequence of the create action, or None for initial snapshot nodes.
     pub fn created_sequence(&self) -> Option<u64> {
-        (self.0.flags & CREATED_SEQUENCE_PRESENT != 0).then_some(self.0.created_sequence)
+        (self.0.flags() & CREATED_SEQUENCE_PRESENT != 0).then_some(self.0.created_sequence_value())
     }
 
     pub fn name(&self) -> ReadOnlyField<&str> {
@@ -1734,9 +2145,9 @@ impl ReadOnlyNode {
     }
 
     pub fn properties(&self) -> ReadOnlyField<Map<String, Value>> {
-        if self.0.flags & PROPERTIES_PRESENT == 0 {
+        if self.0.flags() & PROPERTIES_PRESENT == 0 {
             ReadOnlyField::Missing
-        } else if self.0.flags & PROPERTIES_NULL != 0 {
+        } else if self.0.flags() & PROPERTIES_NULL != 0 {
             ReadOnlyField::Null
         } else {
             ReadOnlyField::Value(self.0.properties.unpack())
@@ -1744,9 +2155,9 @@ impl ReadOnlyNode {
     }
 
     pub fn properties_len(&self) -> ReadOnlyField<usize> {
-        if self.0.flags & PROPERTIES_PRESENT == 0 {
+        if self.0.flags() & PROPERTIES_PRESENT == 0 {
             ReadOnlyField::Missing
-        } else if self.0.flags & PROPERTIES_NULL != 0 {
+        } else if self.0.flags() & PROPERTIES_NULL != 0 {
             ReadOnlyField::Null
         } else {
             ReadOnlyField::Value(self.0.properties.len())
@@ -1757,6 +2168,69 @@ impl ReadOnlyNode {
     /// an absent property returns `None`.
     pub fn property(&self, key: &str) -> Option<Value> {
         self.0.property(key)
+    }
+
+    /// Check whether `key` is present in the node's property map (including
+    /// explicit JSON null) without allocating `serde_json::Value`.
+    pub fn has_property(&self, key: &str) -> bool {
+        self.0.properties.contains_key(key)
+    }
+
+    /// Decode a boolean property directly from packed binary storage with zero
+    /// `serde_json::Value` or `Map` allocations on packed nodes.
+    pub fn property_bool(&self, key: &str) -> Option<bool> {
+        self.0.properties.get_bool(key)
+    }
+
+    /// Decode a signed 64-bit integer property directly from packed binary
+    /// storage with exact `serde_json::Value::as_i64` parity.
+    pub fn property_i64(&self, key: &str) -> Option<i64> {
+        self.0.properties.get_i64(key)
+    }
+
+    /// Decode a numeric property as `f64` directly from packed binary storage
+    /// with exact `serde_json::Value::as_f64` bit-level parity.
+    pub fn property_f64(&self, key: &str) -> Option<f64> {
+        self.0.properties.get_f64(key)
+    }
+
+    /// Borrow a string property directly from inline/typed or uncompressed
+    /// in-memory storage with zero allocations.
+    pub fn property_str(&self, key: &str) -> Option<&str> {
+        self.0.properties.get_str(key)
+    }
+
+    /// Read any string property (borrowing when inline/uncompressed, or
+    /// decoding `rbxassetid://` / compressed strings) without `Value` allocation.
+    pub fn property_cow_str(&self, key: &str) -> Option<std::borrow::Cow<'_, str>> {
+        self.0.properties.get_cow_str(key)
+    }
+
+    /// Decode a `$vector2` property directly from packed binary storage.
+    pub fn property_vec2(&self, key: &str) -> Option<[f64; 2]> {
+        self.0.properties.get_vec2(key)
+    }
+
+    /// Decode a `$vector3` property directly from packed binary storage.
+    pub fn property_vec3(&self, key: &str) -> Option<[f64; 3]> {
+        self.0.properties.get_vec3(key)
+    }
+
+    /// Decode a `$color3` property directly from packed binary storage.
+    pub fn property_color3(&self, key: &str) -> Option<[f64; 3]> {
+        self.0.properties.get_color3(key)
+    }
+
+    /// Decode a `$cframe` (or raw `position`/`rotation_id` frame) property
+    /// directly from packed binary storage into `(position, optional_3x3_matrix)`.
+    pub fn property_cframe(&self, key: &str) -> Option<([f64; 3], Option<[f64; 9]>)> {
+        self.0.properties.get_cframe(key)
+    }
+
+    /// Read an unsigned 64-bit integer from an object-valued metadata section
+    /// (such as `property_revisions`) without allocating `serde_json::Value`.
+    pub fn metadata_u64(&self, section: &str, key: &str) -> Option<u64> {
+        self.0.metadata.get_path_u64(section, key)
     }
 
     /// Return a node metadata object such as `origins`, `attributes`, or
@@ -1790,70 +2264,118 @@ pub struct MemoryUsage {
     pub total_estimated_bytes: usize,
 }
 
-fn parse_name_slot(value: &Value, pool: &mut InternPool) -> Result<Slot<Arc<str>>, String> {
+fn validate_name_slot(value: &Value) -> Result<Slot<&str>, String> {
     match value {
         Value::Null => Ok(Slot::Null),
-        Value::String(name) => Ok(Slot::Value(pool.get(name))),
+        Value::String(name) => Ok(Slot::Value(name.as_str())),
         _ => Err("Name must be a string or null".into()),
     }
 }
 
-fn parse_parent_slot(value: &Value, pool: &mut InternPool) -> Result<Slot<Arc<str>>, String> {
+fn validate_parent_slot(value: &Value) -> Result<Slot<&str>, String> {
     match value {
         Value::Null => Ok(Slot::Null),
-        Value::String(id) => Ok(Slot::Value(pool.get(id))),
+        Value::String(id) => Ok(Slot::Value(id.as_str())),
         Value::Object(object) if object.len() == 1 => object
             .get("$ref")
             .and_then(Value::as_str)
-            .map(|id| Slot::Value(pool.get(id)))
+            .map(Slot::Value)
             .ok_or("Parent reference must contain a string $ref".into()),
         _ => Err("Parent must be a string, a $ref object, or null".into()),
     }
 }
 
-fn required_string(value: Option<&Value>, label: &str) -> Result<String, String> {
-    value
-        .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
-        .map(ToOwned::to_owned)
-        .ok_or_else(|| format!("{label} must be a nonempty string"))
+fn resolve_name_slot(
+    value: &Value,
+    class_name: &Arc<str>,
+    current_name: Option<&Arc<str>>,
+    pool: &mut InternPool,
+) -> Result<Slot<Arc<str>>, String> {
+    match validate_name_slot(value)? {
+        Slot::Missing => Ok(Slot::Missing),
+        Slot::Null => Ok(Slot::Null),
+        Slot::Value(name) if name == class_name.as_ref() => Ok(Slot::Value(Arc::clone(class_name))),
+        Slot::Value(name) if current_name.map(Arc::as_ref) == Some(name) => {
+            Ok(Slot::Value(Arc::clone(current_name.unwrap())))
+        }
+        Slot::Value(name) => Ok(Slot::Value(pool.get(name))),
+    }
 }
 
-fn remove_subtree(data: &mut WorldData, root: &str) {
-    if data.get(root).is_none() {
-        return;
-    }
-    let mut children: HashMap<Arc<str>, Vec<Arc<str>>> = HashMap::new();
-    for shard in &data.shards {
-        for node in shard.values() {
-            if let Some(parent) = node.parent_id() {
-                children
-                    .entry(Arc::from(parent))
-                    .or_default()
-                    .push(node.id.clone());
+fn resolve_parent_slot(
+    value: &Value,
+    current_parent: Option<&Arc<str>>,
+    world: Option<&WorldData>,
+    pool: &mut InternPool,
+) -> Result<Slot<Arc<str>>, String> {
+    match validate_parent_slot(value)? {
+        Slot::Missing => Ok(Slot::Missing),
+        Slot::Null => Ok(Slot::Null),
+        Slot::Value(id) if current_parent.map(Arc::as_ref) == Some(id) => {
+            Ok(Slot::Value(Arc::clone(current_parent.unwrap())))
+        }
+        Slot::Value(id) => {
+            if let Some(parent_node) = world.and_then(|data| data.get(id)) {
+                Ok(Slot::Value(Arc::clone(&parent_node.id)))
+            } else {
+                Ok(Slot::Value(pool.get(id)))
             }
         }
     }
-    let mut pending = vec![root.to_owned()];
+}
+
+fn required_str<'a>(value: Option<&'a Value>, label: &str) -> Result<&'a str, String> {
+    value
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| format!("{label} must be a nonempty string"))
+}
+
+fn required_string(value: Option<&Value>, label: &str) -> Result<String, String> {
+    required_str(value, label).map(ToOwned::to_owned)
+}
+
+fn build_children_map(data: &WorldData) -> HashMap<Arc<str>, Vec<Arc<str>>> {
+    let mut children: HashMap<Arc<str>, Vec<Arc<str>>> = HashMap::new();
+    for shard in &data.shards {
+        for node in shard.values() {
+            if let Some(parent) = &node.parent {
+                children
+                    .entry(Arc::clone(parent))
+                    .or_default()
+                    .push(Arc::clone(&node.id));
+            }
+        }
+    }
+    children
+}
+
+fn remove_subtree_with_children(
+    data: &mut WorldData,
+    children: &HashMap<Arc<str>, Vec<Arc<str>>>,
+    root: &str,
+) {
+    let Some(root_record) = data.get(root) else {
+        return;
+    };
+    let mut pending = vec![Arc::clone(&root_record.id)];
     let mut seen = HashSet::new();
     let mut cursor = 0;
     while cursor < pending.len() {
-        let parent = pending[cursor].clone();
+        let parent = Arc::clone(&pending[cursor]);
         cursor += 1;
-        if !seen.insert(parent.clone()) {
+        if !seen.insert(Arc::clone(&parent)) {
             continue;
         }
-        if let Some(descendants) = children.get(parent.as_str()) {
+        if let Some(descendants) = children.get(parent.as_ref()) {
             pending.extend(
                 descendants
                     .iter()
-                    .filter(|id| !seen.contains(id.as_ref()))
-                    .map(|id| id.to_string()),
+                    .filter(|id| !seen.contains(*id))
+                    .cloned(),
             );
         }
     }
-    // Reverse order so children are detached before their ancestors.
-    pending.reverse();
     for id in seen {
         data.remove(&id);
     }
@@ -1908,8 +2430,7 @@ fn collect_strings(node: &NodeRecord, seen: &mut HashSet<*const ()>) {
     if let Some(value) = &node.parent {
         seen.insert(Arc::as_ptr(value) as *const ());
     }
-    // Metadata keys now live in the compact per-node packed buffer, not the
-    // world-wide string interner.
+    seen.insert(Arc::as_ptr(&node.metadata.0) as *const ());
 }
 
 impl InternPool {
@@ -1931,6 +2452,38 @@ impl InternPool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn node_record_fits_the_128_byte_allocation_class() {
+        // Arc header (16) + record must stay within 128 bytes.
+        assert!(size_of::<super::NodeRecord>() <= 112, "{}", size_of::<super::NodeRecord>());
+        assert_eq!(size_of::<super::ClassName>(), size_of::<usize>());
+    }
+
+    #[test]
+    fn packed_sequence_and_flags_are_independent_and_bounded() {
+        let mut pool = super::InternPool::default();
+        let mut node = super::NodeRecord::parse_in_world(
+            &serde_json::json!({"id":"n","class_name":"Part","name":"Part","properties":null}),
+            &mut pool, None, None).unwrap();
+        let flags = node.flags();
+        assert_ne!(flags & super::NAME_PRESENT, 0);
+        assert_ne!(flags & super::PROPERTIES_NULL, 0);
+        assert_eq!(flags & super::CREATED_SEQUENCE_PRESENT, 0);
+        node.set_created_sequence(super::MAX_CREATED_SEQUENCE).unwrap();
+        assert_eq!(node.created_sequence_value(), super::MAX_CREATED_SEQUENCE);
+        assert_eq!(node.flags(), flags | super::CREATED_SEQUENCE_PRESENT);
+        node.set_flags(node.flags() & !super::NAME_PRESENT);
+        assert_eq!(node.created_sequence_value(), super::MAX_CREATED_SEQUENCE);
+        assert!(node.set_created_sequence(super::MAX_CREATED_SEQUENCE + 1).is_err());
+        assert_eq!(node.created_sequence_value(), super::MAX_CREATED_SEQUENCE);
+
+        // Same class string shares one thin handle; default names share its Arc.
+        let other = super::NodeRecord::parse_in_world(
+            &serde_json::json!({"id":"m","class_name":"Part","name":"Part"}), &mut pool, None, None).unwrap();
+        assert!(Arc::ptr_eq(&node.class_name.0, &other.class_name.0));
+        assert!(Arc::ptr_eq(other.name.as_ref().unwrap(), &other.class_name));
+    }
     use super::*;
 
     fn fixture() -> Value {
@@ -3197,4 +3750,430 @@ mod tests {
         assert_eq!(store.to_snapshot(),snapshot);
     }
 
+    #[test]
+    fn default_named_nodes_reuse_class_name_and_parent_id_arcs_without_extra_pool_entries() {
+        use serde_json::json;
+
+        let snapshot = json!({
+            "version": 1,
+            "sequence": 0,
+            "nodes": [
+                {
+                    "id": "1:1",
+                    "class_name": "Workspace",
+                    "name": "Workspace",
+                    "parent": null,
+                    "properties": {}
+                },
+                {
+                    "id": "1:2",
+                    "class_name": "Part",
+                    "name": "Part",
+                    "parent": "1:1",
+                    "properties": {
+                        "Anchored": true,
+                        "Size": {"$vector3": [4.0, 1.0, 2.0]},
+                        "CFrame": {"$cframe": {"position": [10.0, 5.0, -3.0], "rotation_id": 2}},
+                        "Color3uint8": {"$color3": [163.0 / 255.0, 162.0 / 255.0, 165.0 / 255.0]}
+                    }
+                },
+                {
+                    "id": "1:3",
+                    "class_name": "Attachment",
+                    "name": "Attachment",
+                    "parent": "1:2",
+                    "properties": {
+                        "CFrame": {"position": [0.0, 0.5, 0.0], "rotation_id": 2, "packed_rotation": null}
+                    }
+                }
+            ]
+        });
+        let mut store = WorldStore::from_snapshot(&snapshot).unwrap();
+        assert_eq!(store.to_snapshot(), snapshot);
+
+        let ws = Arc::clone(store.data.get("1:1").unwrap());
+        let part = Arc::clone(store.data.get("1:2").unwrap());
+        let attachment = Arc::clone(store.data.get("1:3").unwrap());
+
+        // Name == ClassName shares the exact same Arc<str> without a second pool entry.
+        assert!(Arc::ptr_eq(ws.name.as_ref().unwrap(), &ws.class_name));
+        assert!(Arc::ptr_eq(part.name.as_ref().unwrap(), &part.class_name));
+        assert!(Arc::ptr_eq(
+            attachment.name.as_ref().unwrap(),
+            &attachment.class_name
+        ));
+
+        // Parent references reuse the live parent node's id Arc<str> directly.
+        assert!(Arc::ptr_eq(part.parent.as_ref().unwrap(), &ws.id));
+        assert!(Arc::ptr_eq(attachment.parent.as_ref().unwrap(), &part.id));
+
+        let lookups_before = store.pool.state.lock().unwrap().lookups_since_prune;
+        let buckets_before = store.pool.state.lock().unwrap().buckets.len();
+
+        // Creating more default-named Parts under an existing parent only looks up
+        // `class_name` ("Part"), skipping both `name` and `parent` pool lookups.
+        store
+            .apply_delta(&json!({
+                "version": 1,
+                "delta": true,
+                "sequence": 2,
+                "actions": [
+                    {
+                        "kind": "create",
+                        "sequence": 1,
+                        "node": {
+                            "id": "1:4",
+                            "class_name": "Part",
+                            "name": "Part",
+                            "parent": "1:1",
+                            "properties": {
+                                "Anchored": false,
+                                "CFrame": {"$cframe": {"position": [20.0, 5.0, 0.0], "rotation_id": 2}}
+                            }
+                        }
+                    },
+                    {
+                        "kind": "set",
+                        "sequence": 2,
+                        "id": "1:4",
+                        "fields": {
+                            "Name": "Part",
+                            "Parent": {"$ref": "1:2"}
+                        }
+                    }
+                ]
+            }))
+            .unwrap();
+
+        let created = store.data.get("1:4").unwrap();
+        assert!(Arc::ptr_eq(created.name.as_ref().unwrap(), &part.class_name));
+        assert!(Arc::ptr_eq(created.parent.as_ref().unwrap(), &part.id));
+        assert_eq!(store.pool.state.lock().unwrap().buckets.len(), buckets_before);
+        // Only one pool.get("Part") occurred across both the create and set actions!
+        assert_eq!(
+            store.pool.state.lock().unwrap().lookups_since_prune,
+            (lookups_before + 1) % INTERN_PRUNE_INTERVAL
+        );
+    }
+
+    #[test]
+    fn thousand_part_world_retained_bytes_stays_far_below_json_snapshot_size() {
+        use serde_json::json;
+
+        let mut nodes = Vec::with_capacity(1001);
+        nodes.push(json!({
+            "id": "1:1",
+            "class_name": "Workspace",
+            "name": "Workspace",
+            "parent": null,
+            "properties": {"Gravity": 196.2}
+        }));
+        for idx in 2..=1001 {
+            nodes.push(json!({
+                "id": format!("1:{idx}"),
+                "class_name": "Part",
+                "name": "Part",
+                "parent": "1:1",
+                "properties": {
+                    "Anchored": true,
+                    "CanCollide": true,
+                    "Transparency": 0.0,
+                    "BrickColor": {"$brickcolor": 194},
+                    "Material": {"$enum": {"type": "Material", "name": "Plastic", "value": 256}},
+                    "Color3uint8": {"$color3": [163.0 / 255.0, 162.0 / 255.0, 165.0 / 255.0]},
+                    "Size": {"$vector3": [4.0, 1.0, 2.0]},
+                    "CFrame": {"$cframe": {"position": [(idx as f32) * 4.0, 10.0, -12.5], "rotation_id": 2}},
+                    "AssemblyLinearVelocity": {"$vector3": [0.0, 0.0, 0.0]},
+                    "AssemblyAngularVelocity": {"$vector3": [0.0, 0.0, 0.0]}
+                },
+                "origins": {"Anchored": "received", "CFrame": "received", "Size": "received"}
+            }));
+        }
+        let snapshot = json!({"version": 1, "sequence": 2000, "nodes": nodes});
+        let raw_json_len = serde_json::to_vec(&snapshot).unwrap().len();
+        let expanded_value_bytes = estimate_value(&snapshot);
+        let store = WorldStore::from_snapshot(&snapshot).unwrap();
+        assert_eq!(store.to_snapshot(), snapshot);
+        let retained = store.retained_bytes();
+        assert!(
+            retained * 2 < raw_json_len,
+            "retained world bytes ({retained}) must stay under half of raw JSON ({raw_json_len})"
+        );
+        assert!(
+            retained * 6 < expanded_value_bytes,
+            "retained world bytes ({retained}) must stay >6x below unpacked Value tree ({expanded_value_bytes})"
+        );
+
+        // Even when every single Part carries a distinct revision sequence
+        // (defeating whole-metadata interning), `TAG_FLAT_META_MAP` keeps each
+        // node's metadata inline without allocating overflow JSON buffers.
+        let mut unique_rev_snapshot = snapshot;
+        for (idx, node) in unique_rev_snapshot["nodes"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .enumerate()
+            .skip(1)
+        {
+            node["property_revisions"] = json!({"CFrame": idx + 1});
+        }
+        let unique_raw_len = serde_json::to_vec(&unique_rev_snapshot).unwrap().len();
+        let unique_expanded = estimate_value(&unique_rev_snapshot);
+        let unique_store = WorldStore::from_snapshot(&unique_rev_snapshot).unwrap();
+        assert_eq!(unique_store.to_snapshot(), unique_rev_snapshot);
+        let unique_retained = unique_store.retained_bytes();
+        assert!(
+            unique_retained * 5 < unique_raw_len * 3,
+            "unique-revision world bytes ({unique_retained}) must stay <60% of raw JSON ({unique_raw_len})"
+        );
+        assert!(
+            unique_retained * 6 < unique_expanded,
+            "unique-revision world bytes ({unique_retained}) must stay >6x below unpacked Value tree ({unique_expanded})"
+        );
+    }
+
+    #[test]
+    fn read_only_node_typed_getters_match_property_bit_for_bit_and_handle_deep_metadata() {
+        use serde_json::json;
+
+        let mut deep = Value::Null;
+        for _ in 0..100 {
+            deep = Value::Array(vec![deep]);
+        }
+        let px = -1789.1234567890123_f64;
+        let py = 42.98765432109876_f64;
+        let pz = -0.0_f64;
+        let snapshot = json!({
+            "version": 1,
+            "sequence": 10,
+            "nodes": [
+                {
+                    "id": "part-packed",
+                    "class_name": "Part",
+                    "name": "Part",
+                    "parent": null,
+                    "properties": {
+                        "Anchored": true,
+                        "CanCollide": false,
+                        "Shape": 1,
+                        "NegInt": -999_999_999_999i64,
+                        "BigU64": u64::MAX,
+                        "Transparency": 0.5,
+                        "NegZero": -0.0,
+                        "Material": "SmoothPlastic",
+                        "CustomTag": "Arena_07",
+                        "MeshId": "rbxassetid://9876543210",
+                        "AnchorPoint": {"$vector2": [0.5, -0.0]},
+                        "Size": {"$vector3": [4.0, 1.25, 2.0]},
+                        "Position": {"$vector3": [px, py, pz]},
+                        "Color": {"$color3": [0.6, 0.2, 1.0]},
+                        "CFrame": {"$cframe": {"position": [px, py, pz], "rotation": [1, 0, 0, 0, 1, 0, 0, 0, 1]}},
+                        "RawFrame": {"position": [10.0, 20.0, 30.0], "rotation_id": 2, "packed_rotation": null},
+                        "MixedOverflowVec3": {"$vector3": [px, 0, 2]},
+                        "ExplicitNull": null
+                    },
+                    "property_revisions": {"CFrame": 9u64, "Position": 10u64}
+                },
+                {
+                    "id": "part-deep-meta",
+                    "class_name": "Folder",
+                    "properties": null,
+                    "custom_deep": deep,
+                    "property_revisions": {"Name": 77u64}
+                },
+                {
+                    "id": "part-missing-props",
+                    "class_name": "Folder"
+                }
+            ]
+        });
+
+        let store = WorldStore::from_snapshot(&snapshot).unwrap();
+        let mut view = store.view();
+        let node = view.read_only_node("part-packed").unwrap();
+
+        assert!(node.has_property("Anchored"));
+        assert!(node.has_property("ExplicitNull"));
+        assert!(!node.has_property("Missing"));
+
+        assert_eq!(node.property_bool("Anchored"), Some(true));
+        assert_eq!(node.property_bool("CanCollide"), Some(false));
+        assert_eq!(node.property_bool("Shape"), None);
+        assert_eq!(node.property_bool("ExplicitNull"), None);
+        assert_eq!(node.property_bool("Missing"), None);
+
+        assert_eq!(node.property_i64("Shape"), Some(1));
+        assert_eq!(node.property_i64("NegInt"), Some(-999_999_999_999));
+        assert_eq!(node.property_i64("BigU64"), None);
+        assert_eq!(node.property_i64("Transparency"), None);
+
+        assert_eq!(node.property_f64("Transparency"), Some(0.5));
+        assert_eq!(node.property_f64("Shape"), Some(1.0));
+        assert_eq!(
+            node.property_f64("NegZero").map(f64::to_bits),
+            Some((-0.0_f64).to_bits())
+        );
+        assert_eq!(node.property_f64("Material"), None);
+
+        assert_eq!(node.property_str("Material"), Some("SmoothPlastic"));
+        assert_eq!(node.property_str("CustomTag"), Some("Arena_07"));
+        assert_eq!(node.property_str("MeshId"), None);
+        assert_eq!(
+            node.property_cow_str("MeshId").as_deref(),
+            Some("rbxassetid://9876543210")
+        );
+        assert_eq!(node.property_str("Anchored"), None);
+
+        let ap = node.property_vec2("AnchorPoint").unwrap();
+        assert_eq!(ap[0].to_bits(), 0.5_f64.to_bits());
+        assert_eq!(ap[1].to_bits(), (-0.0_f64).to_bits());
+        assert_eq!(node.property_vec2("Size"), None);
+
+        assert_eq!(node.property_vec3("Size"), Some([4.0, 1.25, 2.0]));
+        let pos = node.property_vec3("Position").unwrap();
+        assert_eq!(
+            pos.map(f64::to_bits),
+            [px.to_bits(), py.to_bits(), pz.to_bits()]
+        );
+        assert_eq!(
+            node.property_vec3("MixedOverflowVec3").unwrap().map(f64::to_bits),
+            [px.to_bits(), 0.0_f64.to_bits(), 2.0_f64.to_bits()]
+        );
+
+        assert_eq!(node.property_color3("Color"), Some([0.6, 0.2, 1.0]));
+        assert_eq!(node.property_color3("Size"), None);
+
+        let (cf_pos, cf_rot) = node.property_cframe("CFrame").unwrap();
+        assert_eq!(
+            cf_pos.map(f64::to_bits),
+            [px.to_bits(), py.to_bits(), pz.to_bits()]
+        );
+        assert_eq!(
+            cf_rot,
+            Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0])
+        );
+        assert_eq!(
+            node.property_cframe("RawFrame"),
+            Some(([10.0, 20.0, 30.0], None))
+        );
+        assert_eq!(node.property_cframe("Position"), None);
+
+        assert_eq!(node.metadata_u64("property_revisions", "CFrame"), Some(9));
+        assert_eq!(node.metadata_u64("property_revisions", "Position"), Some(10));
+        assert_eq!(node.metadata_u64("property_revisions", "Missing"), None);
+
+        // Deep metadata fallback and null/missing property maps:
+        let deep_node = view.read_only_node("part-deep-meta").unwrap();
+        assert_eq!(deep_node.property_bool("Anchored"), None);
+        assert_eq!(deep_node.metadata_u64("property_revisions", "Name"), Some(77));
+        let missing_node = view.read_only_node("part-missing-props").unwrap();
+        assert_eq!(missing_node.property_f64("Any"), None);
+
+        // View local overlay mutation updates typed getters cleanly without touching base:
+        view.set_property("part-packed", "Transparency", json!(0.25))
+            .unwrap();
+        assert_eq!(
+            view.read_only_node("part-packed")
+                .unwrap()
+                .property_f64("Transparency"),
+            Some(0.25)
+        );
+        assert_eq!(node.property_f64("Transparency"), Some(0.5));
+    }
+
+    #[test]
+    fn bulk_remove_and_event_drain_shrink_shard_tables_receipt_order_and_retained_bytes() {
+        use serde_json::json;
+
+        let mut nodes = Vec::with_capacity(4001);
+        nodes.push(json!({
+            "id": "root",
+            "class_name": "Workspace",
+            "name": "Workspace",
+            "parent": null,
+            "properties": {}
+        }));
+        for folder in 0..40 {
+            let folder_id = format!("folder-{folder}");
+            nodes.push(json!({
+                "id": folder_id,
+                "class_name": "Folder",
+                "name": "Folder",
+                "parent": "root",
+                "properties": {}
+            }));
+            for item in 0..99 {
+                nodes.push(json!({
+                    "id": format!("part-{folder}-{item}"),
+                    "class_name": "Part",
+                    "name": "Part",
+                    "parent": format!("folder-{folder}"),
+                    "properties": {
+                        "Anchored": true,
+                        "CFrame": {"$cframe": {"position": [folder as f64 + 0.123456789, item as f64, 0.0], "rotation": [1, 0, 0, 0, 1, 0, 0, 0, 1]}}
+                    }
+                }));
+            }
+        }
+        let snapshot = json!({"version": 1, "sequence": 0, "nodes": nodes});
+        let mut store = WorldStore::from_snapshot(&snapshot).unwrap();
+        let pinned_old_view = store.view();
+
+        let peak_shard_cap: usize = store.data.shards.iter().map(|s| s.capacity()).sum();
+        let peak_order_bytes = store.data.order.storage_bytes();
+        let peak_retained = store.retained_bytes();
+        assert!(peak_shard_cap >= 4000);
+        assert!(peak_order_bytes >= 4000 * size_of::<Option<Arc<str>>>());
+
+        // Queue a burst of events and pending sets, then remove 39 of 40 folders in one batch.
+        let mut seq = 0u64;
+        let mut actions = Vec::new();
+        for idx in 0..256 {
+            seq += 1;
+            actions.push(json!({"kind": "event", "sequence": seq, "name": "Burst", "idx": idx}));
+        }
+        for folder in 0..39 {
+            seq += 1;
+            actions.push(json!({"kind": "remove", "sequence": seq, "id": format!("folder-{folder}")}));
+        }
+        store
+            .apply_delta(&json!({"version": 1, "delta": true, "sequence": seq, "actions": actions}))
+            .unwrap();
+        assert_eq!(store.len(), 101); // root + folder-39 + 99 parts
+        assert!(store.data.events.capacity() >= 256);
+
+        store.acknowledge_events(seq);
+        assert_eq!(store.data.events.capacity(), 0);
+
+        let after_partial_cap: usize = store.data.shards.iter().map(|s| s.capacity()).sum();
+        let after_partial_order = store.data.order.storage_bytes();
+        assert!(
+            after_partial_cap * 2 < peak_shard_cap,
+            "expected shard capacity ({after_partial_cap}) to shrink well below peak ({peak_shard_cap})"
+        );
+        assert!(
+            after_partial_order * 4 < peak_order_bytes,
+            "expected compacted ReceiptOrder ({after_partial_order}) to shrink >4x below peak ({peak_order_bytes})"
+        );
+
+        // Old view must remain 100% intact despite shard shrinking and ReceiptOrder compaction!
+        assert_eq!(pinned_old_view.node_count(), 4001);
+        drop(pinned_old_view);
+
+        // Remove the root (clearing the entire world to 0 nodes): all shard capacities and ReceiptOrder drop to 0!
+        seq += 1;
+        store
+            .apply_delta(&json!({
+                "version": 1,
+                "delta": true,
+                "sequence": seq,
+                "actions": [{"kind": "remove", "sequence": seq, "id": "root"}]
+            }))
+            .unwrap();
+        assert_eq!(store.len(), 0);
+        let cleared_shard_cap: usize = store.data.shards.iter().map(|s| s.capacity()).sum();
+        assert_eq!(cleared_shard_cap, 0, "cleared world must release all shard HashTable capacity");
+        assert_eq!(store.data.order.storage_bytes(), 0, "cleared world must release ReceiptOrder chunks");
+        assert!(store.retained_bytes() * 8 < peak_retained);
+    }
 }

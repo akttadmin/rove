@@ -682,3 +682,374 @@ fn stack_helpers_address_temporary_registers_without_local_names() {
     assert!(result);
     assert_eq!(marker.raw_len(), 0);
 }
+
+#[test]
+fn filtergc_function_supports_name_hash_constants_upvalues_and_ignore_executor() {
+    let lua = runtime();
+    let exec_fn: mlua::Function = lua
+        .load(
+            r#"
+            return (function(exec_upval)
+                local function exec_named_target()
+                    return "executor_only_const", 98765, exec_upval
+                end
+                return exec_named_target
+            end)("executor_secret_upval")
+        "#,
+        )
+        .eval()
+        .expect("compile executor fixture");
+    closures::mark_executor_closure(&lua, &exec_fn).expect("mark executor fixture");
+    lua.globals()
+        .set("__exec_named_target", exec_fn)
+        .expect("store executor fixture");
+
+    let game_fixtures: mlua::Table = lua
+        .load(
+            r#"
+            local shared_tbl = { role = "upval_table" }
+            return (function(captured_tbl, captured_num)
+                local function game_alpha_target()
+                    return "game_alpha_const_1", "game_alpha_const_2", 733100
+                end
+                local function game_upval_target()
+                    return captured_tbl, captured_num, "game_beta_const"
+                end
+                local function pos_zero_fn() return 0 end
+                local function neg_zero_fn() return -0 end
+                return {
+                    shared_tbl = shared_tbl,
+                    alpha = game_alpha_target,
+                    upval = game_upval_target,
+                    pos_zero = pos_zero_fn,
+                    neg_zero = neg_zero_fn,
+                }
+            end)(shared_tbl, 424242)
+        "#,
+        )
+        .eval()
+        .expect("compile unmarked game fixtures");
+    lua.globals()
+        .set("__game_fixtures", game_fixtures)
+        .expect("store unmarked game fixtures");
+
+    let ok: bool = lua
+        .load(
+            r#"
+            local shared_tbl = __game_fixtures.shared_tbl
+            local game_alpha_target = __game_fixtures.alpha
+            local game_upval_target = __game_fixtures.upval
+            local pos_zero_fn = __game_fixtures.pos_zero
+            local neg_zero_fn = __game_fixtures.neg_zero
+            __game_fixtures = nil
+            _G.__keep_gc_live = {
+                game_alpha_target,
+                game_upval_target,
+                pos_zero_fn,
+                neg_zero_fn,
+            }
+
+            -- Omitted options defaults IgnoreExecutor to true and returns a 1-indexed array.
+            local all_non_exec = filtergc("function")
+            local saw_game_alpha, saw_exec_named, saw_filtergc = false, false, false
+            for idx, fn_val in ipairs(all_non_exec) do
+                assert(type(idx) == "number" and type(fn_val) == "function")
+                if fn_val == game_alpha_target then saw_game_alpha = true end
+                if fn_val == __exec_named_target then saw_exec_named = true end
+                if fn_val == filtergc then saw_filtergc = true end
+            end
+            assert(saw_game_alpha, "unmarked game function must appear when options are omitted")
+            assert(not saw_exec_named, "executor Lua closure must be excluded by default")
+            assert(not saw_filtergc, "executor C closure must be excluded by default")
+
+            -- IgnoreExecutor defaults to true unless explicitly false.
+            assert(filtergc("function", { Name = "exec_named_target" }, true) == nil)
+            assert(filtergc("function", { Name = "exec_named_target", IgnoreExecutor = true }, true) == nil)
+            assert(
+                filtergc("function", { Name = "exec_named_target", IgnoreExecutor = false }, true)
+                    == __exec_named_target
+            )
+            assert(
+                filtergc("function", {
+                    Constants = { "executor_only_" .. "const", 98765 },
+                    Upvalues = { "executor_secret_" .. "upval" },
+                    IgnoreExecutor = false,
+                }, true) == __exec_named_target
+            )
+
+            -- Name, Constants (safely skipping C closures like print/math.sin), Upvalues, and Hash.
+            assert(filtergc("function", { Name = "game_alpha_target" }, true) == game_alpha_target)
+            local alpha_prefix = tostring("game_alpha_")
+            local by_consts = filtergc("function", {
+                Constants = { alpha_prefix .. "const_1", alpha_prefix .. "const_2", 733100 },
+            })
+            assert(#by_consts == 1 and by_consts[1] == game_alpha_target)
+            assert(
+                filtergc("function", {
+                    Constants = { alpha_prefix .. "const_1", "missing_const" },
+                }, true) == nil
+            )
+
+            local by_upvals = filtergc("function", {
+                Upvalues = { shared_tbl, 424242 },
+            })
+            assert(#by_upvals == 1 and by_upvals[1] == game_upval_target)
+
+            local alpha_hash = getfunctionhash(game_alpha_target)
+            assert(filtergc("function", { Hash = alpha_hash }, true) == game_alpha_target)
+            assert(filtergc("function", { Hash = string.upper(alpha_hash) }, true) == game_alpha_target)
+            assert(filtergc("function", { Hash = "not-a-sha384-digest" }, true) == nil)
+
+            -- -0 vs +0 distinction even across integer/float representations.
+            local neg_matches = filtergc("function", { Constants = { -0 } })
+            local saw_neg, saw_pos = false, false
+            for _, fn_val in ipairs(neg_matches) do
+                if fn_val == neg_zero_fn then saw_neg = true end
+                if fn_val == pos_zero_fn then saw_pos = true end
+            end
+            assert(saw_neg and not saw_pos, "-0 constant filter must not match +0")
+
+            _G.__keep_gc_live = nil
+            __exec_named_target = nil
+            return true
+        "#,
+        )
+        .eval()
+        .expect("filtergc function filtering");
+    assert!(ok);
+}
+
+#[test]
+fn filtergc_table_uses_raw_inspection_ignores_hostile_metatables_and_excludes_filter_tables() {
+    let lua = runtime();
+    let ok: bool = lua
+        .load(
+            r#"
+            local hostile_mt = {
+                __metatable = "locked_meta",
+                __index = function() error("hostile __index should not execute") end,
+                __iter = function() error("hostile __iter should not execute") end,
+                __eq = function() error("hostile __eq should not execute") end,
+            }
+            local target = {}
+            target["alpha_" .. "key"] = 909
+            target["beta_" .. "key"] = "unique_table_val_77"
+            target["ref_" .. "key"] = hostile_mt
+            setmetatable(target, hostile_mt)
+
+            local decoy_via_index = setmetatable({}, {
+                __index = function(_, key)
+                    if key == "alpha_key" then return 909 end
+                    if key == "beta_key" then return "unique_table_val_77" end
+                    if key == "ref_key" then return hostile_mt end
+                    return nil
+                end,
+            })
+            _G.__keep_tables_live = { target, decoy_via_index }
+
+            -- Omitted options returns all live GC tables including target.
+            local all_tables = filtergc("table")
+            local saw_target = false
+            for _, tbl in ipairs(all_tables) do
+                if rawequal(tbl, target) then saw_target = true; break end
+            end
+            assert(saw_target)
+
+            -- Raw metatable match bypasses __metatable protection.
+            local by_mt = filtergc("table", { Metatable = hostile_mt })
+            assert(#by_mt == 1 and rawequal(by_mt[1], target))
+            assert(rawequal(filtergc("table", { Metatable = hostile_mt }, true), target))
+
+            -- Raw Keys, Values, and KeyValuePairs do not trigger __index/__iter/__eq and skip decoy.
+            local by_keys = filtergc("table", { Keys = { "alpha_key", "beta_key", "ref_key" } })
+            assert(#by_keys == 1 and rawequal(by_keys[1], target))
+
+            local by_vals = filtergc("table", { Values = { "unique_table_val_77", hostile_mt } })
+            assert(#by_vals == 1 and rawequal(by_vals[1], target))
+
+            local by_kv = filtergc("table", {
+                KeyValuePairs = { alpha_key = 909, beta_key = "unique_table_val_77" },
+            })
+            assert(#by_kv == 1 and rawequal(by_kv[1], target))
+
+            -- Frozen/readonly tables with locked metatables are also inspectable via filtergc.
+            make_readonly(target)
+            assert(rawequal(filtergc("table", {
+                Keys = { "alpha_key" },
+                Values = { "unique_table_val_77" },
+                KeyValuePairs = { alpha_key = 909 },
+                Metatable = hostile_mt,
+            }, true), target))
+            make_writeable(target)
+
+            -- Filter specification tables themselves must never self-match on missing queries.
+            assert(filtergc("table", { KeyValuePairs = { __absent_probe_key = 555111 } }, true) == nil)
+            assert(#filtergc("table", { KeyValuePairs = { __absent_probe_key = 555111 } }) == 0)
+            assert(filtergc("table", { Values = { "__absent_probe_value_888" } }, true) == nil)
+
+            -- Argument validation errors cleanly on bad types or unknown filter_type.
+            assert(not pcall(filtergc))
+            assert(not pcall(filtergc, "thread", {}))
+            assert(not pcall(filtergc, 123, {}))
+            assert(not pcall(filtergc, "function", "not_a_table"))
+            assert(not pcall(filtergc, "function", {}, "not_a_bool"))
+
+            _G.__keep_tables_live = nil
+            return true
+        "#,
+        )
+        .eval()
+        .expect("filtergc table raw filtering");
+    assert!(ok);
+}
+
+#[test]
+fn executor_closure_aliases_readonly_helpers_and_getrenv_isolation_are_complete() {
+    let lua = Lua::new();
+    let world = Rc::new(RefCell::new(
+        super::world::World::from_snapshot(
+            &serde_json::json!({
+                "version": 1,
+                "sequence": 0,
+                "nodes": [{
+                    "id": "game",
+                    "class_name": "DataModel",
+                    "name": "game",
+                    "parent": null,
+                    "properties": {}
+                }]
+            }),
+            None,
+        )
+        .unwrap(),
+    ));
+    let scheduler = Rc::new(RefCell::new(super::scheduler::Scheduler::new()));
+    super::scheduler::install(&lua, &scheduler).unwrap();
+    super::integrity::install(&lua).unwrap();
+    closures::install(&lua).unwrap();
+    super::world::install(&lua, &world).unwrap();
+    super::lifecycle::install(&lua, &world).unwrap();
+
+    let ok: bool = lua
+        .load(
+            r#"
+            assert(rawequal(isexecutorclosure, checkclosure))
+            assert(rawequal(isexecutorclosure, isourclosure))
+
+            -- make_readonly / make_writeable and aliases toggle table write protection.
+            local tbl = { count = 1 }
+            assert(not isreadonly(tbl))
+            make_readonly(tbl)
+            assert(isreadonly(tbl) and not pcall(function() tbl.count = 2 end))
+            make_writeable(tbl)
+            assert(not isreadonly(tbl))
+            tbl.count = 3
+            assert(tbl.count == 3)
+            makereadonly(tbl)
+            assert(isreadonly(tbl))
+            makewriteable(tbl)
+            assert(not isreadonly(tbl))
+
+            local executor_closures = {
+                isexecutorclosure, checkclosure, isourclosure,
+                iscclosure, islclosure, newcclosure, isnewcclosure,
+                clonefunction, clonefunc, hookfunction, replaceclosure,
+                restorefunction, hookmetamethod,
+                getnamecallmethod, get_namecall_method, get_namecall, getnamecall,
+                getupvalue, getupval, getupvalues, getupvals,
+                debug.getupvalue, debug.getupval, debug.getupvalues, debug.getupvals,
+                setupvalue, setupval, setupvals,
+                debug.setupvalue, debug.setupval, debug.setupvals,
+                getinfo, getfuncinfo, getfunctioninfo,
+                debug.getinfo, debug.getfuncinfo, debug.getfunctioninfo,
+                getconstant, getconstants, setconstant,
+                debug.getconstant, debug.getconstants, debug.setconstant,
+                getproto, getprotos, debug.getproto, debug.getprotos,
+                getstack, setstack, debug.getstack, debug.setstack, debug.setcallstack,
+                getcallstack, debug.getcallstack,
+                validlevel, isvalidlevel, debug.validlevel, debug.isvalidlevel,
+                getgc, filtergc, getfunctionhash, debug.getfunctionhash,
+                getreg, getregistry, debug.getreg, debug.getregistry,
+                getrawmetatable, setrawmetatable,
+                debug.getmetatable, debug.getrawmetatable,
+                debug.setmetatable, debug.setrawmetatable,
+                setreadonly, isreadonly,
+                make_writeable, makewriteable, make_readonly, makereadonly,
+                getcurrentthread, getallthreads, getthreads,
+                gettenv, getthreadenv, getscriptfromthread, getcallingscript, getcaller,
+            }
+            for idx, fn_val in ipairs(executor_closures) do
+                assert(type(fn_val) == "function", "missing executor function at index " .. tostring(idx))
+                assert(isexecutorclosure(fn_val), "unmarked executor closure at index " .. tostring(idx))
+                assert(checkclosure(fn_val), "checkclosure returned false at index " .. tostring(idx))
+                assert(isourclosure(fn_val), "isourclosure returned false at index " .. tostring(idx))
+            end
+
+            local engine_closures = {
+                getfenv, setfenv, getmetatable, setmetatable,
+                print, pcall, xpcall, rawequal, rawget, rawset,
+                debug.info, debug.traceback, debug.profilebegin, debug.profileend,
+                debug.setmemorycategory, debug.resetmemorycategory,
+                coroutine.create, coroutine.resume, coroutine.wrap,
+                coroutine.running, coroutine.status, coroutine.yield,
+                coroutine.isyieldable, coroutine.close,
+                function() end,
+            }
+            for idx, fn_val in ipairs(engine_closures) do
+                assert(type(fn_val) == "function", "missing engine function at index " .. tostring(idx))
+                assert(not isexecutorclosure(fn_val), "engine function marked at index " .. tostring(idx))
+                assert(not checkclosure(fn_val), "checkclosure marked engine fn at index " .. tostring(idx))
+                assert(not isourclosure(fn_val), "isourclosure marked engine fn at index " .. tostring(idx))
+            end
+
+            local renv = getrenv()
+            for _, forbidden in ipairs({
+                "filtergc", "getgc", "getfunctionhash",
+                "isexecutorclosure", "checkclosure", "isourclosure",
+                "iscclosure", "islclosure", "newcclosure", "isnewcclosure",
+                "clonefunction", "clonefunc", "hookfunction", "replaceclosure",
+                "restorefunction", "hookmetamethod", "getnamecallmethod",
+                "getupvalue", "getupval", "getupvalues", "getupvals",
+                "setupvalue", "setupval", "setupvals",
+                "getinfo", "getfuncinfo", "getfunctioninfo",
+                "getconstant", "getconstants", "setconstant",
+                "getproto", "getprotos", "getstack", "setstack", "getcallstack",
+                "validlevel", "isvalidlevel",
+                "getreg", "getregistry", "getrawmetatable", "setrawmetatable",
+                "setreadonly", "isreadonly",
+                "make_writeable", "makewriteable", "make_readonly", "makereadonly",
+                "getcurrentthread", "getallthreads", "getthreads", "gettenv", "getthreadenv",
+                "getscriptfromthread", "getcallingscript", "getcaller",
+            }) do
+                assert(renv[forbidden] == nil, "executor symbol leaked into getrenv: " .. forbidden)
+            end
+            for _, forbidden_debug in ipairs({
+                "getinfo", "getfuncinfo", "getfunctioninfo",
+                "getupvalue", "getupval", "getupvalues", "getupvals",
+                "setupvalue", "setupval", "setupvals",
+                "getconstant", "getconstants", "setconstant",
+                "getproto", "getprotos", "getstack", "setstack", "setcallstack",
+                "getcallstack", "validlevel", "isvalidlevel",
+                "getreg", "getregistry", "getmetatable", "getrawmetatable",
+                "setmetatable", "setrawmetatable", "getfunctionhash",
+            }) do
+                assert(
+                    renv.debug[forbidden_debug] == nil,
+                    "executor debug symbol leaked into getrenv().debug: " .. forbidden_debug
+                )
+            end
+            assert(renv.getfenv == getfenv and renv.setfenv == setfenv)
+            assert(renv.debug.info == debug.info and renv.debug.traceback == debug.traceback)
+            assert(renv.debug.profilebegin == debug.profilebegin and renv.debug.profileend == debug.profileend)
+            assert(
+                renv.debug.setmemorycategory == debug.setmemorycategory
+                    and renv.debug.resetmemorycategory == debug.resetmemorycategory
+            )
+            assert(renv.coroutine.create == coroutine.create and renv.coroutine.wrap == coroutine.wrap)
+            return true
+        "#,
+        )
+        .eval()
+        .expect("executor closure tagging and getrenv isolation");
+    assert!(ok);
+}

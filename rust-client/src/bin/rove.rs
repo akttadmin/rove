@@ -13,7 +13,7 @@ const RUST_ALLOCATOR_LABEL: &str = "system";
 use headless_luau::engine_world_projection::ProjectionContext;
 use headless_luau::engine_world_view::SharedWorldView;
 use headless_luau::join_cli;
-use headless_luau::live_runtime::{compact_delta_with_candidates, compact_snapshot};
+use headless_luau::live_runtime::{compact_delta_with_candidates, compact_snapshot, shared_startup_snapshot};
 use headless_luau::runtime_owner::{successful, Runtime as Driver};
 use headless_luau::session_ui::SessionUi;
 use headless_luau::ui_server::{random_ui_key, UiConfig, UiServer};
@@ -32,7 +32,7 @@ use serde_json::{json, Value};
 use std::{
     collections::{BTreeSet, HashSet},
     env,
-    fs::{self, File},
+    fs::File,
     io::{self, BufRead, BufReader, IsTerminal, Read, Write},
     path::{Path, PathBuf},
     sync::{mpsc, Arc},
@@ -545,9 +545,9 @@ fn replay_stream(options: &Options) -> Result<Value, String> {
         } else {
             drop(previous_world);
             let received = session
-                .snapshot()
+                .world_view()
                 .ok_or("transcript has no globals/world state")?;
-            let mut snapshot = build_runtime_snapshot(
+            let mut snapshot = shared_startup_snapshot(
                 session.schema().ok_or("transcript has no network schema")?,
                 &received,
                 &RuntimeSnapshotMetadata {

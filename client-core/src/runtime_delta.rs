@@ -3,16 +3,22 @@
 //! so this path never rebuilds or serializes the whole world.
 
 use crate::{
-    runtime_snapshot::{normalize_node_values, validate_normalized_node_values},
+    runtime_snapshot::{
+        class_transform_flags_for_map, decode_name_hex, may_need_cframe_wrap,
+        normalize_cframe_in_place, normalize_node_values_with_flags, received_velocity,
+        single_entry_object, validate_normalized_node_values, validate_tagged_property_value,
+        CLASS_HAS_CFRAME, CLASS_HAS_LOWER_SIZE, CLASS_HAS_PV,
+    },
     schema::Schema,
     session::SessionRecord,
-    world::WorldView,
+    world::{ReadOnlyNode, WorldView},
 };
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 pub type ClassPropertyTypeIndex = HashMap<String, HashMap<String, u8>>;
+pub type ServiceRootMap = HashMap<String, (String, String)>;
 
 /// A normalized worker update plus packet side channels that must remain
 /// associated with this receipt batch for session-owned consumers.
@@ -48,27 +54,129 @@ pub struct NormalizedWorkerDelta {
 #[derive(Clone, Debug)]
 pub struct RuntimeDeltaNormalizer {
     class_property_types: Arc<ClassPropertyTypeIndex>,
-    service_roots: HashMap<String, (String, String)>,
-    datamodel_root: String,
+    class_transform_flags: Arc<HashMap<String, u8>>,
+    service_roots: Arc<ServiceRootMap>,
+    datamodel_root: Arc<str>,
+}
+
+fn build_transform_flags(index: &ClassPropertyTypeIndex) -> Arc<HashMap<String, u8>> {
+    let mut flags_map = HashMap::new();
+    for (class_name, types) in index {
+        let flags = class_transform_flags_for_map(types);
+        if flags != 0 {
+            flags_map.insert(class_name.clone(), flags);
+        }
+    }
+    flags_map.shrink_to_fit();
+    Arc::new(flags_map)
 }
 
 impl RuntimeDeltaNormalizer {
-    pub fn new(schema: &Schema) -> Result<Self, String> {
+    /// Build a shareable `Arc<ClassPropertyTypeIndex>` once from a validated schema.
+    pub fn build_class_property_types(schema: &Schema) -> Result<Arc<ClassPropertyTypeIndex>, String> {
         validate_schema(schema)?;
         let mut class_property_types = HashMap::with_capacity(schema.classes.len());
+        let mut flags_map = HashMap::new();
         for class in &schema.classes {
-            let mut types = HashMap::with_capacity(class.properties.len());
-            for property_id in class.properties.iter().copied().chain(class.isr_properties.iter().map(|&id| id as usize)) {
+            let prop_len = class.properties.len() + class.isr_properties.len();
+            let mut types = HashMap::with_capacity(prop_len);
+            let mut flags = 0u8;
+            for property_id in class
+                .properties
+                .iter()
+                .copied()
+                .chain(class.isr_properties.iter().map(|&id| id as usize))
+            {
                 let property = &schema.properties[property_id];
-                types.insert(property.name.clone(), property.type_id);
+                let type_id = property.type_id;
+                if matches!(type_id, 26 | 27 | 50 | 51 | 57) {
+                    flags |= CLASS_HAS_CFRAME;
+                }
+                if type_id == 57 && property.name == "ReplicationPV" {
+                    flags |= CLASS_HAS_PV;
+                }
+                if type_id == 22 && property.name == "size" {
+                    flags |= CLASS_HAS_LOWER_SIZE;
+                }
+                types.insert(property.name.clone(), type_id);
+            }
+            if flags != 0 {
+                flags_map.insert(class.name.clone(), flags);
             }
             class_property_types.insert(class.name.clone(), types);
         }
+        let _ = flags_map;
+        Ok(Arc::new(class_property_types))
+    }
+
+    /// Construct a normalizer sharing an already-built `Arc<ClassPropertyTypeIndex>`.
+    pub fn with_class_property_types(class_property_types: Arc<ClassPropertyTypeIndex>) -> Self {
+        let class_transform_flags = build_transform_flags(&class_property_types);
+        Self {
+            class_property_types,
+            class_transform_flags,
+            service_roots: Arc::new(HashMap::new()),
+            datamodel_root: Arc::from("__world_snapshot_datamodel__"),
+        }
+    }
+
+    pub fn new(schema: &Schema) -> Result<Self, String> {
+        validate_schema(schema)?;
+        let mut class_property_types = HashMap::with_capacity(schema.classes.len());
+        let mut flags_map = HashMap::new();
+        for class in &schema.classes {
+            let prop_len = class.properties.len() + class.isr_properties.len();
+            let mut types = HashMap::with_capacity(prop_len);
+            let mut flags = 0u8;
+            for property_id in class
+                .properties
+                .iter()
+                .copied()
+                .chain(class.isr_properties.iter().map(|&id| id as usize))
+            {
+                let property = &schema.properties[property_id];
+                let type_id = property.type_id;
+                if matches!(type_id, 26 | 27 | 50 | 51 | 57) {
+                    flags |= CLASS_HAS_CFRAME;
+                }
+                if type_id == 57 && property.name == "ReplicationPV" {
+                    flags |= CLASS_HAS_PV;
+                }
+                if type_id == 22 && property.name == "size" {
+                    flags |= CLASS_HAS_LOWER_SIZE;
+                }
+                types.insert(property.name.clone(), type_id);
+            }
+            if flags != 0 {
+                flags_map.insert(class.name.clone(), flags);
+            }
+            class_property_types.insert(class.name.clone(), types);
+        }
+        flags_map.shrink_to_fit();
         Ok(Self {
             class_property_types: Arc::new(class_property_types),
-            service_roots: HashMap::new(),
-            datamodel_root: "__world_snapshot_datamodel__".into(),
+            class_transform_flags: Arc::new(flags_map),
+            service_roots: Arc::new(HashMap::new()),
+            datamodel_root: Arc::from("__world_snapshot_datamodel__"),
         })
+    }
+
+    #[inline]
+    pub fn class_property_types(&self) -> &Arc<ClassPropertyTypeIndex> {
+        &self.class_property_types
+    }
+
+    #[inline]
+    pub fn shared_service_roots(&self) -> &Arc<ServiceRootMap> {
+        &self.service_roots
+    }
+
+    #[inline]
+    pub fn shared_projection_parts(&self) -> (Arc<ClassPropertyTypeIndex>, Arc<ServiceRootMap>) {
+        (
+            Arc::clone(&self.class_property_types),
+            Arc::clone(&self.service_roots),
+        )
     }
 
     pub fn projection_parts(
@@ -78,8 +186,8 @@ impl RuntimeDeltaNormalizer {
         HashMap<String, (String, String)>,
     ) {
         (
-            self.class_property_types.clone(),
-            self.service_roots.clone(),
+            Arc::clone(&self.class_property_types),
+            (*self.service_roots).clone(),
         )
     }
 
@@ -100,18 +208,20 @@ impl RuntimeDeltaNormalizer {
         if services.len() > 128 {
             return Err("too many snapshot services".into());
         }
-        let games: Vec<_> = nodes
-            .iter()
-            .filter(|n| n["class_name"] == "DataModel")
-            .collect();
-        if games.len() > 1 {
-            return Err("multiple DataModel roots".into());
+        let mut datamodel_node = None;
+        for node in nodes {
+            if node.get("class_name").and_then(Value::as_str) == Some("DataModel") {
+                if datamodel_node.is_some() {
+                    return Err("multiple DataModel roots".into());
+                }
+                datamodel_node = Some(node);
+            }
         }
-        let root = match games.first() {
+        let root = match datamodel_node {
             Some(node) => node["id"].as_str().ok_or("invalid DataModel id")?,
             None => "__world_snapshot_datamodel__",
         };
-        let mut roots = HashMap::new();
+        let mut roots = HashMap::with_capacity(services.len());
         for (class, value) in services {
             let id = value.as_str().ok_or("invalid service id")?;
             let node = nodes
@@ -126,8 +236,8 @@ impl RuntimeDeltaNormalizer {
             let parent = node.get("parent").and_then(Value::as_str).unwrap_or(root);
             roots.insert(id.to_owned(), (class.clone(), parent.to_owned()));
         }
-        self.datamodel_root = root.to_owned();
-        self.service_roots = roots;
+        self.datamodel_root = Arc::from(root);
+        self.service_roots = Arc::new(roots);
         Ok(())
     }
 
@@ -258,15 +368,16 @@ impl RuntimeDeltaNormalizer {
         }
         validate_event_records(actions, &record.events)?;
 
-        let compact_candidates = post_receipt_view
+        let mut compact_candidates = post_receipt_view
             .map(|view| eligible_compact_creates(actions, view))
             .unwrap_or_default();
         let mut compact_create_ids = Vec::with_capacity(compact_candidates.len());
 
+        let pre_view_empty = pre_receipt_view.node_count() == 0;
         let mut normalized_actions = Vec::with_capacity(actions.len());
-        let mut created_classes = HashMap::<String, String>::new();
-        let mut removed = std::collections::HashSet::<String>::new();
-        let mut next_service_roots = self.service_roots.clone();
+        let mut created_classes = HashMap::<&str, &str>::new();
+        let mut removed = HashSet::<&str>::new();
+        let mut next_service_roots: Option<ServiceRootMap> = None;
         let mut service_updates = Map::new();
         let mut last_sequence = None;
         for (action_index, source) in actions.iter().enumerate() {
@@ -287,89 +398,136 @@ impl RuntimeDeltaNormalizer {
                 .and_then(Value::as_str)
                 .ok_or("session world action kind must be a string")?;
             let id = object.get("id").and_then(Value::as_str).unwrap_or("");
-            let compacted_create_id = if kind == "create" {
-                source
-                    .get("node")
-                    .and_then(|node| node.get("id"))
-                    .and_then(Value::as_str)
-                    .filter(|id| compact_candidates.contains(*id))
-                    .map(str::to_owned)
-            } else {
-                None
-            };
-            let service = if kind == "create" {
-                top_container_service(source, &self.datamodel_root)?
-            } else {
-                None
-            };
-            let mut action = if let Some(compacted_id) = compacted_create_id.as_deref() {
-                // Name participates in the compact header itself. Other shared
-                // properties are read from the exact post-receipt Rust record.
-                if record.world_delta.has_shared_field(action_index, "Name") {
-                    let expanded = record.world_delta.action_owned(action_index)?;
-                    compact_create_action(&expanded, sequence, next_service_roots.get(compacted_id))?
-                } else {
-                    compact_create_action(source, sequence, next_service_roots.get(compacted_id))?
-                }
-            } else {
-                record.world_delta.action_owned(action_index)?
-            };
             match kind {
                 "create" => {
-                    let node = action
-                        .get_mut("node")
+                    let source_node = object
+                        .get("node")
                         .ok_or("create action node is missing")?;
-                    let class_name = node
+                    let class_name = source_node
                         .get("class_name")
                         .and_then(Value::as_str)
                         .filter(|value| !value.is_empty())
-                        .ok_or("create node class_name must be a non-empty string")?
-                        .to_owned();
-                    let node_id = node
+                        .ok_or("create node class_name must be a non-empty string")?;
+                    let node_id = source_node
                         .get("id")
                         .and_then(Value::as_str)
                         .filter(|value| !value.is_empty())
-                        .ok_or("create node id must be a non-empty string")?
-                        .to_owned();
-                    // Mirror canonical creation semantics before compacting the
-                    // VM view. Explicit malformed blobs must remain unknown.
-                    let blob = if compacted_create_id.is_some() {
-                        post_receipt_view.and_then(|v| v.get_property(&node_id, "AttributesReplicate"))
-                    } else {
-                        node.get("properties").and_then(|p| p.get("AttributesReplicate")).cloned()
-                    };
-                    let attrs = crate::received_attributes::creation(blob.as_ref(),
-                        (removed.contains(&node_id) || pre_receipt_view.read_only_node(&node_id).is_none())
-                        && !created_classes.contains_key(&node_id)
-                        && node.get("attributes_known").is_none()
-                        && node["received_creation_complete"] == Value::Bool(true));
-                    node.as_object_mut().ok_or("create node must be an object")?.extend(attrs);
-                    let blob = if compacted_create_id.is_some() {
-                        post_receipt_view.and_then(|v| v.get_property(&node_id, "Tags"))
-                    } else {
-                        node.get("properties").and_then(|p| p.get("Tags")).cloned()
-                    };
-                    let tags = crate::received_tags::creation(blob.as_ref(),
-                        (removed.contains(&node_id) || pre_receipt_view.read_only_node(&node_id).is_none())
-                        && !created_classes.contains_key(&node_id)
-                        && node.get("collection_tags_known").is_none()
-                        && node.get("collection_tags").is_none()
-                        && node["received_creation_complete"] == Value::Bool(true));
-                    node.as_object_mut().ok_or("create node must be an object")?.extend(tags);
+                        .ok_or("create node id must be a non-empty string")?;
                     if !id.is_empty() && id != node_id {
                         return Err("create action id differs from node id".into());
                     }
-                    if compacted_create_id.is_some() {
-                        compact_create_ids.push(node_id.clone());
+                    let service = top_container_service(source, &self.datamodel_root)?;
+                    let compacted_post_node = compact_candidates.remove(node_id);
+                    let active_services: &ServiceRootMap =
+                        next_service_roots.as_ref().unwrap_or(&self.service_roots);
+                    let service_entry = if active_services.is_empty() {
+                        None
                     } else {
-                        let types = self.class_property_types.get(&class_name);
-                        normalize_create_node(node, types, sequence)?;
-                        if let Some((service_class, parent)) = next_service_roots.get(&node_id) {
-                            if service_class != &class_name {
+                        active_services.get(node_id)
+                    };
+
+                    let mut action = if let Some(ref post_node) = compacted_post_node {
+                        // Fast-path packed properties: read shared `Name` directly
+                        // from the post-receipt `ReadOnlyNode` instead of calling
+                        // `action_owned`, which would unpack the entire `PackedProperties` map.
+                        let raw_name_prop = source_node
+                            .get("properties")
+                            .and_then(|p| p.get("Name"));
+                        let shared_name = if source_node.get("name").is_none()
+                            && !matches!(raw_name_prop, None | Some(Value::String(_)))
+                            && record.world_delta.has_shared_field(action_index, "Name")
+                        {
+                            Some(post_node.property("Name"))
+                        } else {
+                            None
+                        };
+                        compact_create_action(source, sequence, service_entry, shared_name)?
+                    } else {
+                        record.world_delta.action_owned(action_index)?
+                    };
+
+                    let node = action
+                        .get_mut("node")
+                        .ok_or("create action node is missing")?;
+                    // Mirror canonical creation semantics before compacting the
+                    // VM view. Explicit malformed blobs must remain unknown.
+                    let mut fresh_origin_cached: Option<bool> = None;
+                    let mut is_fresh_complete = |node_obj: &Map<String, Value>| -> bool {
+                        if node_obj.get("received_creation_complete") != Some(&Value::Bool(true)) {
+                            return false;
+                        }
+                        *fresh_origin_cached.get_or_insert_with(|| {
+                            !created_classes.contains_key(node_id)
+                                && (pre_view_empty
+                                    || removed.contains(node_id)
+                                    || !pre_receipt_view.contains(node_id))
+                        })
+                    };
+                    {
+                        let node_obj = node.as_object_mut().ok_or("create node must be an object")?;
+                        if let Some(ref post_node) = compacted_post_node {
+                            let attr_blob = post_node.property("AttributesReplicate");
+                            let fresh_attrs = attr_blob.is_none()
+                                && !node_obj.contains_key("attributes_known")
+                                && is_fresh_complete(node_obj);
+                            apply_creation_attributes(node_obj, attr_blob.as_ref(), fresh_attrs);
+
+                            let tag_blob = post_node.property("Tags");
+                            let fresh_tags = tag_blob.is_none()
+                                && !node_obj.contains_key("collection_tags_known")
+                                && !node_obj.contains_key("collection_tags")
+                                && is_fresh_complete(node_obj);
+                            apply_creation_tags(node_obj, tag_blob.as_ref(), fresh_tags);
+                        } else {
+                            let has_attr_blob = node_obj
+                                .get("properties")
+                                .and_then(|p| p.get("AttributesReplicate"))
+                                .is_some();
+                            if has_attr_blob {
+                                let snap = crate::received_attributes::snapshot(
+                                    &node_obj["properties"]["AttributesReplicate"],
+                                );
+                                node_obj.extend(snap);
+                            } else if !node_obj.contains_key("attributes_known")
+                                && is_fresh_complete(node_obj)
+                            {
+                                apply_creation_attributes(node_obj, None, true);
+                            }
+
+                            let has_tag_blob = node_obj
+                                .get("properties")
+                                .and_then(|p| p.get("Tags"))
+                                .is_some();
+                            if has_tag_blob {
+                                let snap = crate::received_tags::snapshot(
+                                    &node_obj["properties"]["Tags"],
+                                );
+                                node_obj.extend(snap);
+                            } else if !node_obj.contains_key("collection_tags_known")
+                                && !node_obj.contains_key("collection_tags")
+                                && is_fresh_complete(node_obj)
+                            {
+                                apply_creation_tags(node_obj, None, true);
+                            }
+                        }
+                    }
+
+                    if compacted_post_node.is_some() {
+                        compact_create_ids.push(node_id.to_owned());
+                    } else {
+                        let types = self.class_property_types.get(class_name);
+                        let class_flags = self
+                            .class_transform_flags
+                            .get(class_name)
+                            .copied()
+                            .unwrap_or(0);
+                        normalize_create_node(node, types, class_flags, sequence)?;
+                        if let Some((service_class, parent)) = service_entry {
+                            if service_class != class_name {
                                 return Err("received service changed class".into());
                             }
                             if node.get("destroyed").and_then(Value::as_bool) != Some(true) {
-                                node["parent"] = json!(parent);
+                                node["parent"] = Value::String(parent.clone());
                             }
                         }
                     }
@@ -377,117 +535,157 @@ impl RuntimeDeltaNormalizer {
                         if service_class != class_name {
                             return Err("top container class differs from its service name".into());
                         }
-                        if next_service_roots.iter().any(|(existing_id, (class, _))| {
-                            existing_id != &node_id && class == &service_class
+                        let roots = next_service_roots
+                            .get_or_insert_with(|| (*self.service_roots).clone());
+                        if roots.iter().any(|(existing_id, (class, _))| {
+                            existing_id != node_id && class == &service_class
                         }) {
                             return Err(
                                 "multiple top containers have the same service class".into()
                             );
                         }
                         if node.get("destroyed").and_then(Value::as_bool) == Some(true) {
-                            next_service_roots.remove(&node_id);
+                            roots.remove(node_id);
                             service_updates.insert(service_class, Value::Null);
                         } else {
-                            node["parent"] = json!(parent);
-                            next_service_roots
-                                .insert(node_id.clone(), (service_class.clone(), parent));
-                            service_updates.insert(service_class, json!(node_id));
+                            node["parent"] = Value::String(parent.clone());
+                            roots.insert(node_id.to_owned(), (service_class.clone(), parent));
+                            service_updates.insert(service_class, Value::String(node_id.to_owned()));
                         }
                     }
-                    created_classes.insert(node_id.clone(), class_name);
-                    removed.remove(&node_id);
+                    created_classes.insert(node_id, class_name);
+                    removed.remove(node_id);
                     if id.is_empty() {
-                        action["id"] = json!(node_id);
+                        action["id"] = Value::String(node_id.to_owned());
                     }
+                    normalized_actions.push(action);
                 }
                 "set" => {
                     if id.is_empty() {
                         return Err("set action id must be a non-empty string".into());
                     }
+                    let mut action = record.world_delta.action_owned(action_index)?;
                     if let Some(blob) = action.get("fields").and_then(|f| f.get("AttributesReplicate")) {
                         action["attribute_snapshot"] = Value::Object(crate::received_attributes::snapshot(blob));
                     }
                     if let Some(blob) = action.get("fields").and_then(|f| f.get("Tags")) {
                         action["tag_snapshot"] = Value::Object(crate::received_tags::snapshot(blob));
                     }
-                    let class_name = created_classes.get(id).map(String::as_str).or_else(|| {
-                        (!removed.contains(id))
+                    let class_name = created_classes.get(id).copied().or_else(|| {
+                        (!pre_view_empty && !removed.contains(id))
                             .then(|| pre_receipt_view.class_name(id))
                             .flatten()
                     });
                     if let Some(class_name) = class_name {
-                        normalize_set_fields(
+                        let flags = self
+                            .class_transform_flags
+                            .get(class_name)
+                            .copied()
+                            .unwrap_or(0);
+                        normalize_set_fields_with_flags(
                             &mut action,
                             self.class_property_types.get(class_name),
+                            flags,
                         )?;
                     }
-                    if let Some((_, parent)) = next_service_roots.get(id) {
-                        if action.get("fields").and_then(|f| f.get("Parent")).is_some() {
-                            action["fields"]["Parent"] = json!({"$ref":parent});
+                    let active_services: &ServiceRootMap =
+                        next_service_roots.as_ref().unwrap_or(&self.service_roots);
+                    if !active_services.is_empty()
+                        && action.get("fields").and_then(|f| f.get("Parent")).is_some()
+                    {
+                        if let Some((_, parent)) = active_services.get(id) {
+                            action["fields"]["Parent"] =
+                                single_entry_object("$ref", Value::String(parent.clone()));
                         }
                     }
+                    normalized_actions.push(action);
                 }
                 "remove" => {
                     if !id.is_empty() {
-                        removed.insert(id.to_owned());
+                        removed.insert(id);
                         created_classes.remove(id);
-                        if let Some((class, _)) = next_service_roots.remove(id) {
-                            service_updates.insert(class, Value::Null);
+                        let active_services: &ServiceRootMap =
+                            next_service_roots.as_ref().unwrap_or(&self.service_roots);
+                        if !active_services.is_empty() && active_services.contains_key(id) {
+                            let roots = next_service_roots
+                                .get_or_insert_with(|| (*self.service_roots).clone());
+                            if let Some((class, _)) = roots.remove(id) {
+                                service_updates.insert(class, Value::Null);
+                            }
                         }
                     }
+                    normalized_actions.push(source.clone());
                 }
                 "event" => {
                     if id.is_empty() {
                         return Err("event action id must be a non-empty string".into());
                     }
-                    let name = action.get("name").and_then(Value::as_str);
-                    if name.is_none() || !action.get("arguments").is_some_and(Value::is_array) {
+                    let name = object.get("name").and_then(Value::as_str);
+                    let Some(src_args) = object.get("arguments").and_then(Value::as_array) else {
+                        return Err("event action needs a name and argument array".into());
+                    };
+                    if name.is_none() {
                         return Err("event action needs a name and argument array".into());
                     }
                     let remote_invoke = name == Some("RemoteOnInvokeClient");
                     let client_event = name == Some("OnClientEvent");
-                    let arguments = action["arguments"].as_array_mut().unwrap();
-                    if remote_invoke {
-                        if arguments.len() == 2 {
+                    let needs_variant_norm = if remote_invoke {
+                        src_args.len() == 2
+                            && src_args[1]
+                                .as_array()
+                                .is_some_and(|tuple| tuple.iter().any(contains_remote_variant))
+                    } else if client_event {
+                        src_args.iter().any(contains_remote_variant)
+                    } else {
+                        false
+                    };
+                    let mut action = source.clone();
+                    if needs_variant_norm {
+                        let arguments = action["arguments"].as_array_mut().unwrap();
+                        if remote_invoke {
                             if let Some(tuple) = arguments[1].as_array_mut() {
                                 for argument in tuple {
-                                    *argument = normalize_remote_variant(argument, 0)?;
+                                    normalize_remote_variant_in_place(argument, 0)?;
                                 }
                             }
-                        }
-                    } else if client_event {
-                        for argument in arguments {
-                            *argument = normalize_remote_variant(argument, 0)?;
+                        } else {
+                            for argument in arguments {
+                                normalize_remote_variant_in_place(argument, 0)?;
+                            }
                         }
                     }
+                    normalized_actions.push(action);
                 }
                 "attribute" => {
                     if id.is_empty()
-                        || !action.get("attribute_update").is_some_and(Value::is_object)
+                        || !object.get("attribute_update").is_some_and(Value::is_object)
                     {
                         return Err("attribute action needs an id and update object".into());
                     }
+                    normalized_actions.push(source.clone());
                 }
                 other => return Err(format!("unsupported session world action {other:?}")),
             }
-            normalized_actions.push(action);
         }
 
-        self.service_roots = next_service_roots;
-        let mut worker_delta = json!({
-            "version": 1,
-            "delta": true,
-            "sequence": target_sequence,
-            "actions": normalized_actions
-        });
+        if let Some(roots) = next_service_roots {
+            self.service_roots = Arc::new(roots);
+        }
+        let extra = usize::from(!service_updates.is_empty())
+            + usize::from(initial_replication_complete || record.tags.contains(&13));
+        let mut delta_map = Map::with_capacity(4 + extra);
+        delta_map.insert("version".into(), Value::from(1));
+        delta_map.insert("delta".into(), Value::Bool(true));
+        delta_map.insert("sequence".into(), Value::from(target_sequence));
+        delta_map.insert("actions".into(), Value::Array(normalized_actions));
         if !service_updates.is_empty() {
-            worker_delta["services"] = Value::Object(service_updates);
+            delta_map.insert("services".into(), Value::Object(service_updates));
         }
         if initial_replication_complete || record.tags.contains(&13) {
-            worker_delta["initial_replication_complete"] = json!(true);
+            delta_map.insert("initial_replication_complete".into(), Value::Bool(true));
         }
         Ok(NormalizedWorkerDelta {
-            worker_delta,
+            worker_delta: Value::Object(delta_map),
             compact_create_ids,
         })
     }
@@ -527,6 +725,49 @@ fn top_container_service(
     Ok(Some((class_name, parent)))
 }
 
+#[inline]
+fn apply_creation_attributes(
+    node_obj: &mut Map<String, Value>,
+    blob: Option<&Value>,
+    fresh_complete: bool,
+) {
+    if let Some(blob) = blob {
+        node_obj.extend(crate::received_attributes::snapshot(blob));
+    } else if fresh_complete {
+        node_obj.insert("attributes".to_owned(), Value::Object(Map::new()));
+        node_obj.insert("attributes_known".to_owned(), Value::Bool(true));
+        node_obj.insert(
+            "attributes_origin".to_owned(),
+            Value::String("constructor_default".to_owned()),
+        );
+    }
+}
+
+#[inline]
+fn apply_creation_tags(
+    node_obj: &mut Map<String, Value>,
+    blob: Option<&Value>,
+    fresh_complete: bool,
+) {
+    if let Some(blob) = blob {
+        node_obj.extend(crate::received_tags::snapshot(blob));
+    } else if fresh_complete {
+        node_obj.insert("collection_tags".to_owned(), Value::Array(Vec::new()));
+        node_obj.insert("collection_tags_known".to_owned(), Value::Bool(true));
+        node_obj.insert(
+            "collection_tags_origin".to_owned(),
+            Value::String("constructor_default".to_owned()),
+        );
+    }
+}
+
+#[inline]
+fn contains_remote_variant(value: &Value) -> bool {
+    value
+        .as_object()
+        .is_some_and(|obj| obj.contains_key("$remote_variant"))
+}
+
 /// Convert a single committed record, using a WorldView captured before the
 /// record was ingested. Session loops should retain a
 /// [`RuntimeDeltaNormalizer`] and call `.normalize()`.
@@ -543,25 +784,38 @@ pub fn normalize_session_record(
     )
 }
 
-fn eligible_compact_creates(actions: &[Value], post_view: &WorldView) -> HashSet<String> {
-    let mut mutation_counts = HashMap::<String, usize>::new();
+/// Convert a single committed record using a shared `Arc<ClassPropertyTypeIndex>`
+/// without rebuilding the schema property table.
+pub fn normalize_session_record_with_types(
+    class_property_types: Arc<ClassPropertyTypeIndex>,
+    pre_receipt_view: &WorldView,
+    record: &SessionRecord,
+    initial_replication_complete: bool,
+) -> Result<NormalizedRuntimeDelta, String> {
+    RuntimeDeltaNormalizer::with_class_property_types(class_property_types).normalize(
+        pre_receipt_view,
+        record,
+        initial_replication_complete,
+    )
+}
+
+fn eligible_compact_creates<'a>(
+    actions: &'a [Value],
+    post_view: &WorldView,
+) -> HashMap<&'a str, ReadOnlyNode> {
+    let mut create_count = 0usize;
     for action in actions {
-        let Some(kind) = action.get("kind").and_then(Value::as_str) else {
-            continue;
-        };
-        if !matches!(kind, "create" | "set" | "remove") {
-            continue;
-        }
-        let id = action.get("id").and_then(Value::as_str).or_else(|| {
-            (kind == "create")
-                .then(|| action.get("node")?.get("id")?.as_str())
-                .flatten()
-        });
-        if let Some(id) = id {
-            *mutation_counts.entry(id.to_owned()).or_default() += 1;
+        if action.get("kind").and_then(Value::as_str) == Some("create") {
+            create_count += 1;
         }
     }
-    let mut eligible = HashSet::new();
+    if create_count == 0 {
+        return HashMap::new();
+    }
+    // Track only created IDs so packets with many `set`/`remove` updates on
+    // pre-existing nodes never hash or insert non-created IDs.
+    let mut candidates =
+        HashMap::<&'a str, Option<(u64, &'a str)>>::with_capacity(create_count);
     for action in actions {
         if action.get("kind").and_then(Value::as_str) != Some("create") {
             continue;
@@ -569,20 +823,50 @@ fn eligible_compact_creates(actions: &[Value], post_view: &WorldView) -> HashSet
         let Some(node) = action.get("node") else {
             continue;
         };
-        let (Some(id), Some(class_name), Some(sequence)) = (
+        let id = action
+            .get("id")
+            .and_then(Value::as_str)
+            .or_else(|| node.get("id").and_then(Value::as_str));
+        let Some(id) = id else {
+            continue;
+        };
+        if candidates.contains_key(id) {
+            candidates.insert(id, None);
+            continue;
+        }
+        let meta = match (
             node.get("id").and_then(Value::as_str),
             node.get("class_name").and_then(Value::as_str),
             action.get("sequence").and_then(Value::as_u64),
-        ) else {
+        ) {
+            (Some(nid), Some(class_name), Some(sequence)) if nid == id => {
+                Some((sequence, class_name))
+            }
+            _ => None,
+        };
+        candidates.insert(id, meta);
+    }
+    for action in actions {
+        let Some(kind) = action.get("kind").and_then(Value::as_str) else {
             continue;
         };
-        if mutation_counts.get(id) != Some(&1) {
-            continue;
+        if matches!(kind, "set" | "remove") {
+            if let Some(id) = action.get("id").and_then(Value::as_str) {
+                if let Some(slot) = candidates.get_mut(id) {
+                    *slot = None;
+                }
+            }
         }
-        if post_view.read_only_node(id).is_some_and(|record| {
-            record.class_name() == class_name && record.created_sequence() == Some(sequence)
-        }) {
-            eligible.insert(id.to_owned());
+    }
+    let mut eligible = HashMap::with_capacity(candidates.len());
+    for (id, meta) in candidates {
+        let Some((sequence, class_name)) = meta else {
+            continue;
+        };
+        if let Some(record) = post_view.read_only_node(id) {
+            if record.class_name() == class_name && record.created_sequence() == Some(sequence) {
+                eligible.insert(id, record);
+            }
         }
     }
     eligible
@@ -595,6 +879,7 @@ fn compact_create_action(
     action: &Value,
     sequence: u64,
     service_root: Option<&(String, String)>,
+    shared_name_override: Option<Option<Value>>,
 ) -> Result<Value, String> {
     let action_object = action
         .as_object()
@@ -621,23 +906,30 @@ fn compact_create_action(
         return Err("create action id differs from node id".into());
     }
 
-    let name = match node.get("name") {
-        Some(Value::String(name)) => name.to_owned(),
-        Some(_) => return Err("create node name must be text when present".into()),
-        None => match node
-            .get("properties")
-            .and_then(|properties| properties.get("Name"))
-        {
-            Some(Value::String(name)) => name.to_owned(),
+    let parse_name_prop = |prop: Option<&Value>| -> Result<String, String> {
+        match prop {
+            Some(Value::String(name)) => Ok(name.to_owned()),
             Some(Value::Object(value)) if value.len() == 1 && value.contains_key("$bytes_hex") => {
                 decode_name_hex(
                     value["$bytes_hex"]
                         .as_str()
                         .ok_or("encoded Name bytes must be hexadecimal text")?,
-                )?
+                )
             }
-            Some(_) => return Err("create node Name property must be text when present".into()),
-            None => class_name.to_owned(),
+            Some(_) => Err("create node Name property must be text when present".into()),
+            None => Ok(class_name.to_owned()),
+        }
+    };
+
+    let name = match node.get("name") {
+        Some(Value::String(name)) => name.to_owned(),
+        Some(_) => return Err("create node name must be text when present".into()),
+        None => match shared_name_override {
+            Some(ref resolved) => parse_name_prop(resolved.as_ref())?,
+            None => parse_name_prop(
+                node.get("properties")
+                    .and_then(|properties| properties.get("Name")),
+            )?,
         },
     };
     let mut parent = match node.get("parent") {
@@ -647,7 +939,7 @@ fn compact_create_action(
         Some(Value::Object(reference))
             if reference.len() == 1 && reference.get("$ref").and_then(Value::as_str).is_some() =>
         {
-            Some(json!(reference["$ref"].as_str().unwrap()))
+            Some(Value::String(reference["$ref"].as_str().unwrap().to_owned()))
         }
         Some(_) => return Err("create node parent must be null or an instance reference".into()),
     };
@@ -670,7 +962,7 @@ fn compact_create_action(
             return Err("received service changed class".into());
         }
         if node.get("destroyed").and_then(Value::as_bool) != Some(true) {
-            parent = Some(json!(service_parent));
+            parent = Some(Value::String(service_parent.clone()));
         }
     }
 
@@ -686,11 +978,11 @@ fn compact_create_action(
             compact_node.insert(key.clone(), value.clone());
         }
     }
-    compact_node.insert("name".into(), json!(name));
+    compact_node.insert("name".into(), Value::String(name));
     if let Some(parent) = parent {
         compact_node.insert("parent".into(), parent);
     }
-    let mut compact_action = Map::with_capacity(action_object.len());
+    let mut compact_action = Map::with_capacity(action_object.len() + 1);
     for (key, value) in action_object {
         if key != "node" {
             compact_action.insert(key.clone(), value.clone());
@@ -701,7 +993,7 @@ fn compact_create_action(
         .and_then(Value::as_str)
         .is_some_and(|id| !id.is_empty())
     {
-        compact_action.insert("id".into(), json!(node_id));
+        compact_action.insert("id".into(), Value::String(node_id.to_owned()));
     }
     compact_action.insert("node".into(), Value::Object(compact_node));
     Ok(Value::Object(compact_action))
@@ -727,48 +1019,187 @@ pub fn normalize_remote_variant(value: &Value, depth: usize) -> Result<Value, St
         .get("value")
         .ok_or("remote variant value is missing")?;
     match kind {
-        30 => {
-            let values = raw
-                .as_array()
-                .ok_or("remote array value is invalid")?
-                .iter()
-                .map(|item| normalize_remote_variant(item, depth + 1))
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(json!({"$remote_array":values}))
+        29 | 30 => {
+            let items = raw.as_array().ok_or("remote array value is invalid")?;
+            let mut values = Vec::with_capacity(items.len());
+            for item in items {
+                values.push(normalize_remote_variant(item, depth + 1)?);
+            }
+            Ok(single_entry_object("$remote_array", Value::Array(values)))
         }
         31 | 32 => {
-            let entries = raw
-                .as_array()
-                .ok_or("remote dictionary value is invalid")?
-                .iter()
-                .map(|entry| {
-                    let pair = entry
-                        .as_array()
-                        .filter(|pair| pair.len() == 2)
-                        .ok_or("remote dictionary entry is invalid")?;
-                    let key = pair[0].clone();
-                    if !key.is_string() && key.get("$bytes_hex").and_then(Value::as_str).is_none() {
-                        return Err("remote dictionary key is invalid".into());
-                    }
-                    Ok(json!([key, normalize_remote_variant(&pair[1], depth + 1)?]))
-                })
-                .collect::<Result<Vec<_>, String>>()?;
-            Ok(json!({"$remote_map":entries}))
+            let items = raw.as_array().ok_or("remote dictionary value is invalid")?;
+            let mut entries = Vec::with_capacity(items.len());
+            for entry in items {
+                let pair = entry
+                    .as_array()
+                    .filter(|pair| pair.len() == 2)
+                    .ok_or("remote dictionary entry is invalid")?;
+                let key = &pair[0];
+                if !key.is_string() && key.get("$bytes_hex").and_then(Value::as_str).is_none() {
+                    return Err("remote dictionary key is invalid".into());
+                }
+                let normalized_val = normalize_remote_variant(&pair[1], depth + 1)?;
+                entries.push(Value::Array(vec![key.clone(), normalized_val]));
+            }
+            Ok(single_entry_object("$remote_map", Value::Array(entries)))
         }
         27 => crate::rpc::normalize_received_cframe(raw).map_err(|error| error.to_string()),
+        51 => {
+            if raw.is_null() {
+                Ok(Value::Null)
+            } else {
+                crate::rpc::normalize_received_cframe(raw).map_err(|error| error.to_string())
+            }
+        }
         40 => {
-            let parts = raw
+            let inner = raw
+                .as_object()
+                .filter(|m| m.len() == 1)
+                .and_then(|m| m.get("$rect"))
+                .unwrap_or(raw);
+            let parts = inner
                 .as_array()
                 .filter(|parts| parts.len() == 2)
                 .ok_or("remote Rect value is invalid")?;
-            Ok(json!({"$rect":[{"$vector2":parts[0]},{"$vector2":parts[1]}]}))
+            let wrap_v2 = |pt: &Value| {
+                if pt
+                    .as_object()
+                    .is_some_and(|m| m.len() == 1 && m.contains_key("$vector2"))
+                {
+                    pt.clone()
+                } else {
+                    single_entry_object("$vector2", pt.clone())
+                }
+            };
+            Ok(single_entry_object(
+                "$rect",
+                Value::Array(vec![wrap_v2(&parts[0]), wrap_v2(&parts[1])]),
+            ))
         }
-        0 | 2 | 3 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 18 | 19 | 20 | 21 | 22 | 28 | 37 | 48 | 56
-        | 69 => Ok(raw.clone()),
+        41 => {
+            if raw.is_array() {
+                Ok(single_entry_object("$physical_properties", raw.clone()))
+            } else {
+                Ok(raw.clone())
+            }
+        }
+        0 | 2 | 3 | 6 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21
+        | 22 | 24 | 25 | 26 | 28 | 33 | 34 | 35 | 36 | 37 | 38 | 39 | 42 | 43 | 44 | 46 | 47
+        | 48 | 49 | 50 | 52 | 53 | 54 | 55 | 56 | 58 | 59 | 60 | 61 | 62 | 63 | 65 | 66 | 67
+        | 68 | 69 | 70 | 71 => Ok(raw.clone()),
         // Truly unknown payloads keep the kind only, matching the documented
         // marker shape; the value is not required for scripts to run.
-        _ => Ok(json!({"$unsupported_remote_type":kind})),
+        _ => Ok(single_entry_object(
+            "$unsupported_remote_type",
+            Value::from(kind),
+        )),
     }
+}
+
+fn normalize_remote_variant_in_place(value: &mut Value, depth: usize) -> Result<(), String> {
+    if depth > 16 {
+        return Err("remote value nesting exceeds limit".into());
+    }
+    let is_typed = value
+        .as_object()
+        .is_some_and(|obj| obj.contains_key("$remote_variant"));
+    if !is_typed {
+        return Ok(());
+    }
+    let Value::Object(mut outer) = std::mem::take(value) else {
+        unreachable!();
+    };
+    let Some(Value::Object(mut typed)) = outer.remove("$remote_variant") else {
+        return Err("remote variant type is invalid".into());
+    };
+    let kind = typed
+        .get("type")
+        .and_then(Value::as_u64)
+        .and_then(|kind| u8::try_from(kind).ok())
+        .ok_or("remote variant type is invalid")?;
+    let mut raw = typed
+        .remove("value")
+        .ok_or("remote variant value is missing")?;
+    *value = match kind {
+        29 | 30 => {
+            let Value::Array(mut items) = raw else {
+                return Err("remote array value is invalid".into());
+            };
+            for item in &mut items {
+                normalize_remote_variant_in_place(item, depth + 1)?;
+            }
+            single_entry_object("$remote_array", Value::Array(items))
+        }
+        31 | 32 => {
+            let Value::Array(mut items) = raw else {
+                return Err("remote dictionary value is invalid".into());
+            };
+            for entry in &mut items {
+                let Some(pair) = entry.as_array_mut().filter(|pair| pair.len() == 2) else {
+                    return Err("remote dictionary entry is invalid".into());
+                };
+                if !pair[0].is_string()
+                    && pair[0].get("$bytes_hex").and_then(Value::as_str).is_none()
+                {
+                    return Err("remote dictionary key is invalid".into());
+                }
+                normalize_remote_variant_in_place(&mut pair[1], depth + 1)?;
+            }
+            single_entry_object("$remote_map", Value::Array(items))
+        }
+        27 => crate::rpc::normalize_received_cframe(&raw).map_err(|error| error.to_string())?,
+        51 => {
+            if raw.is_null() {
+                Value::Null
+            } else {
+                crate::rpc::normalize_received_cframe(&raw).map_err(|error| error.to_string())?
+            }
+        }
+        40 => {
+            let unwrapped = match raw {
+                Value::Object(mut m) if m.len() == 1 && m.contains_key("$rect") => {
+                    m.remove("$rect").unwrap()
+                }
+                other => other,
+            };
+            let Value::Array(mut parts) = unwrapped else {
+                return Err("remote Rect value is invalid".into());
+            };
+            if parts.len() != 2 {
+                return Err("remote Rect value is invalid".into());
+            }
+            let max = parts.pop().unwrap();
+            let min = parts.pop().unwrap();
+            let wrap_v2 = |pt: Value| {
+                if pt
+                    .as_object()
+                    .is_some_and(|m| m.len() == 1 && m.contains_key("$vector2"))
+                {
+                    pt
+                } else {
+                    single_entry_object("$vector2", pt)
+                }
+            };
+            single_entry_object("$rect", Value::Array(vec![wrap_v2(min), wrap_v2(max)]))
+        }
+        41 => {
+            if raw.is_array() {
+                single_entry_object("$physical_properties", raw)
+            } else {
+                raw
+            }
+        }
+        0 | 2 | 3 | 6 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 21
+        | 22 | 24 | 25 | 26 | 28 | 33 | 34 | 35 | 36 | 37 | 38 | 39 | 42 | 43 | 44 | 46 | 47
+        | 48 | 49 | 50 | 52 | 53 | 54 | 55 | 56 | 58 | 59 | 60 | 61 | 62 | 63 | 65 | 66 | 67
+        | 68 | 69 | 70 | 71 => {
+            let _ = &mut raw;
+            raw
+        }
+        _ => single_entry_object("$unsupported_remote_type", Value::from(kind)),
+    };
+    Ok(())
 }
 
 fn validate_event_records(actions: &[Value], events: &[Value]) -> Result<(), String> {
@@ -818,189 +1249,236 @@ fn validate_schema(schema: &Schema) -> Result<(), String> {
 fn normalize_create_node(
     node: &mut Value,
     types: Option<&HashMap<String, u8>>,
+    class_flags: u8,
     sequence: u64,
 ) -> Result<(), String> {
     let object = node
         .as_object_mut()
         .ok_or("create node must be an object")?;
     object.remove("top_container_flags");
-    let class_name = object
-        .get("class_name")
-        .and_then(Value::as_str)
-        .ok_or("create node class_name must be text")?
-        .to_owned();
-    let id = object
-        .get("id")
-        .and_then(Value::as_str)
-        .ok_or("create node id must be text")?
-        .to_owned();
-    let name = match object.get("name") {
-        Some(Value::String(name)) => name.clone(),
-        Some(_) => return Err("create node name must be text when present".into()),
-        None => match object
-            .get("properties")
-            .and_then(|properties| properties.get("Name"))
-        {
-            Some(Value::String(name)) => name.clone(),
-            Some(Value::Object(value)) if value.len() == 1 && value.contains_key("$bytes_hex") => {
-                let hex = value["$bytes_hex"]
-                    .as_str()
-                    .ok_or("encoded Name bytes must be hexadecimal text")?;
-                decode_name_hex(hex)?
-            }
-            Some(_) => return Err("create node Name property must be text".into()),
-            None => class_name,
-        },
+    let id_non_empty = {
+        let class_name = object
+            .get("class_name")
+            .and_then(Value::as_str)
+            .ok_or("create node class_name must be text")?;
+        let id = object
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or("create node id must be text")?;
+        let name_to_insert = match object.get("name") {
+            Some(Value::String(_)) => None,
+            Some(_) => return Err("create node name must be text when present".into()),
+            None => Some(match object
+                .get("properties")
+                .and_then(|properties| properties.get("Name"))
+            {
+                Some(Value::String(name)) => name.clone(),
+                Some(Value::Object(value))
+                    if value.len() == 1 && value.contains_key("$bytes_hex") =>
+                {
+                    let hex = value["$bytes_hex"]
+                        .as_str()
+                        .ok_or("encoded Name bytes must be hexadecimal text")?;
+                    decode_name_hex(hex)?
+                }
+                Some(_) => return Err("create node Name property must be text".into()),
+                None => class_name.to_owned(),
+            }),
+        };
+        let id_non_empty = !id.is_empty();
+        if let Some(name) = name_to_insert {
+            object.insert("name".into(), Value::String(name));
+        }
+        id_non_empty
     };
-    object.insert("name".into(), Value::String(name));
-    match object.get("parent") {
-        None | Some(Value::Null | Value::String(_)) => {}
+
+    let unwrapped_parent = match object.get("parent") {
+        None | Some(Value::Null | Value::String(_)) => None,
         Some(Value::Object(reference))
             if reference.len() == 1 && reference.get("$ref").and_then(Value::as_str).is_some() =>
         {
-            let parent = reference["$ref"].as_str().unwrap().to_owned();
-            object.insert("parent".into(), Value::String(parent));
+            Some(reference["$ref"].as_str().unwrap().to_owned())
         }
         Some(_) => return Err("create node parent must be null or an instance reference".into()),
+    };
+    if let Some(parent) = unwrapped_parent {
+        object.insert("parent".into(), Value::String(parent));
     }
 
+    let prop_len = object
+        .get("properties")
+        .and_then(Value::as_object)
+        .ok_or("create node properties must be an object")?
+        .len();
+    if prop_len == 0 {
+        // Avoid removing/rebuilding empty `origins` and `property_revisions` maps
+        // when `properties` is empty.
+        match object.get("origins") {
+            None => {
+                object.insert("origins".into(), Value::Object(Map::new()));
+            }
+            Some(Value::Object(_)) => {}
+            Some(_) => return Err("create node origins must be an object".into()),
+        }
+        match object.get_mut("property_revisions") {
+            None => {
+                let mut revisions = Map::new();
+                revisions.insert("Parent".into(), Value::from(sequence));
+                object.insert("property_revisions".into(), Value::Object(revisions));
+            }
+            Some(Value::Object(revisions)) => {
+                if !revisions.contains_key("Parent") {
+                    revisions.insert("Parent".into(), Value::from(sequence));
+                }
+            }
+            Some(_) => return Err("create node property_revisions must be an object".into()),
+        }
+        return if id_non_empty {
+            Ok(())
+        } else {
+            Err("create node id must be non-empty".into())
+        };
+    }
+
+    // Reuse existing `String` keys via `remove_entry` instead of dropping and
+    // reallocating `"origins"` / `"property_revisions"` on every instance create.
+    let (origins_key, mut origins) = match object.remove_entry("origins") {
+        None => ("origins".to_owned(), Map::new()),
+        Some((key, Value::Object(values))) => (key, values),
+        Some(_) => return Err("create node origins must be an object".into()),
+    };
+    let (revisions_key, mut revisions) = match object.remove_entry("property_revisions") {
+        None => ("property_revisions".to_owned(), Map::new()),
+        Some((key, Value::Object(values))) => (key, values),
+        Some(_) => return Err("create node property_revisions must be an object".into()),
+    };
     let properties = object
         .get("properties")
         .and_then(Value::as_object)
-        .ok_or("create node properties must be an object")?;
-    let mut origins = match object.get("origins") {
-        None => Map::new(),
-        Some(Value::Object(values)) => values.clone(),
-        Some(_) => return Err("create node origins must be an object".into()),
-    };
-    let mut revisions = match object.get("property_revisions") {
-        None => Map::new(),
-        Some(Value::Object(values)) => values.clone(),
-        Some(_) => return Err("create node property_revisions must be an object".into()),
-    };
+        .unwrap();
     for key in properties.keys() {
-        origins
-            .entry(key.clone())
-            .or_insert_with(|| json!("received"));
-        revisions
-            .entry(key.clone())
-            .or_insert_with(|| json!(sequence));
+        if !origins.contains_key(key.as_str()) {
+            origins.insert(key.clone(), Value::String("received".into()));
+        }
+        if !revisions.contains_key(key.as_str()) {
+            revisions.insert(key.clone(), Value::from(sequence));
+        }
     }
-    revisions.entry("Parent").or_insert_with(|| json!(sequence));
-    object.insert("origins".into(), Value::Object(origins));
-    object.insert("property_revisions".into(), Value::Object(revisions));
-    normalize_node_values(node, types)?;
+    if !revisions.contains_key("Parent") {
+        revisions.insert("Parent".into(), Value::from(sequence));
+    }
+    object.insert(origins_key, Value::Object(origins));
+    object.insert(revisions_key, Value::Object(revisions));
+    normalize_node_values_with_flags(node, types, class_flags)?;
     // `Name` can be encoded in the received property set. The normalized
     // engine record needs both the instance name and its received property.
-    if !id.is_empty() {
+    if id_non_empty {
         Ok(())
     } else {
         Err("create node id must be non-empty".into())
     }
 }
 
+#[cfg(test)]
 fn normalize_set_fields(
     action: &mut Value,
     types: Option<&HashMap<String, u8>>,
+) -> Result<(), String> {
+    let flags = types.map_or(0, class_transform_flags_for_map);
+    normalize_set_fields_with_flags(action, types, flags)
+}
+
+fn normalize_set_fields_with_flags(
+    action: &mut Value,
+    types: Option<&HashMap<String, u8>>,
+    class_flags: u8,
 ) -> Result<(), String> {
     // Rebuild provenance from the received schema; never trust a source mask.
     if let Some(object) = action.as_object_mut() {
         object.remove("_physics_fields");
     }
-    let mut physics_fields = Vec::new();
     let fields = action
         .get_mut("fields")
         .and_then(Value::as_object_mut)
         .ok_or("set action fields must be an object")?;
+    if fields.is_empty() {
+        return Ok(());
+    }
+
+    let check_cframe = types.is_some() && (class_flags & CLASS_HAS_CFRAME != 0);
+    let mut has_pv_key = false;
+    let mut has_cframe_key = false;
+    let mut has_size_lower = false;
+    let mut has_size_upper = false;
     for (name, value) in fields.iter_mut() {
-        if let Some(type_id @ (27 | 51 | 57)) = types.and_then(|types| types.get(name)).copied() {
-            *value = normalize_cframe(value, type_id);
+        validate_tagged_property_value(name, value)?;
+        match name.as_str() {
+            "ReplicationPV" => has_pv_key = true,
+            "CFrame" => has_cframe_key = true,
+            "size" => has_size_lower = true,
+            "Size" => has_size_upper = true,
+            _ => {}
+        }
+        if check_cframe && may_need_cframe_wrap(value) {
+            if let Some(type_id @ (27 | 51 | 57)) = types.and_then(|t| t.get(name)).copied() {
+                normalize_cframe_in_place(value, type_id);
+            }
         }
     }
-    if types.and_then(|types| types.get("ReplicationPV")) == Some(&57) {
-        if let Some(pv) = fields.get("ReplicationPV").cloned() {
-            // Preserve physics provenance for notification planning. These
-            // values still replace local overrides and update Actor reads.
-            physics_fields.push("ReplicationPV");
-            if !fields.contains_key("CFrame") {
-                fields.insert("CFrame".into(), pv.clone());
-                physics_fields.push("CFrame");
-            }
-            for key in ["AssemblyLinearVelocity", "Velocity", "AssemblyAngularVelocity", "RotVelocity"] {
-                if let Some(value) = crate::runtime_snapshot::received_velocity(&pv, key)? {
+
+    if class_flags == 0 {
+        return Ok(());
+    }
+
+    let mut physics_fields: Vec<Value> = Vec::new();
+    if has_pv_key && (class_flags & CLASS_HAS_PV != 0) {
+        if let Some(pv) = fields.get("ReplicationPV") {
+            let derived_cframe = (!has_cframe_key).then(|| pv.clone());
+            let mut velocities: [Option<(&'static str, Value)>; 4] = [None, None, None, None];
+            for (slot, key) in velocities.iter_mut().zip([
+                "AssemblyLinearVelocity",
+                "Velocity",
+                "AssemblyAngularVelocity",
+                "RotVelocity",
+            ]) {
+                if let Some(value) = received_velocity(pv, key)? {
                     if !fields.contains_key(key) {
-                        fields.insert(key.into(), value);
-                        physics_fields.push(key);
+                        *slot = Some((key, value));
                     }
                 }
             }
+            // Preserve physics provenance for notification planning. These
+            // values still replace local overrides and update Actor reads.
+            physics_fields.reserve(6);
+            physics_fields.push(Value::String("ReplicationPV".into()));
+            if let Some(cframe) = derived_cframe {
+                fields.insert("CFrame".into(), cframe);
+                physics_fields.push(Value::String("CFrame".into()));
+            }
+            for (key, value) in velocities.into_iter().flatten() {
+                fields.insert(key.into(), value);
+                physics_fields.push(Value::String(key.into()));
+            }
         }
     }
-    if !fields.contains_key("Size") && types.and_then(|types| types.get("size")) == Some(&22) {
+    if has_size_lower && !has_size_upper && (class_flags & CLASS_HAS_LOWER_SIZE != 0) {
         if let Some(size) = fields.get("size").cloned() {
             fields.insert("Size".into(), size);
         }
     }
     if !physics_fields.is_empty() {
-        action["_physics_fields"] = json!(physics_fields);
+        action["_physics_fields"] = Value::Array(physics_fields);
     }
     Ok(())
-}
-
-fn normalize_cframe(value: &Value, type_id: u8) -> Value {
-    if value
-        .as_object()
-        .is_some_and(|object| object.len() == 1 && object.contains_key("$cframe"))
-    {
-        return value.clone();
-    }
-    let Some(source) = value.as_object() else {
-        return value.clone();
-    };
-    let mut frame = source.clone();
-    let selector = match type_id {
-        27 => frame.get("rotation_id").and_then(Value::as_u64),
-        51 | 57 => frame.get("rotation").and_then(Value::as_u64),
-        _ => None,
-    };
-    let identity_selector = match type_id {
-        27 | 51 => Some(2),
-        57 => Some(1),
-        _ => None,
-    };
-    if selector == identity_selector {
-        frame.insert("rotation_selector".into(), json!(selector));
-        frame.insert(
-            "rotation".into(),
-            json!([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]),
-        );
-        frame.insert("rotation_mapping".into(), json!("native_745_identity"));
-    }
-    json!({"$cframe":Value::Object(frame)})
-}
-
-fn decode_name_hex(hex: &str) -> Result<String, String> {
-    if hex.len() % 2 != 0 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err("encoded Name bytes are invalid hexadecimal text".into());
-    }
-    let mut bytes = Vec::with_capacity(hex.len() / 2);
-    for pair in hex.as_bytes().chunks_exact(2) {
-        let high = (pair[0] as char)
-            .to_digit(16)
-            .ok_or("encoded Name bytes are invalid hexadecimal text")? as u8;
-        let low = (pair[1] as char)
-            .to_digit(16)
-            .ok_or("encoded Name bytes are invalid hexadecimal text")? as u8;
-        bytes.push((high << 4) | low);
-    }
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runtime_snapshot::normalize_cframe;
     use crate::schema::{ClassDesc, EventArgument, EventDesc, PropertyDesc};
     use crate::world::WorldStore;
+    use serde_json::json;
 
     fn schema() -> Schema {
         Schema {
@@ -1773,5 +2251,372 @@ mod tests {
             typed_array,
             "the VM handoff must not retain replication's typed variant wrapper"
         );
+    }
+
+    #[test]
+    fn lossless_delta_normalization_covers_string_blobs_and_in_place_remote_variants() {
+        let schema = schema();
+        let pre_store =
+            WorldStore::from_snapshot(&json!({"version":1,"sequence":0,"nodes":[]})).unwrap();
+        let pre = pre_store.view();
+
+        let attr_bytes = [1u8, 0, 0, 0, 2, 0, 0, 0, b'k', b'1', 2, 2, 0, 0, 0, b'v', b'1'];
+        let attr_str = std::str::from_utf8(&attr_bytes).unwrap();
+        let receipt = record(
+            json!({"version":1,"delta":true,"sequence":1,"actions":[{
+                "sequence":1,"kind":"create","id":"p1","node":{
+                    "id":"p1","class_name":"Part","received_creation_complete":true,
+                    "properties":{
+                        "Name":{"$bytes_hex":"426c6f636b"},
+                        "AttributesReplicate":attr_str,
+                        "Tags":"alpha\0beta\0alpha",
+                        "CFrame":{"position":[1.5,-2.5,3.0],"rotation_id":2}
+                    }
+                }
+            }]}),
+            1,
+        );
+        let mut post_store = pre_store.clone();
+        post_store.apply_delta(&receipt.world_delta).unwrap();
+        let post = post_store.view();
+
+        let mut eager_norm = RuntimeDeltaNormalizer::new(&schema).unwrap();
+        let mut shared_norm = RuntimeDeltaNormalizer::new(&schema).unwrap();
+        let eager = eager_norm.normalize(&pre, &receipt, false).unwrap();
+        let shared = shared_norm
+            .normalize_for_shared_view_worker(&pre, &post, &receipt, false)
+            .unwrap();
+        assert_eq!(shared.compact_create_ids, ["p1"]);
+        let eager_node = &eager.worker_delta["actions"][0]["node"];
+        let shared_node = &shared.worker_delta["actions"][0]["node"];
+        assert_eq!(eager_node["name"], "Block");
+        assert_eq!(shared_node["name"], "Block");
+        assert_eq!(
+            eager_node["attributes"],
+            json!({"k1": "v1"})
+        );
+        assert_eq!(shared_node["attributes"], eager_node["attributes"]);
+        assert_eq!(
+            eager_node["collection_tags"],
+            json!(["alpha", "beta"])
+        );
+        assert_eq!(shared_node["collection_tags"], eager_node["collection_tags"]);
+
+        // Steady-state set + remote event batch with nested Rect, binary-key map, and plain values.
+        let nested_variant = json!({"$remote_variant":{"type":31,"value":[
+            [{"$bytes_hex":"ff00"},{"$remote_variant":{"type":40,"value":[[1.0,2.0],[3.0,4.0]]}}],
+            ["plain",{"$remote_variant":{"type":30,"value":[
+                {"$remote_variant":{"type":12,"value":-0.0}},
+                {"$remote_variant":{"type":99,"value":"ignored"}}
+            ]}}]
+        ]}});
+        let expected_variant = normalize_remote_variant(&nested_variant, 0).unwrap();
+        let event_args = json!(["unwrapped", nested_variant]);
+        let set_and_event = SessionRecord {
+            packet_kind: 131,
+            world_sequence: 3,
+            world_delta: json!({"version":1,"delta":true,"sequence":3,"actions":[
+                {"sequence":2,"kind":"set","id":"p1","fields":{
+                    "AttributesReplicate":"",
+                    "Tags":"gamma",
+                    "size":{"$vector3":[4,5,6]}
+                }},
+                {"sequence":3,"kind":"event","id":"p1","name":"OnClientEvent","arguments":event_args}
+            ]})
+            .into(),
+            events: vec![json!({"key":"p1","name":"OnClientEvent","arguments":event_args})],
+            pings: vec![],
+            tags: vec![],
+            regions: vec![],
+            metadata: vec![],
+            property_changes: vec![],
+        };
+        let mut next_store = post_store.clone();
+        next_store.apply_delta(&set_and_event.world_delta).unwrap();
+        let out = shared_norm
+            .normalize_for_shared_view_worker(&post, &next_store.view(), &set_and_event, false)
+            .unwrap();
+        assert!(out.compact_create_ids.is_empty());
+        assert_eq!(
+            out.worker_delta["actions"][0]["attribute_snapshot"],
+            json!({"attributes":{},"attributes_known":true})
+        );
+        assert_eq!(
+            out.worker_delta["actions"][0]["tag_snapshot"],
+            json!({"collection_tags":["gamma"],"collection_tags_known":true})
+        );
+        assert_eq!(
+            out.worker_delta["actions"][0]["fields"]["Size"],
+            json!({"$vector3":[4,5,6]})
+        );
+        assert_eq!(
+            out.worker_delta["actions"][1]["arguments"],
+            json!(["unwrapped", expected_variant])
+        );
+    }
+
+    #[test]
+    fn wave6_wire_variants_and_delta_actions_validate_and_normalize_cleanly() {
+        let schema = schema();
+        let pre_store =
+            WorldStore::from_snapshot(&json!({"version":1,"sequence":0,"nodes":[]})).unwrap();
+        let pre = pre_store.view();
+
+        let create_props = json!({
+            "Faces": {"$faces": 63},
+            "Axes": {"$axes": 5},
+            "Rect": {"$rect": [[0.0, 0.0], [50.0, 25.0]]},
+            "Ray": {"$ray": [{"$vector3": [0.0, 5.0, 0.0]}, {"$vector3": [0.0, -1.0, 0.0]}]},
+            "Grid2": {"$vector2int16": [-12, 34]},
+            "Grid3": {"$vector3int16": [1, -2, 3]},
+            "Region": {"$region3": [{"$vector3": [-1.0, -1.0, -1.0]}, {"$vector3": [1.0, 1.0, 1.0]}]},
+            "RegionI": {"$region3int16": [{"$vector3int16": [0, 0, 0]}, {"$vector3int16": [4, 4, 4]}]},
+            "FontFace": {"$font": {"family": "rbxasset://fonts/families/Arimo.json", "weight": 400, "style": 0, "cached_face_id": ""}},
+            "UniqueId": {"$unique_id": {"index": 1, "time": 2, "random": 3}}
+        });
+        let event_args = json!([
+            {"$remote_variant": {"type": 15, "value": {"$ray": [{"$vector3": [1.0, 2.0, 3.0]}, {"$vector3": [0.0, 0.0, -1.0]}]}}},
+            {"$remote_variant": {"type": 23, "value": {"$vector2int16": [-5, 9]}}},
+            {"$remote_variant": {"type": 40, "value": {"$rect": [[1.0, 2.0], [3.0, 4.0]]}}},
+            {"$remote_variant": {"type": 53, "value": {"$font": {"family": "", "weight": 700, "style": 1, "cached_face_id": ""}}}}
+        ]);
+        let receipt = SessionRecord {
+            packet_kind: 131,
+            world_sequence: 2,
+            world_delta: json!({"version":1,"delta":true,"sequence":2,"actions":[
+                {"sequence":1,"kind":"create","id":"p","node":{"id":"p","class_name":"Part","properties":create_props}},
+                {"sequence":2,"kind":"event","id":"p","name":"OnClientEvent","arguments":event_args}
+            ]})
+            .into(),
+            events: vec![json!({"key":"p","name":"OnClientEvent","arguments":event_args})],
+            pings: vec![],
+            tags: vec![],
+            regions: vec![],
+            metadata: vec![],
+            property_changes: vec![],
+        };
+        let mut post_store = pre_store.clone();
+        post_store.apply_delta(&receipt.world_delta).unwrap();
+        let mut normalizer = RuntimeDeltaNormalizer::new(&schema).unwrap();
+        let shared = normalizer
+            .normalize_for_shared_view_worker(&pre, &post_store.view(), &receipt, false)
+            .unwrap();
+        assert_eq!(shared.compact_create_ids, ["p"]);
+        assert_eq!(
+            shared.worker_delta["actions"][1]["arguments"][2],
+            json!({"$rect": [{"$vector2": [1.0, 2.0]}, {"$vector2": [3.0, 4.0]}]})
+        );
+        assert_eq!(
+            shared.worker_delta["actions"][1]["arguments"][0],
+            json!({"$ray": [{"$vector3": [1.0, 2.0, 3.0]}, {"$vector3": [0.0, 0.0, -1.0]}]})
+        );
+
+        let bad_set = record(
+            json!({"version":1,"delta":true,"sequence":3,"actions":[
+                {"sequence":3,"kind":"set","id":"p","fields":{"Axes":{"$axes":99}}}
+            ]}),
+            3,
+        );
+        assert!(normalizer.normalize(&post_store.view(), &bad_set, false).is_err());
+    }
+
+    #[test]
+    fn arc_type_sharing_cow_service_roots_and_packed_passthroughs_preserve_exact_output() {
+        let mut s = schema();
+        // Add a non-transform class (`Folder`) alongside `Part` to verify the
+        // `ClassTransformFlags == 0` fast path and `Arc` sharing.
+        s.classes.push(ClassDesc {
+            id: 1,
+            name: "Folder".into(),
+            properties: vec![2],
+            events: vec![],
+            isr_properties: vec![],
+            unknown_u16: 0,
+        });
+        s.properties.push(PropertyDesc {
+            id: 2,
+            class: 1,
+            name: "Name".into(),
+            type_id: 2,
+            enum_id: None,
+            lr_type: None,
+        });
+
+        let shared_types = RuntimeDeltaNormalizer::build_class_property_types(&s).unwrap();
+        let mut norm_from_arc =
+            RuntimeDeltaNormalizer::with_class_property_types(Arc::clone(&shared_types));
+        let mut norm_from_schema = RuntimeDeltaNormalizer::new(&s).unwrap();
+        assert!(Arc::ptr_eq(norm_from_arc.class_property_types(), &shared_types));
+        assert_eq!(
+            norm_from_arc.class_transform_flags.get("Folder"),
+            None,
+            "Folder has no wire CFrame/PV/size transforms"
+        );
+        assert!(norm_from_arc.class_transform_flags.contains_key("Part"));
+
+        let snapshot = json!({
+            "version": 1,
+            "sequence": 0,
+            "services": {"Workspace": "ws"},
+            "nodes": [
+                {"id": "game", "class_name": "DataModel", "parent": null, "properties": {}},
+                {"id": "ws", "class_name": "Workspace", "parent": null, "properties": {}}
+            ]
+        });
+        norm_from_arc.bind_snapshot_services(&snapshot).unwrap();
+        norm_from_schema.bind_snapshot_services(&snapshot).unwrap();
+        let initial_roots_ptr = Arc::as_ptr(norm_from_arc.shared_service_roots());
+        let cloned_norm = norm_from_arc.clone();
+        assert!(Arc::ptr_eq(
+            cloned_norm.class_property_types(),
+            norm_from_arc.class_property_types()
+        ));
+        assert!(Arc::ptr_eq(
+            cloned_norm.shared_service_roots(),
+            norm_from_arc.shared_service_roots()
+        ));
+
+        let mut store = WorldStore::from_snapshot(&snapshot).unwrap();
+        // Batch 1: empty-property Folder create, Part create, remove + recreate check, attribute, plain event.
+        let pre1 = store.view();
+        let mut batch1 = record(
+            json!({
+                "version": 1,
+                "delta": true,
+                "sequence": 4,
+                "actions": [
+                    {"sequence": 1, "kind": "create", "id": "f1", "node": {
+                        "id": "f1", "class_name": "Folder", "parent": "ws",
+                        "received_creation_complete": true, "origins": {}, "properties": {}
+                    }},
+                    {"sequence": 2, "kind": "create", "id": "p1", "node": {
+                        "id": "p1", "class_name": "Part", "parent": "f1",
+                        "received_creation_complete": true, "origins": {},
+                        "properties": {
+                            "CFrame": {"position": [3.0, 4.0, 5.0], "rotation_id": 2},
+                            "size": {"$vector3": [2.0, 2.0, 2.0]}
+                        }
+                    }},
+                    {"sequence": 3, "kind": "attribute", "id": "f1", "attribute_update": {"name": "Score", "known": true, "value": 10}},
+                    {"sequence": 4, "kind": "event", "id": "p1", "name": "Changed", "arguments": ["Size"]}
+                ]
+            }),
+            4,
+        );
+        batch1.events = vec![json!({"key": "p1", "name": "Changed", "arguments": ["Size"]})];
+        store.apply_delta(&batch1.world_delta).unwrap();
+        let post1 = store.view();
+
+        let eager_arc = norm_from_arc.normalize(&pre1, &batch1, false).unwrap();
+        let eager_schema = norm_from_schema.normalize(&pre1, &batch1, false).unwrap();
+        let single_shot =
+            normalize_session_record_with_types(Arc::clone(&shared_types), &pre1, &batch1, false)
+                .unwrap();
+        assert_eq!(eager_arc, eager_schema);
+        assert_eq!(eager_arc.worker_delta["actions"][0]["node"]["origins"], json!({}));
+        assert_eq!(
+            eager_arc.worker_delta["actions"][0]["node"]["property_revisions"],
+            json!({"Parent": 1})
+        );
+        assert_eq!(single_shot.worker_delta["actions"], eager_arc.worker_delta["actions"]);
+
+        let shared1 = norm_from_arc
+            .normalize_for_shared_view_worker(&pre1, &post1, &batch1, false)
+            .unwrap();
+        assert_eq!(shared1.compact_create_ids, ["f1", "p1"]);
+        // Service roots Arc must remain untouched across non-service deltas.
+        assert_eq!(Arc::as_ptr(norm_from_arc.shared_service_roots()), initial_roots_ptr);
+
+        // Batch 2: remove before create on same ID must NOT compact-elide, while scalar sets
+        // on Folder/Part and plain non-service removes stay zero-service-clone.
+        let pre2 = store.view();
+        let batch2 = record(
+            json!({
+                "version": 1,
+                "delta": true,
+                "sequence": 8,
+                "actions": [
+                    {"sequence": 5, "kind": "set", "id": "f1", "fields": {"Name": "Container"}},
+                    {"sequence": 6, "kind": "set", "id": "p1", "fields": {"Anchored": true}},
+                    {"sequence": 7, "kind": "remove", "id": "p1"},
+                    {"sequence": 8, "kind": "create", "id": "p1", "node": {
+                        "id": "p1", "class_name": "Part", "parent": "f1",
+                        "properties": {"size": {"$vector3": [9.0, 9.0, 9.0]}}
+                    }}
+                ]
+            }),
+            8,
+        );
+        store.apply_delta(&batch2.world_delta).unwrap();
+        let post2 = store.view();
+        let shared2 = norm_from_arc
+            .normalize_for_shared_view_worker(&pre2, &post2, &batch2, false)
+            .unwrap();
+        let full2 = norm_from_schema
+            .normalize_for_shared_view(&pre2, &post2, &batch2, false)
+            .unwrap();
+        assert!(
+            shared2.compact_create_ids.is_empty(),
+            "remove + recreate in same batch must keep full create payload"
+        );
+        assert_eq!(shared2.worker_delta, full2.worker_delta);
+        assert_eq!(Arc::as_ptr(norm_from_arc.shared_service_roots()), initial_roots_ptr);
+    }
+
+    #[test]
+    fn shared_name_compact_create_reads_post_node_without_unpacking_eager_delta() {
+        use crate::session::SessionCore;
+
+        let mut s = schema();
+        // Property 0 on Part: Name as SharedString (type 46), plus size (type 22).
+        s.properties[0].name = "Name".into();
+        s.properties[0].type_id = 46;
+
+        let mut session = SessionCore::with_schema(s.clone(), 8, 1024 * 1024).unwrap();
+        let mut globals = vec![129];
+        globals.extend_from_slice(&[0; 7]);
+        globals.push(1);
+        globals.push(0);
+        session.ingest(&globals).unwrap();
+
+        let reader = session.retain(0).unwrap();
+        let pre = session.world_view().unwrap();
+
+        let name_bytes = b"SharedPartName";
+        let key = crate::shared_payload::digest_raw(name_bytes);
+        let mut pkt = vec![131, 2, 1];
+        pkt.extend_from_slice(&7u32.to_le_bytes());
+        pkt.extend_from_slice(&0u16.to_le_bytes()); // Part
+        pkt.push(0); // property order 0 -> Name (SharedString)
+        pkt.extend_from_slice(&key);
+        pkt.extend_from_slice(&[255, 255]);
+        pkt.extend_from_slice(&key);
+        pkt.push(0);
+        pkt.push(name_bytes.len() as u8);
+        pkt.extend_from_slice(name_bytes);
+        pkt.push(0); // nil parent
+        pkt.push(0); // packet terminator
+        session.ingest(&pkt).unwrap();
+
+        let post = session.world_view().unwrap();
+        let rows = session.read_after(reader, 0, 8).unwrap();
+        let receipt = &rows.iter().find(|r| r.value.packet_kind == 131).unwrap().value;
+
+        let mut shared_norm = RuntimeDeltaNormalizer::new(&s).unwrap();
+        let compact = shared_norm
+            .normalize_for_shared_view_worker(&pre, &post, receipt, false)
+            .unwrap();
+        assert_eq!(compact.compact_create_ids, ["1:7"]);
+        assert_eq!(
+            compact.worker_delta["actions"][0]["node"]["name"],
+            "SharedPartName"
+        );
+        let mut eager_norm = RuntimeDeltaNormalizer::new(&s).unwrap();
+        let eager = eager_norm.normalize(&pre, receipt, false).unwrap();
+        assert_eq!(
+            compact.worker_delta["actions"][0]["node"]["name"],
+            eager.worker_delta["actions"][0]["node"]["name"]
+        );
+        session.release(reader).unwrap();
     }
 }

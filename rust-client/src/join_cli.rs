@@ -50,6 +50,7 @@ fn parse(args: &[String]) -> Result<Command, String> {
     let mut script = None;
     let mut lua_memory_mib = None;
     let mut physics = false;
+    let mut no_physics = false;
     let mut lightweight = false;
     let mut seen = std::collections::HashSet::new();
     let mut options = args[1..].iter();
@@ -59,6 +60,11 @@ fn parse(args: &[String]) -> Result<Command, String> {
         }
         if command == "join" && flag == "--physics" {
             physics = true;
+            continue;
+        }
+        if command == "join" && flag == "--no-physics" {
+            no_physics = true;
+            physics = false;
             continue;
         }
         if command == "join" && flag == "--lightweight" {
@@ -147,6 +153,9 @@ fn parse(args: &[String]) -> Result<Command, String> {
             }
             if script.is_some() && session_seconds.is_none() {
                 return Err("--script requires --session-seconds".into());
+            }
+            if seen.contains("--physics") && no_physics {
+                return Err("choose --physics or --no-physics".into());
             }
             if physics && session_seconds.is_none() {
                 return Err("--physics requires --session-seconds".into());
@@ -343,6 +352,7 @@ pub fn run(args: &[String]) -> Result<Value, String> {
                     attempts,
                     http_status,
                     status,
+                    message,
                 } => json!({
                     "ok": false,
                     "command": "join",
@@ -351,6 +361,7 @@ pub fn run(args: &[String]) -> Result<Value, String> {
                     "allocation_attempts": attempts,
                     "last_http_status": http_status,
                     "last_allocation_status": status,
+                    "last_allocation_message": message,
                     "stage": "allocation_rejected",
                     "game_authentication_attempted": false,
                     "player_spawned": false,
@@ -413,7 +424,7 @@ fn transport_probe_succeeded(probe: &Value) -> bool {
 }
 
 fn usage() -> String {
-    "usage: rove auth [--credential-file FILE] | rove join (--place-id ID [--job-id UUID] | --private-link-file FILE | --owned-private-server-file FILE) [--credential-file FILE] [--transport-seconds 1..30 | --session-seconds 1..3600 [--physics] [--lightweight] [--script FILE [--lua-memory-mib 1536]]]".into()
+    "usage: rove auth [--credential-file FILE] | rove join (--place-id ID [--job-id UUID] | --private-link-file FILE | --owned-private-server-file FILE) [--credential-file FILE] [--transport-seconds 1..30 | --session-seconds 1..3600 [--physics | --no-physics] [--lightweight] [--script FILE [--lua-memory-mib 1536]]]".into()
 }
 
 #[cfg(test)]
@@ -469,6 +480,48 @@ mod tests {
         ]))
         .is_err());
         assert!(parse(&argv(&["auth", "--physics"])).is_err());
+        assert!(parse(&argv(&["auth", "--no-physics"])).is_err());
+        assert!(matches!(
+            parse(&argv(&[
+                "join",
+                "--place-id",
+                "4",
+                "--session-seconds",
+                "60",
+                "--no-physics"
+            ])),
+            Ok(Command::Join { physics: false, .. })
+        ));
+        assert!(parse(&argv(&[
+            "join",
+            "--place-id",
+            "4",
+            "--session-seconds",
+            "60",
+            "--physics",
+            "--no-physics"
+        ]))
+        .is_err());
+        assert!(parse(&argv(&[
+            "join",
+            "--place-id",
+            "4",
+            "--session-seconds",
+            "60",
+            "--no-physics",
+            "--physics"
+        ]))
+        .is_err());
+        assert!(parse(&argv(&[
+            "join",
+            "--place-id",
+            "4",
+            "--session-seconds",
+            "60",
+            "--no-physics",
+            "--no-physics"
+        ]))
+        .is_err());
     }
 
     #[test]

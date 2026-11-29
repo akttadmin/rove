@@ -169,3 +169,137 @@ fn rotation_key_mutations_and_codec_preserve_tangents() {
         .unwrap();
     assert_eq!(result, (0.25, 1, -2.0, true));
 }
+
+#[test]
+fn brickcolor_named_constructors_random_palette_and_properties() {
+    let lua = lua();
+    let ok: bool = lua
+        .load(
+            r#"
+            local expected = {
+                {BrickColor.White(), 1, "White"},
+                {BrickColor.Gray(), 194, "Medium stone grey"},
+                {BrickColor.DarkGray(), 199, "Dark stone grey"},
+                {BrickColor.Black(), 26, "Black"},
+                {BrickColor.Red(), 21, "Bright red"},
+                {BrickColor.Yellow(), 24, "Bright yellow"},
+                {BrickColor.Green(), 28, "Dark green"},
+                {BrickColor.Blue(), 23, "Bright blue"},
+                {BrickColor.MediumStoneGrey(), 194, "Medium stone grey"},
+                {BrickColor.InstitutionalWhite(), 1001, "Institutional white"},
+                {BrickColor.ReallyRed(), 1004, "Really red"},
+                {BrickColor.ReallyBlack(), 1003, "Really black"},
+                {BrickColor.ReallyBlue(), 1010, "Really blue"},
+                {BrickColor.LimeGreen(), 1020, "Lime green"},
+                {BrickColor.NewYeller(), 1009, "New Yeller"},
+            }
+            for _, item in ipairs(expected) do
+                local bc, num, name = item[1], item[2], item[3]
+                assert(typeof(bc) == "BrickColor")
+                assert(bc.Number == num, name .. " Number")
+                assert(bc.Name == name, name .. " Name")
+                assert(tostring(bc) == name, name .. " tostring")
+                assert(bc == BrickColor.new(num) and bc == BrickColor.new(name))
+                assert(bc.Color == Color3.new(bc.r, bc.g, bc.b))
+            end
+
+            local palette_set = {}
+            for i = 0, 127 do
+                palette_set[BrickColor.palette(i).Number] = true
+            end
+            local distinct = {}
+            local distinct_count = 0
+            for _ = 1, 32 do
+                local rnd = BrickColor.random()
+                assert(typeof(rnd) == "BrickColor" and palette_set[rnd.Number])
+                if not distinct[rnd.Number] then
+                    distinct[rnd.Number] = true
+                    distinct_count += 1
+                end
+            end
+            assert(distinct_count >= 2, "BrickColor.random should sample varied palette entries")
+            assert(BrickColor.new(99999).Number == 194)
+            assert(BrickColor.new("Not A Real BrickColor").Number == 194)
+            return true
+            "#,
+        )
+        .eval()
+        .unwrap();
+    assert!(ok);
+
+    for bad in [
+        "BrickColor.palette()",
+        "BrickColor.palette(-1)",
+        "BrickColor.palette(128)",
+        "BrickColor.palette(1.5)",
+        "BrickColor.palette(0/0)",
+        "BrickColor.palette('0')",
+        "BrickColor.palette(0, 1)",
+        "BrickColor.random(1)",
+        "BrickColor.new()",
+        "BrickColor.new(1.5)",
+        "BrickColor.new(0/0)",
+        "BrickColor.new(math.huge)",
+        "BrickColor.ReallyRed().Number = 1",
+        "BrickColor.White = nil",
+    ] {
+        assert!(lua.load(bad).exec().is_err(), "must reject {bad}");
+    }
+}
+
+#[test]
+fn number_and_color_sequence_overloads_wire_roundtrip_and_edge_cases() {
+    let lua = lua();
+    let ok: bool = lua
+        .load(
+            r#"
+            local n1 = NumberSequence.new(3.5)
+            assert(#n1.Keypoints == 2 and n1.Keypoints[1].Value == 3.5 and n1.Keypoints[2].Value == 3.5)
+            local n2 = NumberSequence.new(1, 9)
+            assert(n2.Keypoints[1].Time == 0 and n2.Keypoints[1].Value == 1)
+            assert(n2.Keypoints[2].Time == 1 and n2.Keypoints[2].Value == 9)
+            local kp = NumberSequenceKeypoint.new(0.5, 4, 0.25)
+            assert(kp.Time == 0.5 and kp.Value == 4 and kp.Envelope == 0.25)
+
+            local c1 = ColorSequence.new(Color3.fromRGB(255, 0, 0))
+            assert(#c1.Keypoints == 2 and c1.Keypoints[1].Value == c1.Keypoints[2].Value)
+            local c3 = ColorSequence.new({
+                ColorSequenceKeypoint.new(0, Color3.new(1, 0, 0)),
+                ColorSequenceKeypoint.new(0.5, Color3.new(0, 1, 0)),
+                ColorSequenceKeypoint.new(1, Color3.new(0, 0, 1)),
+            })
+            assert(#c3.Keypoints == 3 and tostring(c3) == "ColorSequence (3 keypoints)")
+            return true
+            "#,
+        )
+        .eval()
+        .unwrap();
+    assert!(ok);
+
+    let color_wire = json!({"$color_sequence":[
+        {"$color_keypoint":[0.0,{"$color3":[1.0,0.0,0.0]}]},
+        {"$color_keypoint":[0.5,{"$color3":[0.0,1.0,0.0]}]},
+        {"$color_keypoint":[1.0,{"$color3":[0.0,0.0,1.0]}]}
+    ]});
+    let decoded = values::from_json(&lua, &color_wire).unwrap();
+    assert_eq!(values::to_json(&lua, &decoded).unwrap(), color_wire);
+
+    for bad in [
+        "NumberSequenceKeypoint.new(-0.1, 1)",
+        "NumberSequenceKeypoint.new(1.1, 1)",
+        "NumberSequenceKeypoint.new(0.5, 1, -0.1)",
+        "NumberSequenceKeypoint.new(0.5, 0/0)",
+        "NumberSequenceKeypoint.new(0.5)",
+        "NumberSequenceKeypoint.new(0.5, 1, 0, 2)",
+        "NumberSequence.new()",
+        "NumberSequence.new({NumberSequenceKeypoint.new(0, 1)})",
+        "ColorSequenceKeypoint.new(-0.1, Color3.new())",
+        "ColorSequenceKeypoint.new(1.1, Color3.new())",
+        "ColorSequenceKeypoint.new(0.5, 'red')",
+        "ColorSequenceKeypoint.new(0.5, Color3.new(), 1)",
+        "ColorSequence.new({ColorSequenceKeypoint.new(0, Color3.new())})",
+        "ColorSequence.new({ColorSequenceKeypoint.new(0.2, Color3.new()), ColorSequenceKeypoint.new(1, Color3.new())})",
+    ] {
+        assert!(lua.load(bad).exec().is_err(), "must reject {bad}");
+    }
+}

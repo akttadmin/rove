@@ -288,6 +288,11 @@ fn clone_source_lookup_follows_catalog_origin_without_exposing_protected_text() 
         }
     });
     let (lua, world) = session(&snapshot);
+    let authored_direct = world::instance(&lua, &world, "authored").unwrap();
+    assert_eq!(
+        script_code(&lua, &world, authored_direct).unwrap()["source"],
+        "return 'admitted source'"
+    );
     let authored_clone = world::clone_instance(&lua, &world, "authored").unwrap();
     let authored_code = script_code(&lua, &world, authored_clone).unwrap();
     assert_eq!(authored_code["source"], "return 'admitted source'");
@@ -689,4 +694,39 @@ fn actor_scope_rejects_scripts_from_other_actor_instances() {
             .unwrap(),
         Value::Nil
     );
+}
+
+#[test]
+fn reconcile_over_projected_world_keeps_untouched_records_unmaterialized() {
+    use crate::{engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView};
+    use rove_client_core::{schema::Schema, world::WorldStore};
+    let mut nodes = vec![
+        json!({"id":"game","class_name":"DataModel","name":"game"}),
+        json!({"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game"}),
+        json!({"id":"script","class_name":"ModuleScript","name":"Module","parent":"ws","properties":{}}),
+    ];
+    for index in 0..500 {
+        nodes.push(json!({"id":format!("p{index}"),"class_name":"Part","name":"Part","parent":"ws",
+            "properties":{"Anchored":true}}));
+    }
+    let store = WorldStore::from_snapshot(&json!({"version":1,"sequence":1,"nodes":nodes})).unwrap();
+    let schema = Schema { version: 3, flags: 0, enums: vec![], classes: vec![], properties: vec![], events: vec![],
+        strings: vec![], names: vec![], lr_types: vec![], parent_property_id: 0, decoded_bytes: 0 };
+    let view = SharedWorldView::projected(store.view(), ProjectionContext::new(&schema, Default::default()).unwrap());
+    let world = Rc::new(RefCell::new(
+        World::from_snapshot(&json!({"version":1,"sequence":1,"services":{"Workspace":"ws"},"nodes":[]}), Some(&view)).unwrap(),
+    ));
+    let lua = Lua::new();
+    super::super::integrity::install(&lua).unwrap();
+    scheduler::install(&lua, &Rc::new(RefCell::new(scheduler::Scheduler::new()))).unwrap();
+    super::super::world::install(&lua, &world).unwrap();
+    super::super::source_helpers::install(&lua, &world).unwrap();
+    install(&lua, &world).unwrap();
+    let before = world.borrow().nodes.materialized_count();
+    for _ in 0..3 {
+        reconcile(&lua, &world).unwrap();
+    }
+    let after = world.borrow().nodes.materialized_count();
+    // Reconcile only inspects script records through the node index.
+    assert!(after <= before + 1, "reconcile materialized {before} -> {after} of {} nodes", world.borrow().nodes.len());
 }

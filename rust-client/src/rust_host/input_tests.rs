@@ -311,3 +311,83 @@ fn virtual_input_playback_cancel_releases_only_its_held_key() -> mlua::Result<()
     assert!(input::state(&lua)?.borrow().playback_started_at.is_none());
     Ok(())
 }
+
+#[test]
+fn window_focus_and_executor_input_helpers_drive_local_vm_state() -> mlua::Result<()> {
+    let lua = Lua::new();
+    let ctx = fixture();
+    crate::rust_host::closures::install(&lua)?;
+    crate::rust_host::numeric::install(&lua)?;
+    let scheduler = install(&lua, &ctx)?;
+    let uis = world::instance(&lua, &ctx, "uis")?;
+    lua.globals().set("uis", uis)?;
+    lua.load(
+        r#"
+        focus_events = {}
+        wheel_steps = {}
+        uis.WindowFocused:Connect(function() table.insert(focus_events, "focused") end)
+        uis.WindowFocusReleased:Connect(function() table.insert(focus_events, "released") end)
+        uis.InputChanged:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.MouseWheel then
+                table.insert(wheel_steps, input.Position.Z)
+            end
+        end)
+        assert(isrbxactive() and isgameactive() and iswindowactive())
+        assert(isexecutorclosure(isrbxactive) and isexecutorclosure(keypress) and isexecutorclosure(mouse1click))
+    "#,
+    )
+    .exec()?;
+
+    // Starting focused must allow an immediate focus release without a prior begin.
+    input::action(
+        &lua,
+        &ctx,
+        &json!({"events":[{"phase":"end","input_type":"Focus"}]}),
+    )?;
+    assert!(!lua.load("isrbxactive() or isgameactive() or iswindowactive()").eval::<bool>()?);
+
+    input::action(
+        &lua,
+        &ctx,
+        &json!({"events":[{"phase":"begin","input_type":"Focus"}]}),
+    )?;
+    assert!(lua.load("isrbxactive() and isgameactive() and iswindowactive()").eval::<bool>()?);
+
+    lua.load(
+        r#"
+        keypress(0x57) -- VK_W
+        assert(iskeydown(0x57) and iskeydown(Enum.KeyCode.W) and uis:IsKeyDown(Enum.KeyCode.W))
+        keypress(0x57) -- idempotent while held
+        keyrelease(Enum.KeyCode.W)
+        assert(not iskeydown(0x57) and not uis:IsKeyDown(Enum.KeyCode.W))
+
+        mousemoveabs(120, 240)
+        mousemoverel(-20, 10)
+        local loc = uis:GetMouseLocation()
+        assert(loc.X == 100 and loc.Y == 250)
+
+        mouse1press()
+        assert(uis:IsMouseButtonPressed(Enum.UserInputType.MouseButton1))
+        mouse1release()
+        assert(not uis:IsMouseButtonPressed(Enum.UserInputType.MouseButton1))
+        mouse1click()
+        mouse2click()
+        mousescroll(120)
+
+        assert(not pcall(keypress, 999999))
+        assert(not pcall(mousemoveabs, 0/0, 0))
+    "#,
+    )
+    .exec()?;
+
+    let first_step = scheduler::step(&lua, &scheduler, Instant::now(), Duration::from_millis(50));
+    assert!(first_step.errors.is_empty(), "{:?}", first_step.errors);
+
+    lua.load("mousescroll(-120)").exec()?;
+    let report = scheduler::step(&lua, &scheduler, Instant::now(), Duration::from_millis(50));
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert!(lua
+        .load("return focus_events[1] == 'released' and focus_events[2] == 'focused' and wheel_steps[1] == 1 and wheel_steps[2] == -1")
+        .eval::<bool>()?);
+    Ok(())
+}

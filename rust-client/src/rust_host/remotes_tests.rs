@@ -729,3 +729,111 @@ fn deferred_client_callback_preserves_its_registrars_budget_and_default_cap() {
         }
     }
 }
+
+#[test]
+fn json_encoded_len_matches_serde_json_string_len_across_all_shapes() {
+    let samples = [
+        json!(null),
+        json!(true),
+        json!(false),
+        json!(0),
+        json!(-2147483648i64),
+        json!(3.141592653589793f64),
+        json!(-1e-30f64),
+        json!(""),
+        json!("plain-ascii"),
+        json!("escaped \"quotes\"\n\t\r\\ and control \u{0001} plus UTF-8 🦀🚀"),
+        json!({"$remote_array": [1.0, null, "ok", {"$vector3": [1.5, -2.0, 0.25]}]}),
+        json!({"$remote_map": [["alpha", true], [{"$bytes_hex": "ff00fe"}, 42]]}),
+        json!({"$cframe": {"position": [1.0, 2.0, 3.0], "rotation": [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]}}),
+        json!({"$remote_variant": {"type": 30, "value": [{"$remote_variant": {"type": 2, "value": "nested"}}]}}),
+    ];
+    for sample in &samples {
+        assert_eq!(
+            super::json_encoded_len(sample),
+            sample.to_string().len(),
+            "mismatch for {sample:?}"
+        );
+    }
+}
+
+#[test]
+fn zero_alloc_byte_counters_enforce_exact_argument_and_queue_budgets() {
+    let (lua, ctx, sched) = runtime();
+    crate::rust_host::reflected_signals::install(&lua, &ctx).unwrap();
+    ctx.borrow_mut().snapshot["persistent"] = json!(true);
+    ctx.borrow_mut().snapshot["class_event_signatures"] =
+        json!({"RemoteEvent": {"CustomReflected": [2]}});
+
+    // Exact MAX_ARGUMENT_BYTES (65,536) includes the two surrounding JSON quotes for a string.
+    let exact_str = "a".repeat(65_534);
+    let over_str = "a".repeat(65_535);
+    lua.globals().set("exact_str", exact_str.as_str()).unwrap();
+    lua.globals().set("over_str", over_str.as_str()).unwrap();
+
+    lua.load("workspace.Event:FireServer(exact_str)").exec().unwrap();
+    assert!(lua
+        .load("return not pcall(function() workspace.Event:FireServer(over_str) end)")
+        .eval::<bool>()
+        .unwrap());
+    let _ = super::drain_outbound(&ctx);
+
+    // Queue accumulation up to MAX_QUEUE_BYTES (262,144) for FireServer.
+    let chunk = "b".repeat(60_000);
+    lua.globals().set("chunk", chunk.as_str()).unwrap();
+    for _ in 0..4 {
+        lua.load("workspace.Event:FireServer(chunk)").exec().unwrap();
+    }
+    assert!(lua
+        .load("return not pcall(function() workspace.Event:FireServer(chunk) end)")
+        .eval::<bool>()
+        .unwrap());
+    let _ = super::drain_outbound(&ctx);
+
+    // InvokeServer queue byte overflow rolls back its pending request entry cleanly.
+    lua.load(
+        r#"
+        invoke_errors = 0
+        for i = 1, 5 do
+            task.spawn(function()
+                local ok = pcall(function() workspace.Function:InvokeServer(chunk) end)
+                if not ok then invoke_errors += 1 end
+            end)
+        end
+        "#,
+    )
+    .exec()
+    .unwrap();
+    let report = scheduler::step(&lua, &sched, Instant::now(), Duration::from_millis(100));
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(lua.globals().get::<i64>("invoke_errors").unwrap(), 1);
+    assert_eq!(
+        super::active_requests(&lua).unwrap().as_array().unwrap().len(),
+        4
+    );
+    let _ = super::drain_outbound(&ctx);
+
+    // Incoming OnClientEvent & $remote_variant byte limits.
+    lua.load("received_len = 0; workspace.Event.OnClientEvent:Connect(function(s) received_len = #s end)")
+        .exec()
+        .unwrap();
+    super::fire_client_event(&lua, &ctx, "event", &json!([exact_str])).unwrap();
+    scheduler::step(&lua, &sched, Instant::now(), Duration::from_millis(50));
+    assert_eq!(lua.globals().get::<i64>("received_len").unwrap(), 65_534);
+    assert!(super::fire_client_event(&lua, &ctx, "event", &json!([over_str])).is_err());
+
+    let oversized_variant = json!([{"$remote_variant": {"type": 2, "value": "c".repeat(65_535)}}]);
+    assert!(super::fire_client_event(&lua, &ctx, "event", &oversized_variant).is_err());
+
+    // reflected_signals::queue byte accumulation cap (256 KiB).
+    for _ in 0..4 {
+        lua.load("replicatesignal(workspace.Event.CustomReflected, chunk)")
+            .exec()
+            .unwrap();
+    }
+    assert!(!lua
+        .load("return pcall(replicatesignal, workspace.Event.CustomReflected, chunk)")
+        .eval::<bool>()
+        .unwrap());
+    let _ = super::drain_outbound(&ctx);
+}

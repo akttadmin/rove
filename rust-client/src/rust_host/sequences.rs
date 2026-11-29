@@ -648,6 +648,12 @@ impl UserData for BrickColor {
                 .map(|b| a.number == b.number)
                 .unwrap_or(false))
         });
+        m.add_meta_method(
+            MetaMethod::NewIndex,
+            |_, _, _: (Value, Value)| -> Result<()> {
+                Err(err("BrickColor values are immutable"))
+            },
+        );
         m.add_method("Color3", |lua, v, ()| {
             let e = brick_entry(v.number).ok_or_else(|| err("invalid BrickColor value"))?;
             lua.create_userdata(Color3 {
@@ -668,12 +674,10 @@ fn brick_new(lua: &Lua, args: mlua::Variadic<Value>) -> Result<AnyUserData> {
             }
         }
         [Value::Number(n)] => {
-            if n.is_finite()
-                && n.fract() == 0.
-                && *n >= 0.
-                && *n <= 65535.
-                && brick_entry(*n as i32).is_some()
-            {
+            if !n.is_finite() || n.fract() != 0. {
+                return Err(err("BrickColor.new number must be an integer palette id"));
+            }
+            if *n >= 0. && *n <= 65535. && brick_entry(*n as i32).is_some() {
                 *n as i32
             } else {
                 194
@@ -719,8 +723,11 @@ fn install_brickcolor(lua: &Lua) -> Result<()> {
     t.set("new", lua.create_function(brick_new)?)?;
     t.set(
         "palette",
-        lua.create_function(|lua, index: Value| {
-            let n = value_number(index)?;
+        lua.create_function(|lua, args: mlua::Variadic<Value>| {
+            if args.len() != 1 {
+                return Err(err("BrickColor.palette expects one palette index"));
+            }
+            let n = value_number(args[0].clone())?;
             if !n.is_finite() || n.fract() != 0.0 || !(0.0..128.0).contains(&n) {
                 return Err(err(
                     "BrickColor.palette index must be an integer from 0 through 127",
@@ -731,27 +738,42 @@ fn install_brickcolor(lua: &Lua) -> Result<()> {
     )?;
     t.set(
         "random",
-        lua.create_function(|lua, ()| {
-            use std::sync::atomic::{AtomicU64, Ordering};
-            static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-            let seed = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos() as u64;
-            let index = seed.wrapping_add(SEQUENCE.fetch_add(1, Ordering::Relaxed)) as usize
-                % brick_palette().len();
+        lua.create_function(|lua, args: mlua::Variadic<Value>| {
+            if !args.is_empty() {
+                return Err(err("BrickColor.random expects no arguments"));
+            }
+            let mut bytes = [0u8; 4];
+            let index = if rove_client_core::entropy::fill(&mut bytes).is_ok() {
+                (u32::from_le_bytes(bytes) as usize) & 127
+            } else {
+                use std::sync::atomic::{AtomicU64, Ordering};
+                static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+                let seed = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos() as u64;
+                seed.wrapping_add(SEQUENCE.fetch_add(1, Ordering::Relaxed)) as usize
+                    % brick_palette().len()
+            };
             brick_palette_new(lua, index as i32)
         })?,
     )?;
     for (name, id) in [
         ("White", 1),
-        ("Black", 26),
         ("Gray", 194),
         ("DarkGray", 199),
+        ("Black", 26),
         ("Red", 21),
         ("Yellow", 24),
         ("Green", 28),
         ("Blue", 23),
+        ("MediumStoneGrey", 194),
+        ("InstitutionalWhite", 1001),
+        ("ReallyRed", 1004),
+        ("ReallyBlack", 1003),
+        ("ReallyBlue", 1010),
+        ("LimeGreen", 1020),
+        ("NewYeller", 1009),
     ] {
         t.set(
             name,
@@ -1309,11 +1331,20 @@ pub fn install(lua: &Lua) -> Result<()> {
     let kp = lua.create_table()?;
     kp.set(
         "new",
-        lua.create_function(|lua, (time, value, envelope): (f64, f64, Option<f64>)| {
+        lua.create_function(|lua, args: mlua::Variadic<Value>| {
+            if !(2..=3).contains(&args.len()) {
+                return Err(err(
+                    "NumberSequenceKeypoint.new expects time, value, and optional envelope",
+                ));
+            }
+            let envelope = match args.get(2) {
+                None | Some(Value::Nil) => 0.,
+                Some(v) => value_number(v.clone())?,
+            };
             let p = NumberSequenceKeypoint {
-                time,
-                value,
-                envelope: envelope.unwrap_or(0.),
+                time: value_number(args[0].clone())?,
+                value: value_number(args[1].clone())?,
+                envelope,
             };
             valid_number_point(p)?;
             lua.create_userdata(p)
@@ -1328,10 +1359,15 @@ pub fn install(lua: &Lua) -> Result<()> {
     let ckp = lua.create_table()?;
     ckp.set(
         "new",
-        lua.create_function(|lua, (time, color): (f64, Value)| {
+        lua.create_function(|lua, args: mlua::Variadic<Value>| {
+            if args.len() != 2 {
+                return Err(err(
+                    "ColorSequenceKeypoint.new expects time and Color3 value",
+                ));
+            }
             let p = ColorSequenceKeypoint {
-                time,
-                value: color_from_value(color)?,
+                time: value_number(args[0].clone())?,
+                value: color_from_value(args[1].clone())?,
             };
             valid_color_point(p)?;
             lua.create_userdata(p)

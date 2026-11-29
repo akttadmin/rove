@@ -69,6 +69,7 @@ pub(super) fn relevant(action: &Json) -> bool {
         _ => false,
     }
 }
+#[allow(dead_code)]
 pub(super) fn has_changes(actions: &[Json], previous: u64) -> bool {
     actions
         .iter()

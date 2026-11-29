@@ -13,6 +13,8 @@ use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
 const MAX_OBJECTS: usize = 512;
 const MAX_STRING: usize = 128 * 1024;
+const MAX_IMAGE_BYTES: usize = 256 * 1024;
+const MAX_IMAGE_DIMENSION: u32 = 16_384;
 const MAX_SVG: usize = 1024 * 1024;
 const MAX_SCENE_BYTES: usize = 1024 * 1024;
 const MAX_SURFACE: f64 = 4096.;
@@ -30,7 +32,7 @@ struct Scene {
 struct Object {
     kind: String,
     properties: Map<String, Json>,
-    exists: bool,
+    explicit_size: bool,
 }
 
 #[derive(Clone)]
@@ -153,10 +155,18 @@ fn check_property(_lua: &Lua, key: &str, current: &Json, value: &Value) -> Resul
             if key == "NumSides" && (number.fract() != 0. || !(0. ..=1024.).contains(&number)) {
                 return Err(error("Circle NumSides must be an integer from 0 to 1024"));
             }
-            if key == "Font" && !(0. ..=3.).contains(&number) {
+            if key == "Font" && (number.fract() != 0. || !(0. ..=3.).contains(&number)) {
                 return Err(error("unknown Drawing font"));
             }
-            Ok(json!(number))
+            if matches!(key, "Font" | "NumSides" | "ZIndex")
+                && number.fract() == 0.
+                && number >= (i64::MIN as f64)
+                && number < (i64::MAX as f64)
+            {
+                Ok(json!(number as i64))
+            } else {
+                Ok(json!(number))
+            }
         }
         "boolean" => match value {
             Value::Boolean(value) => Ok(json!(value)),
@@ -167,7 +177,12 @@ fn check_property(_lua: &Lua, key: &str, current: &Json, value: &Value) -> Resul
                 return Err(error(format!("Drawing {key} must be a string")));
             };
             let bytes = value.as_bytes();
-            if bytes.len() > MAX_STRING {
+            let limit = if key == "Data" {
+                MAX_IMAGE_BYTES
+            } else {
+                MAX_STRING
+            };
+            if bytes.len() > limit {
                 return Err(error("Drawing string exceeds limit"));
             }
             match std::str::from_utf8(&bytes) {
@@ -227,7 +242,6 @@ fn scene_json(scene: &Scene) -> Json {
     let objects = scene
         .objects
         .iter()
-        .filter(|(_, object)| object.exists)
         .map(|(id, object)| json!({"id":id,"kind":object.kind,"properties":object.properties}))
         .collect::<Vec<_>>();
     json!(objects)
@@ -314,44 +328,88 @@ pub(crate) fn project_legacy_circles(ctx: &WorldRef) -> Vec<Json> {
         .collect()
 }
 
+fn measure_text_bounds(text: &str, size: f64, font: u64) -> (f64, f64) {
+    if text.is_empty() || size <= 0. {
+        return (0., 0.);
+    }
+    let mut max_width: f64 = 0.;
+    let mut lines: usize = 0;
+    for raw_line in text.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let line_units: f64 = if font == 3 {
+            line.chars()
+                .map(|ch| if ch.len_utf8() >= 3 { 1.0 } else { 0.6 })
+                .sum()
+        } else {
+            let font_scale = match font {
+                1 => 0.96,
+                2 => 1.02,
+                _ => 1.0,
+            };
+            line.chars()
+                .map(|ch| {
+                    let base = match ch {
+                        ' ' | '\t' => 0.30,
+                        'i' | 'l' | '!' | '|' | '.' | ',' | ':' | ';' | '\'' => 0.28,
+                        'I' | 'j' | 't' | 'f' | 'r' | '(' | ')' | '[' | ']' => 0.36,
+                        'm' | 'w' | 'M' | 'W' | '@' | '%' => 0.82,
+                        c if c.is_ascii_uppercase() => 0.64,
+                        c if c.len_utf8() >= 3 => 1.0,
+                        _ => 0.55,
+                    };
+                    base * font_scale
+                })
+                .sum()
+        };
+        max_width = max_width.max(line_units * size);
+        lines += 1;
+    }
+    (max_width, (lines as f64) * size)
+}
+
+fn expect_handle(
+    value: &Value,
+    expected_scene: &SceneRef,
+) -> Result<mlua::UserDataRef<DrawingHandle>> {
+    let Value::UserData(userdata) = value else {
+        return Err(error("expected Drawing render object"));
+    };
+    let handle = userdata
+        .borrow::<DrawingHandle>()
+        .map_err(|_| error("expected Drawing render object"))?;
+    if !Rc::ptr_eq(&handle.scene, expected_scene) {
+        return Err(error("drawing object belongs to another VM"));
+    }
+    Ok(handle)
+}
+
+fn expect_property_key(key: &Value) -> Result<String> {
+    let Value::String(name) = key else {
+        return Err(error("Drawing property name must be a string"));
+    };
+    name.to_str()
+        .map(|s| s.to_owned())
+        .map_err(|_| error("Drawing property name must be valid UTF-8"))
+}
+
 fn get_property(handle: &DrawingHandle, key: &str) -> Result<Option<Json>> {
     let scene = handle.scene.borrow();
     if key == "__OBJECT_EXISTS" {
-        return Ok(Some(json!(scene
-            .objects
-            .get(&handle.id)
-            .is_some_and(|object| object.exists))));
+        return Ok(Some(json!(scene.objects.contains_key(&handle.id))));
     }
     let Some(object) = scene.objects.get(&handle.id) else {
         return Ok(None);
     };
-    if !object.exists {
-        return Ok(None);
-    }
     if key == "TextBounds" && object.kind == "Text" {
         let text = object
             .properties
             .get("Text")
             .and_then(Json::as_str)
             .unwrap_or_default();
-        if text.is_empty() {
-            return Ok(Some(vector(0., 0.)));
-        }
-        let size = object
-            .properties
-            .get("Size")
-            .and_then(Json::as_f64)
-            .unwrap_or(0.);
-        let size = if size > 0. { size } else { 16. };
-        let mono = object.properties.get("Font").and_then(Json::as_u64) == Some(3);
-        let advance = if mono { 0.6 } else { 0.55 };
-        let mut width: f64 = 0.;
-        let mut lines: f64 = 0.;
-        for line in text.split('\n') {
-            width = width.max(line.chars().count() as f64);
-            lines += 1.;
-        }
-        return Ok(Some(vector(width * size * advance, lines * size)));
+        let size = number(&object.properties, "Size", 16.);
+        let font = number(&object.properties, "Font", 0.).round() as u64;
+        let (w, h) = measure_text_bounds(text, size, font);
+        return Ok(Some(vector(w, h)));
     }
     object
         .properties
@@ -363,30 +421,58 @@ fn get_property(handle: &DrawingHandle, key: &str) -> Result<Option<Json>> {
 
 fn set_property(lua: &Lua, handle: &DrawingHandle, key: &str, value: &Value) -> Result<()> {
     let mut scene = handle.scene.borrow_mut();
-    let old_value = {
+    let (old_value, old_size, old_explicit_size) = {
         let object = scene
             .objects
             .get_mut(&handle.id)
             .ok_or_else(|| error("drawing object is destroyed or invalid"))?;
-        if !object.exists {
-            return Ok(());
+        if matches!(key, "__OBJECT_EXISTS" | "Remove" | "Destroy")
+            || (object.kind == "Text" && key == "TextBounds")
+        {
+            return Err(error(format!("Drawing property {key} is read-only")));
         }
         let current = object
             .properties
             .get(key)
             .ok_or_else(|| error(format!("unknown Drawing property: {key}")))?;
         let new_value = check_property(lua, key, current, value)?;
+        let auto_dimensions = if object.kind == "Image" && key == "Data" {
+            let bytes = image_bytes(lua, &new_value)?;
+            if bytes.is_empty() {
+                None
+            } else {
+                parse_image_header(&bytes)?.1
+            }
+        } else {
+            None
+        };
         let old_value = current.clone();
+        let old_size = object.properties.get("Size").cloned();
+        let old_explicit_size = object.explicit_size;
         object.properties.insert(key.into(), new_value);
-        old_value
+        if object.kind == "Image" {
+            if key == "Size" {
+                object.explicit_size = true;
+            } else if key == "Data" && !object.explicit_size {
+                if let Some((w, h)) = auto_dimensions {
+                    object
+                        .properties
+                        .insert("Size".into(), vector(w as f64, h as f64));
+                }
+            }
+        }
+        (old_value, old_size, old_explicit_size)
     };
     if scene_json(&scene).to_string().len() > MAX_SCENE_BYTES {
-        scene
+        let object = scene
             .objects
             .get_mut(&handle.id)
-            .expect("object exists while setting property")
-            .properties
-            .insert(key.into(), old_value);
+            .expect("object exists while setting property");
+        object.properties.insert(key.into(), old_value);
+        if let Some(size) = old_size {
+            object.properties.insert("Size".into(), size);
+        }
+        object.explicit_size = old_explicit_size;
         return Err(error("Drawing scene exceeds 1 MiB"));
     }
     sync_world(&scene);
@@ -406,15 +492,16 @@ impl UserData for DrawingHandle {
     }
 
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
-        methods.add_meta_method(MetaMethod::Index, |lua, this, key: String| {
+        methods.add_meta_method(MetaMethod::Index, |lua, this, key: Value| {
+            let key = expect_property_key(&key)?;
             if matches!(key.as_str(), "Remove" | "Destroy") {
                 let handle = this.clone();
-                return Ok(Value::Function(lua.create_function(
-                    move |_, _: Value| {
-                        remove(&handle);
-                        Ok(())
-                    },
-                )?));
+                let func = lua.create_function(move |_, _: Value| {
+                    remove(&handle);
+                    Ok(())
+                })?;
+                super::closures::mark_executor_closure(lua, &func)?;
+                return Ok(Value::Function(func));
             }
             match get_property(this, &key)? {
                 Some(value) => values::from_json(lua, &value),
@@ -423,16 +510,11 @@ impl UserData for DrawingHandle {
         });
         methods.add_meta_method_mut(
             MetaMethod::NewIndex,
-            |lua, this, (key, value): (String, Value)| set_property(lua, this, &key, &value),
+            |lua, this, (key, value): (Value, Value)| {
+                let key = expect_property_key(&key)?;
+                set_property(lua, this, &key, &value)
+            },
         );
-        methods.add_method("Remove", |_, this, ()| {
-            remove(this);
-            Ok(())
-        });
-        methods.add_method("Destroy", |_, this, ()| {
-            remove(this);
-            Ok(())
-        });
         methods.add_meta_method(MetaMethod::ToString, |_, this, ()| {
             Ok(format!("DrawingObject({})", this.id))
         });
@@ -453,7 +535,7 @@ fn new_object(lua: &Lua, scene_ref: &SceneRef, kind: &str) -> Result<AnyUserData
             Object {
                 kind: kind.into(),
                 properties,
-                exists: true,
+                explicit_size: false,
             },
         );
         sync_world(&scene);
@@ -616,11 +698,24 @@ fn svg_for_object(lua: &Lua, scene: &Scene, id: u64, object: &Object) -> Result<
             } else {
                 String::new()
             };
+            let size = number(p, "Size", 16.);
+            let raw_text = text_property(p, "Text");
+            let body = if raw_text.contains('\n') {
+                raw_text
+                    .split('\n')
+                    .enumerate()
+                    .map(|(index, raw_line)| {
+                        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+                        let dy = if index == 0 { 0. } else { size };
+                        format!("<tspan x=\"{x}\" dy=\"{dy}\">{}</tspan>", escape_xml(line))
+                    })
+                    .collect::<String>()
+            } else {
+                escape_xml(raw_text)
+            };
             format!(
-                "<text x=\"{x}\" y=\"{y}\" fill=\"{color}\" opacity=\"{}\" font-family=\"{font}\" font-size=\"{}\" text-anchor=\"{anchor}\" dominant-baseline=\"hanging\"{outline}>{}</text>",
+                "<text x=\"{x}\" y=\"{y}\" fill=\"{color}\" opacity=\"{}\" font-family=\"{font}\" font-size=\"{size}\" text-anchor=\"{anchor}\" dominant-baseline=\"hanging\"{outline}>{body}</text>",
                 number(p, "Transparency", 1.),
-                number(p, "Size", 16.),
-                escape_xml(text_property(p, "Text"))
             )
         }
         "Image" => svg_image(lua, scene, id, p)?,
@@ -629,16 +724,136 @@ fn svg_for_object(lua: &Lua, scene: &Scene, id: u64, object: &Object) -> Result<
     Ok(output)
 }
 
+fn check_image_dimensions(width: u32, height: u32) -> Result<(u32, u32)> {
+    if width == 0 || height == 0 || width > MAX_IMAGE_DIMENSION || height > MAX_IMAGE_DIMENSION {
+        return Err(error("Drawing Image dimensions are invalid or exceed bounds"));
+    }
+    Ok((width, height))
+}
+
+fn parse_jpeg_dimensions(bytes: &[u8]) -> Result<Option<(u32, u32)>> {
+    let mut pos = 2;
+    while pos < bytes.len() {
+        if bytes[pos] != 0xff {
+            pos += 1;
+            continue;
+        }
+        while pos < bytes.len() && bytes[pos] == 0xff {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            break;
+        }
+        let marker = bytes[pos];
+        pos += 1;
+        if matches!(marker, 0xd8 | 0x01 | 0xd0..=0xd7) {
+            continue;
+        }
+        if matches!(marker, 0xd9 | 0xda) {
+            break;
+        }
+        if pos + 2 > bytes.len() {
+            return Err(error("Drawing Image JPEG segment header is truncated"));
+        }
+        let seg_len = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+        if seg_len < 2 || pos + seg_len > bytes.len() {
+            return Err(error("Drawing Image JPEG segment length is invalid"));
+        }
+        if matches!(
+            marker,
+            0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf
+        ) {
+            if seg_len < 7 {
+                return Err(error("Drawing Image JPEG SOF segment is truncated"));
+            }
+            let height = u16::from_be_bytes([bytes[pos + 3], bytes[pos + 4]]) as u32;
+            let width = u16::from_be_bytes([bytes[pos + 5], bytes[pos + 6]]) as u32;
+            return check_image_dimensions(width, height).map(Some);
+        }
+        pos += seg_len;
+    }
+    Ok(None)
+}
+
+fn parse_webp_dimensions(bytes: &[u8]) -> Result<Option<(u32, u32)>> {
+    if bytes.len() < 20 {
+        return Err(error("Drawing Image WebP header is truncated"));
+    }
+    match &bytes[12..16] {
+        b"VP8 " => {
+            if bytes.len() < 30 || &bytes[23..26] != &[0x9d, 0x01, 0x2a] {
+                return Err(error("Drawing Image VP8 header is invalid"));
+            }
+            let width = (u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3fff) as u32;
+            let height = (u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3fff) as u32;
+            check_image_dimensions(width, height).map(Some)
+        }
+        b"VP8L" => {
+            if bytes.len() < 25 || bytes[20] != 0x2f {
+                return Err(error("Drawing Image VP8L header is invalid"));
+            }
+            let bits = u32::from_le_bytes([bytes[21], bytes[22], bytes[23], bytes[24]]);
+            let width = (bits & 0x3fff) + 1;
+            let height = ((bits >> 14) & 0x3fff) + 1;
+            check_image_dimensions(width, height).map(Some)
+        }
+        b"VP8X" => {
+            if bytes.len() < 30 {
+                return Err(error("Drawing Image VP8X header is truncated"));
+            }
+            let width = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], 0]) + 1;
+            let height = u32::from_le_bytes([bytes[27], bytes[28], bytes[29], 0]) + 1;
+            check_image_dimensions(width, height).map(Some)
+        }
+        _ => Ok(None),
+    }
+}
+
+fn parse_image_header(bytes: &[u8]) -> Result<(&'static str, Option<(u32, u32)>)> {
+    if bytes.len() > MAX_IMAGE_BYTES {
+        return Err(error("Drawing Image data exceeds limit"));
+    }
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        if bytes.len() < 24 || &bytes[12..16] != b"IHDR" {
+            return Err(error("Drawing Image PNG header is truncated or invalid"));
+        }
+        let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        let dims = check_image_dimensions(width, height)?;
+        Ok(("image/png", Some(dims)))
+    } else if bytes.len() >= 4 && bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        let dims = parse_jpeg_dimensions(bytes)?;
+        Ok(("image/jpeg", dims))
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        let dims = parse_webp_dimensions(bytes)?;
+        Ok(("image/webp", dims))
+    } else if bytes.len() >= 10 && (&bytes[0..6] == b"GIF87a" || &bytes[0..6] == b"GIF89a") {
+        let width = u16::from_le_bytes([bytes[6], bytes[7]]) as u32;
+        let height = u16::from_le_bytes([bytes[8], bytes[9]]) as u32;
+        let dims = check_image_dimensions(width, height)?;
+        Ok(("image/gif", Some(dims)))
+    } else {
+        Err(error("Drawing Image requires PNG, JPEG, WebP, or GIF data"))
+    }
+}
+
 fn image_bytes(lua: &Lua, value: &Json) -> Result<Vec<u8>> {
     if let Some(text) = value.as_str() {
         if text.starts_with("rbxasset://workspace/") {
-            return source_helpers::resolve_workspace_asset(lua, text)
-                .ok_or_else(|| error("Drawing Image workspace asset is unavailable"));
+            let bytes = source_helpers::resolve_workspace_asset(lua, text)
+                .ok_or_else(|| error("Drawing Image workspace asset is unavailable"))?;
+            if bytes.len() > MAX_IMAGE_BYTES {
+                return Err(error("Drawing Image data exceeds limit"));
+            }
+            return Ok(bytes);
+        }
+        if text.len() > MAX_IMAGE_BYTES {
+            return Err(error("Drawing Image data exceeds limit"));
         }
         return Ok(text.as_bytes().to_vec());
     }
     if let Some(hex) = value.get("$bytes_hex").and_then(Json::as_str) {
-        if hex.len() % 2 != 0 || hex.len() > MAX_STRING * 2 {
+        if hex.len() % 2 != 0 || hex.len() > MAX_IMAGE_BYTES * 2 {
             return Err(error("Drawing Image byte string is invalid or too large"));
         }
         return hex
@@ -661,17 +876,10 @@ fn svg_image(lua: &Lua, _scene: &Scene, id: u64, p: &Map<String, Json>) -> Resul
         .get("Data")
         .ok_or_else(|| error("Drawing Image data is missing"))?;
     let bytes = image_bytes(lua, data)?;
-    let mime = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        "image/png"
-    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
-        "image/jpeg"
-    } else if bytes.starts_with(b"GIF") {
-        "image/gif"
-    } else if bytes.is_empty() {
+    if bytes.is_empty() {
         return Ok(String::new());
-    } else {
-        return Err(error("Drawing Image requires PNG, JPEG, or GIF data"));
-    };
+    }
+    let (mime, _) = parse_image_header(&bytes)?;
     let (x, y) = point(p, "Position")?;
     let (w, h) = point(p, "Size")?;
     let w = w.max(0.);
@@ -711,12 +919,11 @@ fn svg(scene: &Scene, lua: &Lua, width: Option<f64>, height: Option<f64>) -> Res
         .objects
         .iter()
         .filter(|(_, object)| {
-            object.exists
-                && object
-                    .properties
-                    .get("Visible")
-                    .and_then(Json::as_bool)
-                    .unwrap_or(false)
+            object
+                .properties
+                .get("Visible")
+                .and_then(Json::as_bool)
+                .unwrap_or(false)
         })
         .collect::<Vec<_>>();
     visible.sort_by(|(id_a, a), (id_b, b)| {
@@ -765,82 +972,519 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> Result<()> {
     fonts.set_readonly(true);
     drawing.set("Fonts", fonts)?;
     let scene_for_new = scene.clone();
-    drawing.set(
-        "new",
-        lua.create_function(move |lua, kind: String| {
-            if !matches!(
-                kind.as_str(),
-                "Square" | "Line" | "Circle" | "Text" | "Image" | "Triangle" | "Quad"
-            ) {
-                return Err(error("unknown Drawing type"));
-            }
-            new_object(lua, &scene_for_new, &kind)
-        })?,
-    )?;
+    let new_fn = lua.create_function(move |lua, kind: String| {
+        if !matches!(
+            kind.as_str(),
+            "Square" | "Line" | "Circle" | "Text" | "Image" | "Triangle" | "Quad"
+        ) {
+            return Err(error("unknown Drawing type"));
+        }
+        new_object(lua, &scene_for_new, &kind)
+    })?;
+    super::closures::mark_executor_closure(lua, &new_fn)?;
+    drawing.set("new", new_fn)?;
+
     let scene_for_svg = scene.clone();
-    drawing.set(
-        "ToSVG",
-        lua.create_function(move |lua, (width, height): (Option<f64>, Option<f64>)| {
+    let to_svg_fn = lua.create_function(
+        move |lua, (width, height): (Option<f64>, Option<f64>)| {
             svg(&scene_for_svg.borrow(), lua, width, height)
-        })?,
+        },
     )?;
+    super::closures::mark_executor_closure(lua, &to_svg_fn)?;
+    drawing.set("ToSVG", to_svg_fn)?;
     globals.set("Drawing", drawing)?;
 
-    globals.set(
-        "isrenderobj",
-        lua.create_function(|_, object: Value| {
-            let Value::UserData(object) = object else {
-                return Ok(false);
-            };
-            Ok(object
-                .borrow::<DrawingHandle>()
-                .ok()
-                .and_then(|handle| {
-                    handle
-                        .scene
-                        .borrow()
-                        .objects
-                        .get(&handle.id)
-                        .map(|object| object.exists)
-                })
-                .unwrap_or(false))
-        })?,
+    let scene_for_is_render = scene.clone();
+    let is_render_obj = lua.create_function(move |_, object: Value| {
+        let Value::UserData(object) = object else {
+            return Ok(false);
+        };
+        Ok(object.borrow::<DrawingHandle>().is_ok_and(|handle| {
+            Rc::ptr_eq(&handle.scene, &scene_for_is_render)
+                && handle.scene.borrow().objects.contains_key(&handle.id)
+        }))
+    })?;
+    super::closures::mark_executor_closure(lua, &is_render_obj)?;
+    globals.set("isrenderobj", is_render_obj)?;
+
+    let scene_for_get = scene.clone();
+    let get_render_prop = lua.create_function(move |lua, (value, key): (Value, Value)| {
+        let handle = expect_handle(&value, &scene_for_get)?;
+        let key = expect_property_key(&key)?;
+        match get_property(&handle, &key)? {
+            Some(value) => values::from_json(lua, &value),
+            None => Ok(Value::Nil),
+        }
+    })?;
+    super::closures::mark_executor_closure(lua, &get_render_prop)?;
+    globals.set("getrenderproperty", get_render_prop)?;
+
+    let scene_for_set = scene.clone();
+    let set_render_prop = lua.create_function(
+        move |lua, (value, key, property): (Value, Value, Value)| {
+            let handle = expect_handle(&value, &scene_for_set)?;
+            let key = expect_property_key(&key)?;
+            set_property(lua, &handle, &key, &property)
+        },
     )?;
-    globals.set(
-        "getrenderproperty",
-        lua.create_function(|lua, (value, key): (AnyUserData, String)| {
-            let handle = value
-                .borrow::<DrawingHandle>()
-                .map_err(|_| error("drawing object is destroyed or invalid"))?;
-            match get_property(&handle, &key)? {
-                Some(value) => values::from_json(lua, &value),
-                None => Ok(Value::Nil),
-            }
-        })?,
-    )?;
-    globals.set(
-        "setrenderproperty",
-        lua.create_function(
-            |lua, (value, key, property): (AnyUserData, String, Value)| {
-                let handle = value
-                    .borrow::<DrawingHandle>()
-                    .map_err(|_| error("drawing object is destroyed or invalid"))?;
-                set_property(lua, &handle, &key, &property)
-            },
-        )?,
-    )?;
-    globals.set(
-        "cleardrawcache",
-        lua.create_function(move |_, ()| {
-            let mut scene = scene.borrow_mut();
-            scene.objects.clear();
-            sync_world(&scene);
-            Ok(())
-        })?,
-    )?;
+    super::closures::mark_executor_closure(lua, &set_render_prop)?;
+    globals.set("setrenderproperty", set_render_prop)?;
+
+    let clear_draw_cache = lua.create_function(move |_, ()| {
+        let mut scene = scene.borrow_mut();
+        scene.objects.clear();
+        sync_world(&scene);
+        Ok(())
+    })?;
+    super::closures::mark_executor_closure(lua, &clear_draw_cache)?;
+    globals.set("cleardrawcache", clear_draw_cache)?;
     Ok(())
 }
 
 #[cfg(test)]
 #[path = "drawing_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod sunc_parity_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn full_host_setup() -> Result<(Lua, WorldRef)> {
+        let snapshot = json!({
+            "version": 1,
+            "sequence": 1,
+            "root": "game",
+            "services": { "Workspace": "workspace" },
+            "nodes": [
+                { "id": "game", "class_name": "DataModel", "name": "Game", "parent": null, "properties": {} },
+                { "id": "workspace", "class_name": "Workspace", "name": "Workspace", "parent": "game", "properties": {} },
+                { "id": "part1", "class_name": "Part", "name": "Part", "parent": "workspace", "properties": {} }
+            ]
+        });
+        let world = Rc::new(RefCell::new(
+            super::super::world::World::from_snapshot(&snapshot, None).map_err(error)?,
+        ));
+        let lua = Lua::new();
+        super::super::install_bindings(&lua, &world)?;
+        Ok((lua, world))
+    }
+
+    fn png_header(width: u32, height: u32) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(33);
+        bytes.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        bytes.extend_from_slice(&13_u32.to_be_bytes());
+        bytes.extend_from_slice(b"IHDR");
+        bytes.extend_from_slice(&width.to_be_bytes());
+        bytes.extend_from_slice(&height.to_be_bytes());
+        bytes.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        bytes
+    }
+
+    fn jpeg_sof0(width: u16, height: u16) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&[0xff, 0xd8]); // SOI
+        bytes.extend_from_slice(&[0xff, 0xe0, 0x00, 0x04, 0x00, 0x00]); // APP0
+        bytes.extend_from_slice(&[0xff, 0xc0, 0x00, 0x0b, 0x08]); // SOF0 length=11, precision=8
+        bytes.extend_from_slice(&height.to_be_bytes());
+        bytes.extend_from_slice(&width.to_be_bytes());
+        bytes.extend_from_slice(&[0x01, 0x01, 0x11, 0x00]);
+        bytes.extend_from_slice(&[0xff, 0xd9]); // EOI
+        bytes
+    }
+
+    fn webp_vp8x(width: u32, height: u32) -> Vec<u8> {
+        let w = width - 1;
+        let h = height - 1;
+        let mut bytes = Vec::with_capacity(30);
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&22_u32.to_le_bytes());
+        bytes.extend_from_slice(b"WEBP");
+        bytes.extend_from_slice(b"VP8X");
+        bytes.extend_from_slice(&10_u32.to_le_bytes());
+        bytes.extend_from_slice(&[0, 0, 0, 0]);
+        bytes.extend_from_slice(&[w as u8, (w >> 8) as u8, (w >> 16) as u8]);
+        bytes.extend_from_slice(&[h as u8, (h >> 8) as u8, (h >> 16) as u8]);
+        bytes
+    }
+
+    #[test]
+    fn executor_closures_are_marked_and_isolated_from_getrenv() -> Result<()> {
+        let (lua, _) = full_host_setup()?;
+        lua.load(
+            r#"
+            assert(isexecutorclosure(Drawing.new) == true)
+            assert(isexecutorclosure(Drawing.ToSVG) == true)
+            assert(isexecutorclosure(isrenderobj) == true)
+            assert(isexecutorclosure(getrenderproperty) == true)
+            assert(isexecutorclosure(setrenderproperty) == true)
+            assert(isexecutorclosure(cleardrawcache) == true)
+
+            local line = Drawing.new("Line")
+            assert(isexecutorclosure(line.Remove) == true)
+            assert(isexecutorclosure(line.Destroy) == true)
+            line:Destroy()
+
+            local renv = getrenv()
+            assert(renv.Drawing == nil)
+            assert(renv.cleardrawcache == nil)
+            assert(renv.isrenderobj == nil)
+            assert(renv.getrenderproperty == nil)
+            assert(renv.setrenderproperty == nil)
+
+            local genv = getgenv()
+            assert(genv.Drawing == Drawing)
+            assert(genv.cleardrawcache == cleardrawcache)
+            assert(genv.isrenderobj == isrenderobj)
+            assert(genv.getrenderproperty == getrenderproperty)
+            assert(genv.setrenderproperty == setrenderproperty)
+            "#,
+        )
+        .exec()?;
+        Ok(())
+    }
+
+    #[test]
+    fn isrenderobj_distinguishes_genuine_live_render_objects_from_fakes_and_other_scenes() -> Result<()> {
+        let (lua, world) = full_host_setup()?;
+        let foreign_scene = Rc::new(RefCell::new(Scene {
+            world: world.clone(),
+            next_id: 1,
+            objects: BTreeMap::from([(
+                1,
+                Object {
+                    kind: "Circle".into(),
+                    properties: defaults("Circle").unwrap(),
+                    explicit_size: false,
+                },
+            )]),
+        }));
+        let foreign_obj = lua.create_userdata(DrawingHandle {
+            scene: foreign_scene,
+            id: 1,
+        })?;
+        lua.globals().set("foreign_obj", foreign_obj)?;
+
+        lua.load(
+            r#"
+            assert(isrenderobj() == false)
+            assert(isrenderobj(nil) == false)
+            assert(isrenderobj(true) == false)
+            assert(isrenderobj(false) == false)
+            assert(isrenderobj(0) == false)
+            assert(isrenderobj("Square") == false)
+            assert(isrenderobj(Drawing) == false)
+            assert(isrenderobj(Drawing.Fonts) == false)
+            assert(isrenderobj(Drawing.new) == false)
+            assert(isrenderobj({ __type = "DrawingObject", __OBJECT_EXISTS = true }) == false)
+            assert(isrenderobj(Vector2.new(1, 2)) == false)
+            assert(isrenderobj(Color3.new(1, 0, 0)) == false)
+            assert(isrenderobj(workspace) == false)
+            assert(isrenderobj(workspace.Part) == false)
+            assert(isrenderobj(Instance.new("Frame")) == false)
+            assert(isrenderobj(foreign_obj) == false)
+            assert(not pcall(getrenderproperty, foreign_obj, "Visible"))
+            assert(not pcall(setrenderproperty, foreign_obj, "Visible", true))
+
+            local proxy = newproxy(true)
+            getmetatable(proxy).__type = "DrawingObject"
+            assert(isrenderobj(proxy) == false)
+
+            local quad = Drawing.new("Quad")
+            assert(isrenderobj(quad) == true)
+            quad.Visible = true
+            quad.PointA = Vector2.new(1, 2)
+            quad.PointD = Vector2.new(9, 10)
+            assert(isrenderobj(quad) == true)
+            quad:Destroy()
+            assert(isrenderobj(quad) == false)
+            assert(quad.__OBJECT_EXISTS == false)
+            "#,
+        )
+        .exec()?;
+        Ok(())
+    }
+
+    #[test]
+    fn get_and_set_renderproperty_match_index_validation_and_reject_invalid_targets() -> Result<()> {
+        let (lua, _) = full_host_setup()?;
+        lua.load(
+            r#"
+            local tri = Drawing.new("Triangle")
+            assert(getrenderproperty(tri, "Visible") == false)
+            assert(getrenderproperty(tri, "__OBJECT_EXISTS") == true)
+
+            setrenderproperty(tri, "Visible", true)
+            setrenderproperty(tri, "Filled", true)
+            setrenderproperty(tri, "Thickness", 2.5)
+            setrenderproperty(tri, "ZIndex", -3)
+            setrenderproperty(tri, "Transparency", 0.75)
+            setrenderproperty(tri, "Color", Color3.fromRGB(255, 128, 0))
+            setrenderproperty(tri, "PointA", Vector2.new(10, 20))
+            setrenderproperty(tri, "PointB", Vector2.new(30, 40))
+            setrenderproperty(tri, "PointC", Vector2.new(50, 10))
+
+            assert(tri.Visible == true)
+            assert(tri.Filled == true)
+            assert(tri.Thickness == 2.5)
+            assert(tri.ZIndex == -3)
+            assert(tri.Transparency == 0.75)
+            assert(getrenderproperty(tri, "PointA") == Vector2.new(10, 20))
+            assert(getrenderproperty(tri, "PointB") == Vector2.new(30, 40))
+            assert(getrenderproperty(tri, "PointC") == Vector2.new(50, 10))
+
+            -- Non-Drawing targets raise clean errors
+            for _, invalid in { nil, true, 42, "Line", {}, Vector2.new(), workspace, newproxy(true) } do
+                assert(not pcall(getrenderproperty, invalid, "Visible"))
+                assert(not pcall(setrenderproperty, invalid, "Visible", true))
+            end
+
+            -- Non-string property keys raise clean errors (no numeric coercion)
+            assert(not pcall(getrenderproperty, tri, 1))
+            assert(not pcall(setrenderproperty, tri, 1, true))
+            assert(not pcall(function() return tri[1] end))
+            assert(not pcall(function() tri[1] = true end))
+
+            -- Unknown and read-only properties raise clean errors
+            assert(not pcall(getrenderproperty, tri, "NonExistent"))
+            assert(not pcall(setrenderproperty, tri, "NonExistent", 1))
+            assert(not pcall(getrenderproperty, tri, "Remove"))
+            assert(not pcall(setrenderproperty, tri, "__OBJECT_EXISTS", false))
+            assert(not pcall(function() tri.__OBJECT_EXISTS = false end))
+            assert(not pcall(setrenderproperty, tri, "Destroy", function() end))
+
+            local txt = Drawing.new("Text")
+            assert(not pcall(setrenderproperty, txt, "TextBounds", Vector2.new(1, 1)))
+            assert(not pcall(function() txt.TextBounds = Vector2.new(1, 1) end))
+            assert(not pcall(setrenderproperty, txt, "Font", 1.5))
+            assert(not pcall(setrenderproperty, txt, "Font", 4))
+            "#,
+        )
+        .exec()?;
+        Ok(())
+    }
+
+    #[test]
+    fn text_bounds_and_fonts_reflect_multiline_metrics_and_font_selection() -> Result<()> {
+        let (lua, _) = full_host_setup()?;
+        lua.load(
+            r#"
+            assert(Drawing.Fonts.UI == 0)
+            assert(Drawing.Fonts.System == 1)
+            assert(Drawing.Fonts.Plex == 2)
+            assert(Drawing.Fonts.Monospace == 3)
+            assert(not pcall(function() Drawing.Fonts.Custom = 9 end))
+
+            local label = Drawing.new("Text")
+            assert(label.TextBounds == Vector2.new(0, 0))
+            assert(getrenderproperty(label, "TextBounds") == Vector2.new(0, 0))
+
+            label.Size = 20
+            label.Font = Drawing.Fonts.UI
+            label.Text = "iiii"
+            local narrow_bounds = label.TextBounds
+            label.Text = "WWWW"
+            local wide_bounds = label.TextBounds
+            assert(narrow_bounds.X > 0 and wide_bounds.X > narrow_bounds.X)
+            assert(narrow_bounds.Y == 20 and wide_bounds.Y == 20)
+
+            -- Monospace uses uniform glyph advance for narrow and wide ASCII
+            label.Font = Drawing.Fonts.Monospace
+            label.Text = "iiii"
+            local mono_i = label.TextBounds
+            label.Text = "WWWW"
+            local mono_w = label.TextBounds
+            assert(math.abs(mono_i.X - mono_w.X) < 1e-6)
+            assert(math.abs(mono_i.X - (4 * 20 * 0.6)) < 1e-6)
+
+            -- Multi-line text scales height by line count and width by widest line
+            label.Text = "hi\r\nlonger line\nx"
+            local multi = getrenderproperty(label, "TextBounds")
+            assert(math.abs(multi.Y - 60) < 1e-6)
+            assert(math.abs(multi.X - (11 * 20 * 0.6)) < 1e-6)
+
+            label.Visible = true
+            local svg = Drawing.ToSVG(300, 200)
+            assert(svg:find("<tspan", 1, true) ~= nil)
+
+            -- Size = 0 yields zero bounds
+            label.Size = 0
+            assert(label.TextBounds == Vector2.new(0, 0))
+            "#,
+        )
+        .exec()?;
+        Ok(())
+    }
+
+    #[test]
+    fn image_data_validates_headers_updates_auto_size_and_preserves_explicit_size() -> Result<()> {
+        let (lua, _) = full_host_setup()?;
+        let globals = lua.globals();
+        globals.set("png_bytes", lua.create_string(png_header(140, 90))?)?;
+        globals.set("jpg_bytes", lua.create_string(jpeg_sof0(320, 180))?)?;
+        globals.set("webp_bytes", lua.create_string(webp_vp8x(256, 128))?)?;
+        globals.set(
+            "oversized_bytes",
+            lua.create_string(vec![0_u8; MAX_IMAGE_BYTES + 1])?,
+        )?;
+
+        lua.load(
+            r#"
+            local img = Drawing.new("Image")
+            assert(img.Size == Vector2.new(64, 64))
+
+            -- Invalid or oversized bytes are rejected immediately on assignment
+            assert(not pcall(function() img.Data = "not an image" end))
+            assert(not pcall(setrenderproperty, img, "Data", "\137PNG\r\n\26\ntruncated"))
+            assert(not pcall(setrenderproperty, img, "Data", oversized_bytes))
+
+            -- Implicit Size tracks PNG, JPEG, and WebP header dimensions
+            img.Data = png_bytes
+            assert(img.Size == Vector2.new(140, 90))
+            setrenderproperty(img, "Data", jpg_bytes)
+            assert(getrenderproperty(img, "Size") == Vector2.new(320, 180))
+            img.Data = webp_bytes
+            assert(img.Size == Vector2.new(256, 128))
+
+            img.Visible = true
+            img.Rounding = 8
+            local svg = Drawing.ToSVG(400, 300)
+            assert(svg:find("data:image/webp;base64,", 1, true) ~= nil)
+            assert(svg:find("width=\"256\" height=\"128\"", 1, true) ~= nil)
+
+            -- Explicit Size set before Data is preserved
+            local sized = Drawing.new("Image")
+            sized.Size = Vector2.new(48, 36)
+            sized.Data = png_bytes
+            assert(sized.Size == Vector2.new(48, 36))
+
+            -- Explicit Size set after Data also overrides
+            img.Size = Vector2.new(72, 40)
+            img.Data = png_bytes
+            assert(img.Size == Vector2.new(72, 40))
+
+            -- Clearing Data to empty string is allowed and keeps current Size
+            img.Data = ""
+            assert(img.Size == Vector2.new(72, 40))
+            "#,
+        )
+        .exec()?;
+        Ok(())
+    }
+
+    #[test]
+    fn all_seven_shapes_publish_destroy_and_cleardrawcache_cleanly() -> Result<()> {
+        let (lua, world) = full_host_setup()?;
+        lua.globals()
+            .set("png_bytes", lua.create_string(png_header(32, 32))?)?;
+
+        lua.load(
+            r#"
+            local objs = {}
+            local line = Drawing.new("Line")
+            line.Visible = true
+            line.From = Vector2.new(1, 2)
+            line.To = Vector2.new(20, 30)
+            table.insert(objs, line)
+
+            local text = Drawing.new("Text")
+            text.Visible = true
+            text.Text = "HUD"
+            table.insert(objs, text)
+
+            local image = Drawing.new("Image")
+            image.Visible = true
+            image.Data = png_bytes
+            table.insert(objs, image)
+
+            local circle = Drawing.new("Circle")
+            circle.Visible = true
+            circle.Position = Vector2.new(50, 60)
+            circle.Radius = 12
+            circle.Filled = true
+            table.insert(objs, circle)
+
+            local square = Drawing.new("Square")
+            square.Visible = true
+            square.Size = Vector2.new(40, 20)
+            table.insert(objs, square)
+
+            local quad = Drawing.new("Quad")
+            quad.Visible = true
+            quad.PointA = Vector2.new(0, 0)
+            quad.PointB = Vector2.new(10, 0)
+            quad.PointC = Vector2.new(10, 10)
+            quad.PointD = Vector2.new(0, 10)
+            table.insert(objs, quad)
+
+            local triangle = Drawing.new("Triangle")
+            triangle.Visible = true
+            triangle.PointA = Vector2.new(0, 0)
+            triangle.PointB = Vector2.new(10, 5)
+            triangle.PointC = Vector2.new(0, 10)
+            table.insert(objs, triangle)
+
+            _G.saved_objs = objs
+            "#,
+        )
+        .exec()?;
+
+        // Drain effects as session command loop does, then publish + render
+        clear_published(&world);
+        assert_eq!(scene(&world), json!([]));
+        publish(&lua)?;
+        let frame = super::super::gui::render(&world)?;
+        assert_eq!(frame["drawings"].as_array().unwrap().len(), 7);
+        assert_eq!(frame["gui"].as_array().unwrap().len(), 1);
+
+        // Destroy one object via :Destroy() and verify parity with :Remove()
+        lua.load(
+            r#"
+            local tri = _G.saved_objs[7]
+            assert(tri.__OBJECT_EXISTS == true)
+            assert(isrenderobj(tri) == true)
+            tri:Destroy()
+            tri:Destroy() -- idempotent
+            assert(tri.__OBJECT_EXISTS == false)
+            assert(getrenderproperty(tri, "__OBJECT_EXISTS") == false)
+            assert(isrenderobj(tri) == false)
+            assert(not pcall(setrenderproperty, tri, "Visible", false))
+            "#,
+        )
+        .exec()?;
+
+        publish(&lua)?;
+        let frame_after_destroy = super::super::gui::render(&world)?;
+        assert_eq!(frame_after_destroy["drawings"].as_array().unwrap().len(), 6);
+
+        // cleardrawcache destroys all remaining objects and publishes an empty scene
+        lua.load(
+            r#"
+            cleardrawcache()
+            for _, obj in _G.saved_objs do
+                assert(obj.__OBJECT_EXISTS == false)
+                assert(getrenderproperty(obj, "__OBJECT_EXISTS") == false)
+                assert(isrenderobj(obj) == false)
+            end
+            -- New object created after cleardrawcache must never revive cleared handles
+            local fresh = Drawing.new("Square")
+            fresh.Visible = true
+            assert(fresh.__OBJECT_EXISTS == true)
+            assert(isrenderobj(fresh) == true)
+            for _, old in _G.saved_objs do
+                assert(old.__OBJECT_EXISTS == false)
+                assert(isrenderobj(old) == false)
+            end
+            fresh:Remove()
+            "#,
+        )
+        .exec()?;
+
+        clear_published(&world);
+        publish(&lua)?;
+        let cleared_frame = super::super::gui::render(&world)?;
+        assert!(cleared_frame["drawings"].as_array().unwrap().is_empty());
+        assert!(cleared_frame["gui"].as_array().unwrap().is_empty());
+        Ok(())
+    }
+}

@@ -147,6 +147,19 @@ impl Runtime {
     ) -> Result<Value, String> {
         self.call_inner(command, false, Some(world))
     }
+    #[cfg(feature = "rust-host")]
+    pub(crate) fn with_host_world<R>(
+        &mut self,
+        f: impl FnOnce(
+            &crate::rust_host::lua_api::Lua,
+            &crate::rust_host::world::WorldRef,
+        ) -> Result<R, String>,
+    ) -> Result<Option<R>, String> {
+        let Some(session) = self.vm.as_mut() else {
+            return Ok(None);
+        };
+        session.with_host_world(f)
+    }
     fn call_inner(
         &mut self,
         mut command: Value,
@@ -239,6 +252,22 @@ impl Runtime {
         // hundred RenderStepped handlers need far more than one frame's worth
         // of CPU to finish a batch without aborting callbacks mid-flight.
         self.poll_with_budget(64)
+    }
+    pub(crate) fn idle_poll_interval(&self) -> Duration {
+        #[cfg(feature = "rust-host")]
+        if let Some(handle) = self.vm.as_ref().and_then(Session::fps_cap_handle) {
+            let bits = handle.load(std::sync::atomic::Ordering::Acquire);
+            if bits != u64::MAX {
+                let fps = f64::from_bits(bits);
+                if fps == 0.0 {
+                    return Duration::from_millis(2);
+                }
+                if fps.is_finite() && fps > 0.0 {
+                    return Duration::from_secs_f64((1.0 / fps).clamp(0.001, 0.250));
+                }
+            }
+        }
+        Duration::from_millis(20)
     }
     pub(crate) fn poll_with_budget(&mut self, timeout_ms: u32) -> Result<Value, String> {
         if !(1..=2000).contains(&timeout_ms) {

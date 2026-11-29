@@ -1,31 +1,71 @@
 //! Most received instances have no local fields. Allocate those only on write.
-use super::{Json, JsonMap, Node};
+use super::Node;
+#[cfg(test)]
+use super::Json;
 use std::ops::{Deref, DerefMut};
 use std::sync::OnceLock;
 
 #[derive(Clone, Default)]
 pub struct NodeData {
-    pub properties: JsonMap<String, Json>,
-    pub local_overrides: JsonMap<String, Json>,
-    pub attributes: JsonMap<String, Json>,
+    /// Own values plus shared constructor defaults; see `property_map`.
+    pub properties: super::super::property_map::PropertyMap,
+    /// Usually one to a few entries; see `small_map`.
+    pub local_overrides: super::super::small_map::SmallMap,
+    /// Usually empty or a few entries; see `small_map`.
+    pub attributes: super::super::small_map::SmallMap,
     /// Monotonic per-property wire revisions. Stored as integers, not JSON,
     /// because a boxed number per property triples this map's size.
-    pub revisions: std::collections::HashMap<String, u64>,
+    pub revisions: super::super::small_map::SmallMap<u64>,
     pub local_revision: u64,
     pub collection_tags: Vec<String>,
 }
 
 impl NodeData {
-    pub fn pack(self) -> Option<Box<Self>> {
+    pub fn pack(mut self) -> Option<Box<Self>> {
+        self.shrink_inner();
         (!self.is_empty()).then(|| Box::new(self))
     }
-    fn is_empty(&self) -> bool {
+
+    pub(crate) fn is_empty(&self) -> bool {
         self.properties.is_empty()
             && self.local_overrides.is_empty()
             && self.attributes.is_empty()
             && self.revisions.is_empty()
             && self.local_revision == 0
             && self.collection_tags.is_empty()
+    }
+
+    pub fn compact_slot(slot: &mut Option<Box<Self>>) {
+        let Some(data) = slot.as_mut() else {
+            return;
+        };
+        if data.is_empty() {
+            *slot = None;
+            return;
+        }
+        data.shrink_inner();
+    }
+
+    fn shrink_inner(&mut self) {
+        self.properties.shrink();
+        if self.local_overrides.is_empty() {
+            self.local_overrides = Default::default();
+        }
+        if self.attributes.is_empty() {
+            self.attributes = Default::default();
+        }
+        if self.revisions.is_empty() {
+            self.revisions = Default::default();
+        } else if self.revisions.capacity() > self.revisions.len().saturating_mul(2).max(8) {
+            self.revisions.shrink_to_fit();
+        }
+        if self.collection_tags.is_empty() {
+            self.collection_tags = Vec::new();
+        } else if self.collection_tags.capacity()
+            > self.collection_tags.len().saturating_mul(2).max(4)
+        {
+            self.collection_tags.shrink_to_fit();
+        }
     }
 }
 
@@ -72,6 +112,52 @@ mod tests {
         assert_eq!(second.attributes["score"], 2);
         assert!(node.data.is_none());
         assert!(NodeData::default().pack().is_none());
+    }
+
+    #[test]
+    fn compact_slot_drops_empty_boxes_and_shrinks_oversized_inner_maps() {
+        let mut slot: Option<Box<NodeData>> = None;
+        NodeData::compact_slot(&mut slot);
+        assert!(slot.is_none());
+
+        let mut data = NodeData::default();
+        for i in 0..64 {
+            data.properties.insert(format!("prop_{i}"), json!(i));
+            data.local_overrides.insert(format!("ovr_{i}"), json!(i));
+            data.attributes.insert(format!("attr_{i}"), json!(i));
+            data.revisions.insert(format!("rev_{i}"), i as u64);
+            data.collection_tags.push(format!("tag_{i}"));
+        }
+        data.local_revision = 3;
+        assert!(!data.is_empty());
+        let mut slot = data.pack();
+        assert!(slot.is_some());
+
+        // Clearing large inner maps while keeping local_revision > 0 retains the box
+        // and shrinks cleared/oversized inner allocations.
+        {
+            let inner = slot.as_mut().unwrap();
+            inner.properties.clear();
+            inner.local_overrides.clear();
+            inner.attributes.clear();
+            inner.revisions.retain(|k, _| k == "rev_0");
+            inner.collection_tags.clear();
+        }
+        NodeData::compact_slot(&mut slot);
+        let inner = slot.as_ref().unwrap();
+        assert!(!inner.is_empty());
+        assert_eq!(inner.collection_tags.capacity(), 0);
+        assert!(inner.revisions.capacity() <= 8);
+
+        // Clearing the remaining revision and resetting local_revision drops Box<NodeData> to None.
+        {
+            let inner = slot.as_mut().unwrap();
+            inner.revisions.clear();
+            inner.local_revision = 0;
+            assert!(inner.is_empty());
+        }
+        NodeData::compact_slot(&mut slot);
+        assert!(slot.is_none());
     }
     #[test]
     fn shared_initialization_reads_received_revisions_without_eager_maps() {
@@ -201,12 +287,13 @@ mod tests {
             super::super::get_property(&world, "p", "Anchored").unwrap(),
             json!(false)
         );
-        assert_eq!(world.borrow().nodes.materialized_count(), 2);
+        // Property reads do not expand the record they read.
+        assert_eq!(world.borrow().nodes.materialized_count(), 1);
         let fork = Rc::new(RefCell::new(world.borrow().fork_for_vm()));
         fork.borrow_mut().nodes.get_mut("q").unwrap().parent = Some("p".into());
         assert_eq!(super::super::children(&fork, "game"), vec!["p"]);
         assert_eq!(super::super::children(&world, "game"), vec!["p", "q"]);
-        assert_eq!(world.borrow().nodes.materialized_count(), 2);
+        assert_eq!(world.borrow().nodes.materialized_count(), 1);
         let mut sidecar = world.borrow().nodes["p"].clone();
         sidecar.name = "local name".into();
         world.borrow_mut().nodes.insert("p".into(), sidecar);

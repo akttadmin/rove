@@ -556,7 +556,7 @@ mod tests {
     #[test]
     fn readers_are_journal_scoped_and_acknowledgments_are_validated() {
         let mut first = ReplayJournal::<()>::with_limits(3, 1024).unwrap();
-        let mut second = ReplayJournal::<()>::with_limits(3, 1024).unwrap();
+        let second = ReplayJournal::<()>::with_limits(3, 1024).unwrap();
         first.append(1, (), 0).unwrap();
         let reader = first.retain(0).unwrap();
         assert!(matches!(

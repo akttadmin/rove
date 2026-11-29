@@ -57,7 +57,7 @@ impl<'a> ProgramCheck<'a> {
         trust: &PublicTrust,
         observer: Option<&SessionIntegrityObserver>,
     ) -> Result<VerifiedProgram> {
-        let original = unpack_container_observed(self.program, observer)?;
+        let original = unpack_container_observed(self.program, observer, MAX_PROGRAM)?;
         trust.verify(&original)?;
         Ok(VerifiedProgram {
             original,
@@ -302,15 +302,18 @@ fn evaluate_public_map(signature: &[u8], coefficients: &[u128]) -> Result<[u8; 1
         .expect("fixed public result"))
 }
 
+/// Unpack a received script's RSB1 container. Game scripts can exceed the
+/// ProgramCheck bound, so they use the script limit instead.
 pub fn unpack_container(blob: &[u8]) -> Result<Vec<u8>> {
-    unpack_container_observed(blob, None)
+    unpack_container_observed(blob, None, crate::bytecode_format::MAX_BYTES)
 }
 
 fn unpack_container_observed(
     blob: &[u8],
     observer: Option<&SessionIntegrityObserver>,
+    limit: usize,
 ) -> Result<Vec<u8>> {
-    if !(9..=MAX_PROGRAM).contains(&blob.len()) {
+    if !(9..=limit).contains(&blob.len()) {
         return Err(ProgramError("invalid-bytecode-container-size"));
     }
     let key: Vec<u8> = (0..4)
@@ -335,10 +338,10 @@ fn unpack_container_observed(
     if expanded == 0 {
         return Ok(raw[8..].to_vec());
     }
-    if expanded > MAX_PROGRAM {
+    if expanded > limit {
         return Err(ProgramError("bytecode-container-expansion-exceeds-limit"));
     }
-    decompress_bytes(&raw[8..], expanded, MAX_PROGRAM)
+    decompress_bytes(&raw[8..], expanded, limit)
         .map_err(|_| ProgramError("invalid-compressed-bytecode-frame"))
 }
 
@@ -415,15 +418,15 @@ mod tests {
             .map(|(i, b)| b ^ key[i % 4].wrapping_add((i * 41) as u8))
             .collect();
         let observer = SessionIntegrityObserver::new();
-        assert!(unpack_container_observed(&blob, Some(&observer)).is_ok());
+        assert!(unpack_container_observed(&blob, Some(&observer), MAX_PROGRAM).is_ok());
         assert_eq!(observer.report()["checksum_comparisons"], 1);
         assert_eq!(observer.report()["observed_failure_flags"], 0);
         *blob.last_mut().unwrap() ^= 1;
-        assert!(unpack_container_observed(&blob, Some(&observer)).is_err());
+        assert!(unpack_container_observed(&blob, Some(&observer), MAX_PROGRAM).is_err());
         assert_eq!(observer.report()["checksum_comparisons"], 2);
         assert_eq!(observer.report()["checksum_failures"], 1);
         assert_eq!(observer.report()["observed_failure_flags"], 0x40);
-        assert!(unpack_container_observed(&[1, 2], Some(&observer)).is_err());
+        assert!(unpack_container_observed(&[1, 2], Some(&observer), MAX_PROGRAM).is_err());
         assert_eq!(observer.report()["checksum_comparisons"], 2);
     }
     #[test]

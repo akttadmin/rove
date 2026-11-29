@@ -87,19 +87,20 @@ fn finite(v: f64) -> Result<f64> {
         Err(error("number must be finite"))
     }
 }
-fn components(args: Vec<Value>) -> Result<i64> {
+fn components_unclamped(args: Vec<Value>) -> Result<i64> {
     if args.len() > 7 {
         return Err(error("fromUniversalTime expects at most 7 time components"));
     }
     let mut v = [1970i64, 1, 1, 0, 0, 0, 0];
     for (i, a) in args.iter().enumerate() {
         let n = match a {
+            Value::Nil => continue,
             Value::Integer(i) => *i as f64,
             Value::Number(n) => *n,
             _ => return Err(error("DateTime components must be numbers")),
         };
         let n = finite(n)?.floor();
-        if n < -1e12 || n > 1e12 {
+        if !(-1e12..=1e12).contains(&n) {
             return Err(error("DateTime components must be finite and bounded"));
         }
         v[i] = n as i64;
@@ -113,10 +114,26 @@ fn components(args: Vec<Value>) -> Result<i64> {
         return Err(error("Invalid Gregorian date or year outside 1400-9999"));
     }
     let neg = v[3..].iter().any(|x| *x < 0);
-    let t = v[3..].iter().map(|x| x.abs()).collect::<Vec<_>>();
-    let millis = ((t[0] * 60 + t[1]) * 60 + t[2]) * 1000 + t[3];
-    let result =
-        days_from_civil(y, m as u32, d as u32) * 86_400_000 + if neg { -millis } else { millis };
+    let mut t = [0i64; 4];
+    for (dst, &src) in t.iter_mut().zip(&v[3..]) {
+        *dst = src.abs();
+    }
+    let millis = t[0]
+        .checked_mul(60)
+        .and_then(|v| v.checked_add(t[1]))
+        .and_then(|v| v.checked_mul(60))
+        .and_then(|v| v.checked_add(t[2]))
+        .and_then(|v| v.checked_mul(1000))
+        .and_then(|v| v.checked_add(t[3]))
+        .ok_or_else(|| error("DateTime time components overflow"))?;
+    let signed_millis = if neg { -millis } else { millis };
+    days_from_civil(y, m as u32, d as u32)
+        .checked_mul(86_400_000)
+        .and_then(|day_ms| day_ms.checked_add(signed_millis))
+        .ok_or_else(|| error("DateTime time components overflow"))
+}
+fn components(args: Vec<Value>) -> Result<i64> {
+    let result = components_unclamped(args)?;
     checked_millis(result)?;
     Ok(result)
 }
@@ -302,8 +319,18 @@ fn date_constructor(lua: &Lua, method: &str, args: mlua::Variadic<Value>) -> Res
         }
         "fromUniversalTime" => components(nums)?,
         "fromLocalTime" => {
-            let wall = components(nums)?;
-            wall - local_offset_ms()
+            let wall = components_unclamped(nums)?;
+            if !(MIN_MS..=MAX_MS).contains(&wall) {
+                return Err(error(
+                    "Local DateTime is outside the supported 1400-9999 range",
+                ));
+            }
+            let millis = wall
+                .checked_sub(local_offset_ms())
+                .ok_or_else(|| error("DateTime timestamp overflow"))?;
+            return Ok(Value::UserData(
+                lua.create_userdata(DateTimeValue { millis })?,
+            ));
         }
         "fromIsoDate" => {
             if nums.len() != 1 {
@@ -357,34 +384,38 @@ fn parse_iso(s: &str) -> Option<i64> {
         i += 1;
         if i < b.len() {
             h = parse(i, 2)?;
+            if h > 23 {
+                return None;
+            }
             i += 2;
             if b.get(i) == Some(&b':') {
                 i += 1;
                 mi = parse(i, 2)?;
+                if mi > 59 {
+                    return None;
+                }
                 i += 2;
                 if b.get(i) == Some(&b':') {
                     i += 1;
                     sec = parse(i, 2)?;
+                    if sec > 60 {
+                        return None;
+                    }
                     i += 2;
                 }
             }
             if b.get(i) == Some(&b'.') {
                 i += 1;
-                let st = i;
+                let mut digits = 0u32;
                 while i < b.len() && b[i].is_ascii_digit() {
-                    i += 1
+                    if digits < 3 {
+                        ms = ms * 10 + i64::from(b[i] - b'0');
+                    }
+                    digits += 1;
+                    i += 1;
                 }
-                let frac = std::str::from_utf8(&b[st..i]).ok()?;
-                ms = frac
-                    .chars()
-                    .take(3)
-                    .collect::<String>()
-                    .parse()
-                    .unwrap_or(0);
-                if frac.len() == 1 {
-                    ms *= 100
-                } else if frac.len() == 2 {
-                    ms *= 10
+                for _ in digits..3 {
+                    ms *= 10;
                 }
             }
         }
@@ -399,9 +430,12 @@ fn parse_iso(s: &str) -> Option<i64> {
         if b.get(i) == Some(&b':') {
             i += 1;
             om = parse(i, 2)?;
-            i += 2
+            i += 2;
+        } else if i + 2 == b.len() {
+            om = parse(i, 2)?;
+            i += 2;
         }
-        if i != b.len() {
+        if i != b.len() || oh > 23 || om > 59 {
             return None;
         }
         off = sign * (oh * 60 + om);
@@ -430,7 +464,12 @@ impl UserData for RandomValue {
                 Err(error(format!("Random is immutable ({k:?})")))
             },
         );
-        m.add_method_mut("Clone", |lua, v, ()| lua.create_userdata(*v));
+        m.add_method("Clone", |lua, v, args: mlua::Variadic<Value>| {
+            if !args.is_empty() {
+                return Err(error("Random:Clone expects zero arguments"));
+            }
+            lua.create_userdata(*v)
+        });
         m.add_method_mut("NextNumber", |_, v, args: mlua::Variadic<f64>| {
             if args.len() != 0 && args.len() != 2 {
                 return Err(error("Random:NextNumber expects zero or two arguments"));
@@ -445,7 +484,10 @@ impl UserData for RandomValue {
             }
             Ok((a * (1.0 - fraction) + b * fraction).clamp(a, b))
         });
-        m.add_method_mut("NextInteger", |_, v, (amin, amax): (f64, f64)| {
+        m.add_method_mut("NextInteger", |_, v, args: mlua::Variadic<f64>| {
+            if args.len() != 2 {
+                return Err(error("Random:NextInteger expects two arguments"));
+            }
             let conv = |n: f64| -> Result<i64> {
                 let n = finite(n)?.trunc();
                 if n < i32::MIN as f64 || n > i32::MAX as f64 {
@@ -453,7 +495,7 @@ impl UserData for RandomValue {
                 }
                 Ok(n as i64)
             };
-            let (mut min, mut max) = (conv(amin)?, conv(amax)?);
+            let (mut min, mut max) = (conv(args[0])?, conv(args[1])?);
             if min > max {
                 std::mem::swap(&mut min, &mut max)
             }
@@ -462,9 +504,12 @@ impl UserData for RandomValue {
                 let _ = next_u32(v);
             }
             let sample = next_u32(v) as u64;
-            Ok(min as i32 + ((width * sample) >> 32) as i32)
+            Ok((min + ((width * sample) >> 32) as i64) as i32)
         });
-        m.add_method_mut("NextUnitVector", |_, v, ()| {
+        m.add_method_mut("NextUnitVector", |_, v, args: mlua::Variadic<Value>| {
+            if !args.is_empty() {
+                return Err(error("Random:NextUnitVector expects zero arguments"));
+            }
             let scale = 1.0 / 4_294_967_296.0;
             let af = (next_u32(v) as f64 * scale) as f32;
             let hf = (next_u32(v) as f64 * scale) as f32;
@@ -477,7 +522,50 @@ impl UserData for RandomValue {
                 height,
             ))
         });
-        m.add_method_mut("Shuffle",|_,v,t:mlua::Table|{if t.is_readonly(){return Err(error("Random:Shuffle cannot modify a frozen table"))}let mut max=0usize;let mut count=0usize;for p in t.clone().pairs::<Value,Value>(){let(k,_)=p?;if let Value::Integer(i)=k{if i>0{max=max.max(i as usize);count+=1}}}if max>1_000_000{return Err(error("Random:Shuffle array exceeds the local 1,000,000 item limit"))}if count!=max{return Err(error("Attempted to shuffle table containing nil values. This is not allowed because the table length may change."))}for i in (2..=max).rev(){let j=1+((i as u64*next_u32(v) as u64)>>32) as usize;let a:Value=t.raw_get(i)?;let b:Value=t.raw_get(j)?;t.raw_set(i,b)?;t.raw_set(j,a)?;}Ok(())});
+        m.add_method_mut("Shuffle", |_, v, t: mlua::Table| {
+            if t.is_readonly() {
+                return Err(error("Random:Shuffle cannot modify a frozen table"));
+            }
+            let mut max = 0usize;
+            let mut count = 0usize;
+            for p in t.clone().pairs::<Value, Value>() {
+                let (k, _) = p?;
+                match k {
+                    Value::Integer(i) if i > 0 => {
+                        max = max.max(i as usize);
+                        count += 1;
+                    }
+                    Value::Number(n)
+                        if n.is_finite()
+                            && n.fract() == 0.0
+                            && n >= 1.0
+                            && n <= 1_000_001.0 =>
+                    {
+                        max = max.max(n as usize);
+                        count += 1;
+                    }
+                    _ => {}
+                }
+            }
+            if max > 1_000_000 {
+                return Err(error(
+                    "Random:Shuffle array exceeds the local 1,000,000 item limit",
+                ));
+            }
+            if count != max {
+                return Err(error(
+                    "Attempted to shuffle table containing nil values. This is not allowed because the table length may change.",
+                ));
+            }
+            for i in (2..=max).rev() {
+                let j = 1 + ((i as u64 * next_u32(v) as u64) >> 32) as usize;
+                let a: Value = t.raw_get(i)?;
+                let b: Value = t.raw_get(j)?;
+                t.raw_set(i, b)?;
+                t.raw_set(j, a)?;
+            }
+            Ok(())
+        });
     }
 }
 fn next_u32(v: &mut RandomValue) -> u32 {
@@ -503,14 +591,20 @@ fn seed(n: f64) -> Result<u64> {
         .wrapping_mul(MULTIPLIER)
         .wrapping_add(INCREMENT))
 }
-fn random_new(lua: &Lua, seed_value: Option<f64>) -> Result<AnyUserData> {
-    let state = if let Some(n) = seed_value {
-        seed(n)?
-    } else {
-        let mut b = [0u8; 8];
-        rove_client_core::entropy::fill(&mut b)
-            .map_err(|_| error("Random.new could not read host entropy"))?;
-        seed((u64::from_ne_bytes(b) & MAX_SEED as u64) as f64)?
+fn random_new(lua: &Lua, args: mlua::Variadic<Value>) -> Result<AnyUserData> {
+    if args.len() > 1 {
+        return Err(error("Random.new expects zero or one argument"));
+    }
+    let state = match args.first() {
+        None | Some(Value::Nil) => {
+            let mut b = [0u8; 8];
+            rove_client_core::entropy::fill(&mut b)
+                .map_err(|_| error("Random.new could not read host entropy"))?;
+            seed((u64::from_ne_bytes(b) & MAX_SEED as u64) as f64)?
+        }
+        Some(Value::Integer(i)) => seed(*i as f64)?,
+        Some(Value::Number(n)) => seed(*n)?,
+        Some(_) => return Err(error("Random.new seed must be a number")),
     };
     lua.create_userdata(RandomValue { state })
 }
@@ -533,7 +627,7 @@ pub(super) fn install_random(lua: &Lua) -> Result<()> {
     let random = lua.create_table()?;
     random.set(
         "new",
-        lua.create_function(|lua, seed: Option<f64>| random_new(lua, seed))?,
+        lua.create_function(|lua, args: mlua::Variadic<Value>| random_new(lua, args))?,
     )?;
     random.set_readonly(true);
     lua.globals().set("Random", random)

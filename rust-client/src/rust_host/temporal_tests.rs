@@ -102,3 +102,123 @@ fn random_clone_seed_truncation_distributions_and_shuffle_are_deterministic() {
         .expect("frozen shuffle rejection");
     assert!(rejected);
 }
+
+#[test]
+fn random_clone_forks_independent_midstream_state_and_next_unit_vector_is_spherical() {
+    let lua = runtime();
+    crate::rust_host::numeric::install(&lua).expect("Vector3 bindings");
+    let ok: bool = lua
+        .load(
+            r#"
+            local base = Random.new(20261127)
+            assert(typeof(base) == "Random" and tostring(base) == "Random")
+            assert(base == base)
+
+            -- Advance internal PCG state across multiple generator methods before cloning.
+            local _ = base:NextNumber()
+            local _ = base:NextInteger(-500, 500)
+            local _ = base:NextUnitVector()
+
+            local fork1 = base:Clone()
+            local fork2 = base:Clone()
+            assert(typeof(fork1) == "Random")
+            assert(not rawequal(base, fork1) and base ~= fork1 and fork1 ~= fork2)
+
+            -- Advancing fork1 must match base step-for-step while leaving fork2 untouched!
+            for step = 1, 16 do
+                assert(base:NextNumber() == fork1:NextNumber(), "NextNumber diverged at " .. step)
+                assert(base:NextNumber(-100.5, 250.25) == fork1:NextNumber(-100.5, 250.25))
+                assert(base:NextInteger(-2147483648, 2147483647) == fork1:NextInteger(-2147483648, 2147483647))
+                local u1 = base:NextUnitVector()
+                local u2 = fork1:NextUnitVector()
+                assert(u1 == u2, "NextUnitVector diverged at " .. step)
+            end
+
+            -- fork2 is still at the pre-loop checkpoint; cloning fork1 now forks post-loop state.
+            local fresh = Random.new(20261127)
+            fresh:NextNumber(); fresh:NextInteger(-500, 500); fresh:NextUnitVector()
+            assert(fork2:NextNumber() == fresh:NextNumber())
+            assert(fork2:NextUnitVector() == fresh:NextUnitVector())
+
+            local arr_a, arr_b = {10, 20, 30, 40, 50, 60, 70}, {10, 20, 30, 40, 50, 60, 70}
+            local fork3 = fork1:Clone()
+            fork1:Shuffle(arr_a)
+            fork3:Shuffle(arr_b)
+            for i = 1, #arr_a do
+                assert(arr_a[i] == arr_b[i])
+            end
+            assert(fork1:NextInteger(1, 1000000) == fork3:NextInteger(1, 1000000))
+
+            -- NextUnitVector lies on the unit sphere across all 8 octants.
+            local octants = {}
+            for _ = 1, 256 do
+                local v = base:NextUnitVector()
+                assert(typeof(v) == "Vector3")
+                local mag = math.sqrt(v.X * v.X + v.Y * v.Y + v.Z * v.Z)
+                assert(math.abs(mag - 1.0) < 1e-5, "non-unit magnitude: " .. tostring(mag))
+                local key = (if v.X >= 0 then 4 else 0) + (if v.Y >= 0 then 2 else 0) + (if v.Z >= 0 then 1 else 0)
+                octants[key] = true
+            end
+            for octant = 0, 7 do
+                assert(octants[octant], "missing octant " .. octant)
+            end
+
+            -- Argument & immutability validation
+            assert(not pcall(function() Random.new(1, 2) end))
+            assert(not pcall(function() Random.new("bad") end))
+            assert(not pcall(function() Random.new(math.huge) end))
+            assert(not pcall(function() base:Clone(1) end))
+            assert(not pcall(function() base:NextUnitVector(1) end))
+            assert(not pcall(function() base:NextNumber(1) end))
+            assert(not pcall(function() base:NextInteger(1) end))
+            assert(not pcall(function() base.State = 1 end))
+            return true
+        "#,
+        )
+        .eval()
+        .expect("Random:Clone and NextUnitVector verification");
+    assert!(ok);
+}
+
+#[test]
+fn datetime_boundary_years_iso_offsets_and_overflow_guards_hold() {
+    let lua = runtime();
+    let ok: bool = lua
+        .load(
+            r#"
+            local min_utc = DateTime.fromUniversalTime(1400, 1, 1, 0, 0, 0, 0)
+            local max_utc = DateTime.fromUniversalTime(9999, 12, 31, 23, 59, 59, 999)
+            assert(min_utc.UnixTimestampMillis == -17987443200000)
+            assert(max_utc.UnixTimestampMillis == 253402300799999)
+            assert(min_utc:ToIsoDate() == "1400-01-01T00:00:00Z")
+            assert(max_utc:ToIsoDate() == "9999-12-31T23:59:59Z")
+            assert(min_utc == DateTime.fromUnixTimestampMillis(-17987443200000))
+            assert(min_utc ~= max_utc)
+
+            -- Local boundary dates roundtrip in every host UTC offset
+            local min_local = DateTime.fromLocalTime(1400, 1, 1, 0, 0, 0, 0):ToLocalTime()
+            local max_local = DateTime.fromLocalTime(9999, 12, 31, 23, 59, 59, 999):ToLocalTime()
+            assert(min_local.Year == 1400 and min_local.Month == 1 and min_local.Day == 1 and min_local.Hour == 0)
+            assert(max_local.Year == 9999 and max_local.Month == 12 and max_local.Day == 31 and max_local.Millisecond == 999)
+
+            -- ISO-8601 colon & compact timezone offsets and invalid hour/minute rejection
+            local colon_off = DateTime.fromIsoDate("2024-03-15T10:30:00+05:30")
+            local compact_off = DateTime.fromIsoDate("2024-03-15T10:30:00+0530")
+            local expected_utc = DateTime.fromUniversalTime(2024, 3, 15, 5, 0, 0, 0)
+            assert(colon_off == expected_utc and compact_off == expected_utc)
+            assert(DateTime.fromIsoDate("2024-03-15T25:00:00Z") == nil)
+            assert(DateTime.fromIsoDate("2024-03-15T10:60:00Z") == nil)
+            assert(DateTime.fromIsoDate("2024-03-15T10:00:00+12:99") == nil)
+
+            -- Extreme component values error cleanly without integer overflow panics
+            assert(not pcall(function() DateTime.fromUniversalTime(2024, 1, 1, 1e12, 1e12, 1e12, 1e12) end))
+            assert(not pcall(function() DateTime.fromUniversalTime(1399, 12, 31) end))
+            assert(not pcall(function() DateTime.fromUniversalTime(10000, 1, 1) end))
+            assert(not pcall(function() min_utc.UnixTimestampMillis = 0 end))
+            return true
+        "#,
+        )
+        .eval()
+        .expect("DateTime edge cases");
+    assert!(ok);
+}

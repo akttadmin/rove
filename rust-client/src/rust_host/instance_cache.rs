@@ -4,8 +4,8 @@
 //! canonicalizes wrappers without extending their lifetime or fabricating
 //! nodes outside the supplied world snapshot.
 
-use super::world::{self, WorldRef};
-use mlua::{Lua, MultiValue, ObjectLike, Table, Value};
+use super::world::{self, World, WorldRef};
+use mlua::{Lua, MultiValue, Table, Value};
 use std::{collections::HashSet, rc::Rc};
 
 fn expect_instance(value: &Value, ctx: &WorldRef) -> mlua::Result<String> {
@@ -27,62 +27,64 @@ fn args2(args: MultiValue, name: &str) -> mlua::Result<(Value, Value)> {
     Ok((args[0].clone(), args[1].clone()))
 }
 
-fn is_descendant_of(ctx: &WorldRef, id: &str, ancestor: &str) -> bool {
-    let world = ctx.borrow();
-    let mut current = world.nodes.get(id).and_then(|node| node.parent.as_deref());
-    let mut visited = HashSet::new();
-    for _ in 0..world.nodes.len().saturating_add(1) {
+fn is_descendant_of(world: &World, id: &str, ancestor: &str) -> bool {
+    let mut current = world.nodes.parent(id).flatten();
+    let mut visited: Option<HashSet<String>> = None;
+    for depth in 0..world.nodes.len().saturating_add(1) {
         let Some(parent) = current else { return false };
         if parent == ancestor {
             return true;
         }
-        if !visited.insert(parent.to_owned()) {
+        let next = world.nodes.parent(&parent).flatten();
+        if depth >= 8 && !visited.get_or_insert_with(HashSet::new).insert(parent) {
             return false;
         }
-        current = world
-            .nodes
-            .get(parent)
-            .and_then(|node| node.parent.as_deref());
+        current = next;
     }
     false
 }
 
 fn enumerate(lua: &Lua, ctx: &WorldRef, mode: u8) -> mlua::Result<Table> {
-    let ids = world::ordered_ids(ctx);
-    let table = lua.create_table_with_capacity(ids.len(), 0)?;
+    let matched: Vec<String> = {
+        let world = ctx.borrow();
+        let core_roots: [Option<&str>; 2] = if mode == 2 {
+            [
+                world.services.get("CoreGui").map(String::as_str),
+                world.services.get("CorePackages").map(String::as_str),
+            ]
+        } else {
+            [None, None]
+        };
+        world
+            .header_order()
+            .filter(|id| {
+                if !world.nodes.is_live(id) {
+                    return false;
+                }
+                match mode {
+                    1 => world.nodes.live_parent(id).is_none(),
+                    2 => {
+                        let is_script = world.nodes.class_name(id).is_some_and(|class| {
+                            matches!(class, "ModuleScript" | "LocalScript" | "Script")
+                        });
+                        if !is_script {
+                            return false;
+                        }
+                        !core_roots
+                            .iter()
+                            .flatten()
+                            .any(|root| is_descendant_of(&world, id, root))
+                    }
+                    _ => true,
+                }
+            })
+            .map(str::to_owned)
+            .collect()
+    };
+    let table = lua.create_table_with_capacity(matched.len(), 0)?;
     let mut count = 0;
-    for id in ids {
-        let record = {
-            let world = ctx.borrow();
-            world
-                .nodes
-                .get(&id)
-                .map(|node| (node.class_name.clone(), node.parent.clone(), node.destroyed))
-        };
-        let Some((class, parent, destroyed)) = record else {
-            continue;
-        };
-        if destroyed {
-            continue;
-        }
-        if mode == 1 && parent.is_some() {
-            continue;
-        }
-        if mode == 2 {
-            if !matches!(class.as_str(), "ModuleScript" | "LocalScript" | "Script") {
-                continue;
-            }
-            let core_script = ["CoreGui", "CorePackages"].iter().any(|service| {
-                ctx.borrow()
-                    .services
-                    .get(*service)
-                    .is_some_and(|root| is_descendant_of(ctx, &id, root))
-            });
-            if core_script {
-                continue;
-            }
-        }
-        let value = world::instance(lua, ctx, &id)?;
+    for id in &matched {
+        let value = world::instance(lua, ctx, id)?;
         if !matches!(value, Value::UserData(_)) {
             continue;
         }
@@ -94,30 +96,30 @@ fn enumerate(lua: &Lua, ctx: &WorldRef, mode: u8) -> mlua::Result<Table> {
 
 pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     let globals = lua.globals();
-    globals.set(
-        "cloneref",
-        lua.create_function(|lua, value: Value| world::clone_instance_reference(lua, &value))?,
-    )?;
-    globals.set(
-        "compareinstances",
-        lua.create_function(|_, args: MultiValue| {
-            let (left, right) = args2(args, "compareinstances")?;
-            world::compare_instance_references(&left, &right)
-        })?,
-    )?;
+    let cloneref =
+        lua.create_function(|lua, value: Value| world::clone_instance_reference(lua, &value))?;
+    super::closures::mark_executor_closure(lua, &cloneref)?;
+    globals.set("cloneref", cloneref.clone())?;
+
+    let compareinstances = lua.create_function(|_, args: MultiValue| {
+        let (left, right) = args2(args, "compareinstances")?;
+        world::compare_instance_references(&left, &right)
+    })?;
+    super::closures::mark_executor_closure(lua, &compareinstances)?;
+    globals.set("compareinstances", compareinstances.clone())?;
 
     let cache = lua.create_table()?;
     let weak = Rc::downgrade(ctx);
-    cache.set(
-        "invalidate",
-        lua.create_function(move |lua, value: Value| {
-            let ctx = weak
-                .upgrade()
-                .ok_or_else(|| mlua::Error::RuntimeError("world has been released".into()))?;
-            let id = expect_instance(&value, &ctx)?;
-            world::instance_cache_table(lua, &ctx)?.raw_set(id, Value::Nil)
-        })?,
-    )?;
+    let invalidate = lua.create_function(move |lua, value: Value| {
+        let ctx = weak
+            .upgrade()
+            .ok_or_else(|| mlua::Error::RuntimeError("world has been released".into()))?;
+        let id = expect_instance(&value, &ctx)?;
+        world::instance_cache_table(lua, &ctx)?.raw_set(id, Value::Nil)
+    })?;
+    super::closures::mark_executor_closure(lua, &invalidate)?;
+    cache.set("invalidate", invalidate)?;
+
     let weak = Rc::downgrade(ctx);
     let iscached = lua.create_function(move |lua, value: Value| {
         let ctx = weak
@@ -127,30 +129,28 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         let cached: Value = world::instance_cache_table(lua, &ctx)?.raw_get(id)?;
         Ok(!matches!(cached, Value::Nil))
     })?;
+    super::closures::mark_executor_closure(lua, &iscached)?;
     cache.set("iscached", iscached.clone())?;
     cache.set("cached", iscached)?;
+
     let weak = Rc::downgrade(ctx);
-    cache.set(
-        "replace",
-        lua.create_function(move |lua, args: MultiValue| {
-            let ctx = weak
-                .upgrade()
-                .ok_or_else(|| mlua::Error::RuntimeError("world has been released".into()))?;
-            let (original, replacement) = args2(args, "cache.replace")?;
-            let id = expect_instance(&original, &ctx)?;
-            if !world::instance_belongs_to(&replacement, &ctx) {
-                return Err(mlua::Error::RuntimeError(
-                    "replacement must belong to the same world".into(),
-                ));
-            }
-            world::instance_cache_table(lua, &ctx)?.raw_set(id, replacement)
-        })?,
-    )?;
-    cache.set("cloneref", globals.get::<Value>("cloneref")?)?;
-    cache.set(
-        "compareinstances",
-        globals.get::<Value>("compareinstances")?,
-    )?;
+    let replace = lua.create_function(move |lua, args: MultiValue| {
+        let ctx = weak
+            .upgrade()
+            .ok_or_else(|| mlua::Error::RuntimeError("world has been released".into()))?;
+        let (original, replacement) = args2(args, "cache.replace")?;
+        let id = expect_instance(&original, &ctx)?;
+        if !world::instance_belongs_to(&replacement, &ctx) {
+            return Err(mlua::Error::RuntimeError(
+                "replacement must belong to the same world".into(),
+            ));
+        }
+        world::instance_cache_table(lua, &ctx)?.raw_set(id, replacement)
+    })?;
+    super::closures::mark_executor_closure(lua, &replace)?;
+    cache.set("replace", replace)?;
+    cache.set("cloneref", cloneref)?;
+    cache.set("compareinstances", compareinstances)?;
     globals.set("cache", cache)?;
 
     for (name, mode) in [
@@ -159,15 +159,14 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         ("getscripts", 2),
     ] {
         let weak = Rc::downgrade(ctx);
-        globals.set(
-            name,
-            lua.create_function(move |lua, _: MultiValue| {
-                let ctx = weak
-                    .upgrade()
-                    .ok_or_else(|| mlua::Error::RuntimeError("world has been released".into()))?;
-                enumerate(lua, &ctx, mode)
-            })?,
-        )?;
+        let func = lua.create_function(move |lua, _: MultiValue| {
+            let ctx = weak
+                .upgrade()
+                .ok_or_else(|| mlua::Error::RuntimeError("world has been released".into()))?;
+            enumerate(lua, &ctx, mode)
+        })?;
+        super::closures::mark_executor_closure(lua, &func)?;
+        globals.set(name, func)?;
     }
     Ok(())
 }

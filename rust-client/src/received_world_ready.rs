@@ -14,16 +14,16 @@ pub(crate) fn can_simulate(
     if !initial_world {
         return false;
     }
-    let mut id = root.to_owned();
+    let mut id = root;
     // Bounded ancestry also rejects malformed parent cycles.
     for _ in 0..128 {
-        if view.class_name(&id) == Some("Workspace") {
-            return view.get_property(&id, "StreamingEnabled") == Some(Value::Bool(false));
+        if view.class_name(id) == Some("Workspace") {
+            return view.get_property(id, "StreamingEnabled") == Some(Value::Bool(false));
         }
-        let Some(parent) = view.parent(&id) else {
+        let Some(parent) = view.parent(id) else {
             return false;
         };
-        id = parent.to_string();
+        id = parent;
     }
     false
 }

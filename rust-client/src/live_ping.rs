@@ -56,15 +56,18 @@ impl SessionPingTelemetry {
             self.extended_family_seen = true;
         }
     }
-    fn missing_providers(&self) -> Vec<&'static str> {
-        let mut missing = Vec::with_capacity(2);
-        if !self.supported_profile || self.extended_family_seen {
-            missing.push("replication_statistics");
+    fn missing_providers(&self) -> &'static [&'static str] {
+        let stats_missing = !self.supported_profile || self.extended_family_seen;
+        let integrity_missing = self.integrity.wire_status().is_err();
+        match (stats_missing, integrity_missing) {
+            (false, false) => &[],
+            (true, false) => &["replication_statistics"],
+            (false, true) => &["complete_session_integrity_inventory"],
+            (true, true) => &[
+                "replication_statistics",
+                "complete_session_integrity_inventory",
+            ],
         }
-        if self.integrity.wire_evidence().is_err() {
-            missing.push("complete_session_integrity_inventory");
-        }
-        missing
     }
     pub(crate) fn report(&self) -> Value {
         json!({
@@ -108,6 +111,14 @@ pub(crate) struct PingWriter {
     unreliable_announced: bool,
     unreliable_sequence: u64,
 }
+
+struct PreparedPayload(crate::ping_responder::PreparedPing);
+impl AsRef<[u8]> for PreparedPayload {
+    fn as_ref(&self) -> &[u8] {
+        self.0.payload()
+    }
+}
+
 impl PingWriter {
     pub(crate) async fn send_unreliable(
         &mut self,
@@ -143,40 +154,43 @@ impl PingWriter {
             let Some(route) = responder.front_route() else {
                 break;
             };
-            let mut prepared = None;
+            let mut token = None;
             let mut prepare_error = None;
-            let mut prepare = || match responder.prepare(telemetry) {
-                Ok(Some(value)) => {
-                    let bytes = value.payload().to_vec();
-                    prepared = Some(value);
-                    Some(bytes)
-                }
-                Ok(None) => None,
-                Err(error) => {
-                    prepare_error = Some(error);
-                    None
-                }
-            };
             let written = match route {
                 DeliveryRoute::Reliable => {
+                    let mut prepare = || match responder.prepare(telemetry) {
+                        Ok(Some(value)) => {
+                            token = Some(value.token());
+                            Some(PreparedPayload(value))
+                        }
+                        Ok(None) => None,
+                        Err(error) => {
+                            prepare_error = Some(error);
+                            None
+                        }
+                    };
                     sender
                         .send_generated(PING_APPLICATION, PING_CHANNEL, &mut prepare)
                         .await
                 }
-                DeliveryRoute::Unreliable => {
-                    if let Some(bytes) = prepare() {
-                        self.send_unreliable(sender, connection, &bytes)
+                DeliveryRoute::Unreliable => match responder.prepare(telemetry) {
+                    Ok(Some(value)) => {
+                        token = Some(value.token());
+                        self.send_unreliable(sender, connection, value.payload())
                             .await
                             .map(|_| true)
                             .map_err(|_| TransportError::DatagramFailure)
-                    } else {
+                    }
+                    Ok(None) => Ok(false),
+                    Err(error) => {
+                        prepare_error = Some(error);
                         Ok(false)
                     }
-                }
+                },
             };
-            if let Some(prepared) = prepared {
+            if let Some(token) = token {
                 responder
-                    .commit(prepared.token(), matches!(written, Ok(true)))
+                    .commit(token, matches!(written, Ok(true)))
                     .map_err(|_| "ping-send-accounting-invalid")?;
             }
             written.map_err(|_| "ping-reply-send-failed")?;
@@ -316,5 +330,34 @@ mod tests {
 
     fn expected_u32_bytes(value: u32) -> [u8; 4] {
         value.to_le_bytes()
+    }
+
+    #[test]
+    fn missing_providers_reports_all_four_states_without_fabricated_readiness() {
+        let clock = PingClock::new(Instant::now());
+        let ok = SessionPingTelemetry::new(clock, 0x10_0000, SessionIntegrity::new());
+        assert_eq!(ok.missing_providers(), &[] as &[&str]);
+        assert_eq!(ok.report()["wire_telemetry_ready"], true);
+
+        let bad_profile = SessionPingTelemetry::new(clock, 2, SessionIntegrity::new());
+        assert_eq!(bad_profile.missing_providers(), &["replication_statistics"]);
+        assert_eq!(bad_profile.report()["wire_telemetry_ready"], false);
+
+        let poisoned = SessionIntegrity::new();
+        poisoned.observe_vm_response("root", &Value::Null);
+        let bad_integrity = SessionPingTelemetry::new(clock, 0x10_0000, poisoned.clone());
+        assert_eq!(
+            bad_integrity.missing_providers(),
+            &["complete_session_integrity_inventory"]
+        );
+
+        let both_bad = SessionPingTelemetry::new(clock, 2, poisoned);
+        assert_eq!(
+            both_bad.missing_providers(),
+            &[
+                "replication_statistics",
+                "complete_session_integrity_inventory"
+            ]
+        );
     }
 }

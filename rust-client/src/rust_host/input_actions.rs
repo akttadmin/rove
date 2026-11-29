@@ -241,7 +241,7 @@ fn binding_fire(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::
     fire(lua, ctx, &action, args)
 }
 
-pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+pub fn install(_lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     let _ = MAX_STATE_PUSHES;
     for (name, func) in [
         ("GetState", get_state as world::Method),
@@ -290,7 +290,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
             if !world::is_a(ctx, id, "InputAction") {
                 return Ok(None);
             }
-            let kind = match key {
+            let _kind = match key {
                 "BoolState" => 0,
                 "Direction1DState" => 1,
                 "Direction2DState" => 2,

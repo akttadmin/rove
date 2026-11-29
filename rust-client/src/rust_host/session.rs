@@ -30,6 +30,50 @@ fn split_pump_budget(total: Duration, has_actor_vm: bool) -> (Duration, Duration
 }
 
 /// Count the actual JSON encoding without allocating a second command buffer.
+/// Serialized bytes of `mutations` a single reply may carry.
+const MAX_REPLY_MUTATION_BYTES: usize = 2 * 1024 * 1024;
+
+/// Keep the longest prefix of `effects["mutations"]` that fits the reply
+/// budget, expanding compact local create rows to their full public form one
+/// at a time. Returns how many records were dropped.
+fn cap_mutation_records(effects: &mut serde_json::Map<String, Json>) -> usize {
+    let Some(Json::Array(records)) = effects.get_mut("mutations") else {
+        return 0;
+    };
+    let mut used = 0usize;
+    let mut keep = records.len();
+    for (index, record) in records.iter_mut().enumerate() {
+        super::world::expand_create_row(record);
+        let mut counter = ByteCounter(0);
+        if serde_json::to_writer(&mut counter, record).is_err() {
+            keep = index;
+            break;
+        }
+        used = used.saturating_add(counter.0 + 1);
+        if used > MAX_REPLY_MUTATION_BYTES {
+            keep = index;
+            break;
+        }
+    }
+    let dropped = records.len() - keep;
+    records.truncate(keep);
+    if dropped > 0 {
+        records.shrink_to_fit();
+    }
+    dropped
+}
+
+struct ByteCounter(usize);
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(bytes.len());
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 pub(super) fn json_fits(value: &Json, limit: usize) -> bool {
     struct Counter { used: usize, limit: usize }
     impl std::io::Write for Counter {
@@ -67,6 +111,22 @@ impl Response {
 impl Session {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn fps_cap_handle(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicU64>> {
+        self.vm
+            .as_ref()
+            .and_then(|vm| super::frame_phases::fps_cap_handle(&vm.lua))
+    }
+
+    pub(crate) fn with_host_world<R>(
+        &mut self,
+        f: impl FnOnce(&Lua, &world::WorldRef) -> Result<R, String>,
+    ) -> Result<Option<R>, String> {
+        let Some(vm) = self.vm.as_mut() else {
+            return Ok(None);
+        };
+        f(&vm.lua, &vm.world).map(Some)
     }
 
     pub fn request(&mut self, input: &[u8]) -> Result<Vec<u8>, String> {
@@ -179,7 +239,10 @@ impl Drop for Vm {
             for node in w.nodes.materialized_values() {
                 counts[0] += 1;
                 counts[1] += usize::from(node.data.is_some());
-                for (i, map) in [&node.properties, &node.local_overrides, &node.attributes].into_iter().enumerate() {
+                let properties = node.properties.to_map();
+                let overrides = node.local_overrides.to_map();
+                let attributes = node.attributes.to_map();
+                for (i, map) in [&properties, &overrides, &attributes].into_iter().enumerate() {
                     counts[i + 2] += map.len();
                     bytes[i] += serde_json::to_vec(map).map_or(0, |v| v.len());
                 }
@@ -421,6 +484,10 @@ impl Vm {
                 .map_err(|e| e.to_string())?;
                 if let Some(capabilities) = delta.get("input_capabilities") {
                     input::update_capabilities(&self.lua, capabilities)
+                        .map_err(|e| e.to_string())?;
+                }
+                if let Some(events) = delta.get("input_events") {
+                    input::action(&self.lua, &self.world, events)
                         .map_err(|e| e.to_string())?;
                 }
                 if let Some(poses) = delta.get("engine_poses") {
@@ -767,7 +834,13 @@ impl Vm {
         let actor_memory = super::actors::memory_used(&self.lua);
         super::movement::flush_move_to_target(&self.lua, &self.world).map_err(|e| e.to_string())?;
         super::movement::discard_invalid_owned_part_intents(&self.lua,&self.world).map_err(|e|e.to_string())?;
-        let effects = std::mem::take(&mut self.world.borrow_mut().effects);
+        let mut effects = std::mem::take(&mut self.world.borrow_mut().effects);
+        // Local mutation records exist for external observers only; nothing in
+        // the host replays them from a reply. A script that builds thousands of
+        // local instances in one step must not fail the whole reply with
+        // "persistent response exceeds 8 MiB", so keep a bounded prefix and
+        // report how many records were left out.
+        let mutations_truncated = cap_mutation_records(&mut effects);
         // Host I/O and Actor completion can enqueue root work after step().
         // Count the current queues rather than the earlier step report.
         let queues = scheduler::snapshot(&self.scheduler);
@@ -809,6 +882,9 @@ impl Vm {
             response[key] = json!([]);
         }
         response.as_object_mut().unwrap().extend(effects);
+        if mutations_truncated > 0 {
+            response["mutations_truncated"] = json!(mutations_truncated);
+        }
         response["remote_client_replies"] = json!(client_replies);
         for key in ["remote_server_calls", "remote_server_events"] {
             if let Some(rows) = actor_io[key].as_array() {
@@ -836,6 +912,7 @@ impl Vm {
     }
 }
 
+#[allow(dead_code)]
 fn empty_snapshot(job_id: &str) -> Json {
     json!({"version":1,"sequence":0,"game":"game","services":{"RunService":"run","Workspace":"workspace"},"nodes":[
         {"id":"game","class_name":"DataModel","name":"game","parent":null,"properties":{"JobId":job_id}},

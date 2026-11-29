@@ -32,7 +32,11 @@ use std::{
     path::PathBuf,
 };
 
-const HELP: &str = "rove terminal — live RAM, game search, and Luau\n\n  terminal/run.sh [--credential-file FILE] [--place-id ID]\n  terminal/run.sh --offline\n\n  --seconds 1..3600       session duration (default: 3600)\n  --lua-memory-mib 8..512 Luau allocator cap (default: 32)\n  --no-physics           disable own-character physics\n  --lightweight          omit visual/audio asset properties\n  --search NAME          print public Roblox search results\n  --images MODE          auto (default), blocks, off; kitty/iterm2/sixel override\n\n  Ctrl+K actions · F2 search · Alt+1/2/3 views · Ctrl+T theme · Ctrl+Q quit\n  Enter runs Luau · Alt+Enter adds a line · :run PATH loads a script\n\nWhole-client RAM uses a 128 MB soft budget, growing by 10 MB with a 10 MB buffer.\nThis includes the dashboard and is separate from the Luau script cap.\n\nSet ROVE_COOKIE_FILE or pass --credential-file. Cookies are never typed in the UI.";
+const MAX_SESSION_SECONDS: u64 = 30 * 24 * 60 * 60;
+#[cfg(feature = "embedded-worker")]
+const _: () = assert!(MAX_SESSION_SECONDS == headless_luau::live_session::MAX_SESSION_SECONDS);
+
+const HELP: &str = "rove terminal — live RAM, game search, and Luau\n\n  terminal/run.sh [--credential-file FILE] [--place-id ID]\n  terminal/run.sh --offline\n\n  --seconds 1..2592000    session duration (default: 3600)\n  --lua-memory-mib 8..512 Luau allocator cap (default: 32)\n  --no-physics           disable own-character physics\n  --lightweight          omit visual/audio asset properties\n  --job-id UUID          join this public server of the place\n  --private-link URL     join a private server share link\n  --search NAME          print public Roblox search results\n  --images MODE          auto (default), blocks, off; kitty/iterm2/sixel override\n\n  Ctrl+K actions · F2 search · Alt+1/2/3 views · Ctrl+T theme · Ctrl+Q quit\n  Enter runs Luau · Alt+Enter adds a line · :run PATH loads a script\n\nWhole-client RAM uses a 128 MB soft budget, growing by 10 MB with a 10 MB buffer.\nThis includes the dashboard and is separate from the Luau script cap.\n\nSet ROVE_COOKIE_FILE or pass --credential-file. Cookies are never typed in the UI.";
 
 fn main() {
     if let Err(error) = run() {
@@ -77,8 +81,8 @@ fn run() -> Result<(), String> {
                     .ok_or("Missing duration")?
                     .parse()
                     .ok()
-                    .filter(|v| (1..=3600).contains(v))
-                    .ok_or("Duration must be 1..3600 seconds")?
+                    .filter(|v| (1..=MAX_SESSION_SECONDS).contains(v))
+                    .ok_or("Duration must be 1..2592000 seconds (30 days)")?
             }
             "--lua-memory-mib" => {
                 options.memory_mib = args
@@ -90,6 +94,14 @@ fn run() -> Result<(), String> {
                     .ok_or("Luau memory limit must be 8..512 MiB")?
             }
             "--search" => query = Some(args.next().ok_or("Missing search query")?),
+            "--job-id" => {
+                options.job_id = Some(args.next().ok_or("Missing server (job) id")?)
+            }
+            "--private-link" => {
+                target = Some(Target::PrivateLink(
+                    args.next().ok_or("Missing private server link")?,
+                ))
+            }
             _ => return Err(format!("Unknown option {arg}. Use --help.")),
         }
     }

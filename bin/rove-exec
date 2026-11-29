@@ -6,13 +6,28 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN="$ROOT/rust-client/target-arm/release/rove"
 [[ -x "$BIN" ]] || BIN="$ROOT/rust-client/target/release/rove"
+[[ -x "$BIN" ]] || BIN="$ROOT/target/release/rove"
 if [[ $# -lt 2 ]]; then
   echo "usage: $(basename "$0") <place-id> <script.luau> [seconds] [flags]" >&2
   exit 2
 fi
 PLACE="$1"; SCRIPT="$2"; SECS="${3:-20}"; shift 3 2>/dev/null || shift $#
+PHYSICS_FLAG="--physics"
+SEEN_PHYSICS=0
+SEEN_NO_PHYSICS=0
 FLAGS=()
-for arg in "$@"; do [[ "$arg" == "--lightweight" ]] || FLAGS+=("$arg"); done
+for arg in "$@"; do
+  case "$arg" in
+    --lightweight) ;;
+    --physics) SEEN_PHYSICS=1 ;;
+    --no-physics) SEEN_NO_PHYSICS=1; PHYSICS_FLAG="--no-physics" ;;
+    *) FLAGS+=("$arg") ;;
+  esac
+done
+if [[ "$SEEN_PHYSICS" -eq 1 && "$SEEN_NO_PHYSICS" -eq 1 ]]; then
+  FLAGS=("--physics" "--no-physics" ${FLAGS[@]+"${FLAGS[@]}"})
+  PHYSICS_FLAG=""
+fi
 [[ -x "$BIN" ]] || { echo "build first: path/to/cargo build --release --target-dir rust-client/target-arm --manifest-path rust-client/Cargo.toml --bin rove" >&2; exit 1; }
 export ROVE_TOLERATE_UNKNOWN_SETS=1
-exec "$BIN" join --place-id "$PLACE" --script "$SCRIPT" --session-seconds "$SECS" --lightweight ${FLAGS[@]+"${FLAGS[@]}"}
+exec "$BIN" join --place-id "$PLACE" --script "$SCRIPT" --session-seconds "$SECS" --lightweight ${PHYSICS_FLAG:+"$PHYSICS_FLAG"} ${FLAGS[@]+"${FLAGS[@]}"}

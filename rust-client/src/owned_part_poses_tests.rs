@@ -409,3 +409,79 @@ fn submitted_contact_forgets_unavailable_touch_state_without_inventing_end() {
     assert!(sender.advance(&store.view(),&parents(),9,true,2.).contacts.is_empty());
     assert_eq!(sender.report()["local_dynamics"]["active_contacts"],0);
 }
+
+#[test]
+fn idle_ticks_skip_topology_scan_share_world_arcs_and_reclaim_burst_capacity() {
+    let mut store = world();
+    let mut actions = Vec::new();
+    for i in 0..200 {
+        actions.push(json!({"kind":"create","sequence":20 + i * 2,"node":{
+            "id":format!("2:{i}"),"class_name":"Part","parent":"workspace","received_creation_complete":true,"properties":{}}}));
+        actions.push(json!({"kind":"create","sequence":21 + i * 2,"node":{
+            "id":format!("3:{i}"),"class_name":"Weld","parent":"workspace",
+            "properties":{"Part0":{"$ref":format!("2:{i}")},"Part1":{"$ref":format!("2:{}", (i + 1) % 200)}}}}));
+    }
+    store
+        .apply_delta(&json!({"version":1,"delta":true,"sequence":500,"actions":actions}))
+        .unwrap();
+    let view = store.view();
+    let parents = parents();
+    let mut sender = OwnedPartPoses::default();
+
+    // Idle ticks with no authored/active owned parts must not scan or allocate topology sets.
+    for tick in 0..5 {
+        assert!(sender
+            .advance(&view, &parents, 9, true, 1.0 + tick as f64 * 0.02)
+            .parts
+            .is_empty());
+    }
+    assert_eq!(sender.topology.borrow().connected.capacity(), 0);
+    assert_eq!(sender.topology.borrow().characters.capacity(), 0);
+
+    // Authoring an owned part lazily builds topology and shares WorldView Arc<str> IDs.
+    let mut cmd = intent();
+    cmd["received_sequence"] = json!(500);
+    sender.observe(&[cmd]);
+    let frames = sender.prepare(&view, &parents, 9, true);
+    assert_eq!(frames.len(), 1);
+    {
+        let topology = sender.topology.borrow();
+        assert!(topology.ready);
+        assert_eq!(topology.connected.len(), 200);
+        let char_arc = view.read_only_node("character").unwrap().shared_id();
+        let saved_char = topology.characters.iter().next().unwrap();
+        assert!(Arc::ptr_eq(saved_char, &char_arc));
+        let welded_arc = view.read_only_node("2:0").unwrap().shared_id();
+        let saved_welded = topology.connected.get("2:0").unwrap();
+        assert!(Arc::ptr_eq(saved_welded, &welded_arc));
+    }
+    let peak_capacity = sender.topology.borrow().connected.capacity();
+    assert!(peak_capacity >= 200);
+
+    // Stream-out of 199 welded assemblies shrinks connected capacity on the next active check.
+    let removals: Vec<Value> = (1..200)
+        .flat_map(|i| {
+            [
+                json!({"kind":"remove","sequence":600 + i * 2,"id":format!("3:{i}")}),
+                json!({"kind":"remove","sequence":601 + i * 2,"id":format!("2:{i}")}),
+            ]
+        })
+        .chain([json!({"kind":"remove","sequence":1000,"id":"3:0"})])
+        .collect();
+    store
+        .apply_delta(&json!({"version":1,"delta":true,"sequence":1001,"actions":removals}))
+        .unwrap();
+    sender.topology.get_mut().ready = false;
+    let mut cmd2 = intent();
+    cmd2["received_sequence"] = json!(1001);
+    sender.observe(&[cmd2]);
+    assert_eq!(sender.prepare(&store.view(), &parents, 9, true).len(), 1);
+    assert!(sender.topology.borrow().connected.capacity() < peak_capacity / 2);
+
+    // Sustained idle ticks reclaim topology capacity down to zero.
+    for tick in 0..70 {
+        sender.advance(&store.view(), &parents, 9, true, 10.0 + tick as f64 * 0.02);
+    }
+    assert_eq!(sender.topology.borrow().connected.capacity(), 0);
+    assert_eq!(sender.topology.borrow().characters.capacity(), 0);
+}

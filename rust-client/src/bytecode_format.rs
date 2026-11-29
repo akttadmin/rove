@@ -4,7 +4,9 @@
 use serde_json::{json, Value};
 use std::{fmt, sync::OnceLock};
 
-const MAX_BYTES: usize = 128 * 1024;
+/// Largest script bytecode accepted. Big ModuleScripts (data tables, UI
+/// frameworks) exceed the old 128 KiB cap; the VM itself has no such limit.
+pub const MAX_BYTES: usize = 8 * 1024 * 1024;
 const MAX_ITEMS: usize = 1_000_000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FormatError(&'static str);
@@ -115,12 +117,12 @@ fn parse(data: &[u8]) -> Result<Module> {
         at: 0,
         end: data.len(),
     };
+    // Same versions as the pinned VM loader (`luau_load`); 100 is the
+    // experimental classes format, which the decoder does not model.
     let version = r.byte()?;
-    let types = r.byte()?;
-    require(
-        matches!(version, 6 | 9 | 13 | 14) && (1..=3).contains(&types),
-        "unsupported-bytecode-version",
-    )?;
+    require((3..=14).contains(&version), "unsupported-bytecode-version")?;
+    let types = if version >= 4 { r.byte()? } else { 0 };
+    require(version < 4 || (1..=3).contains(&types), "unsupported-bytecode-version")?;
     let strings = r.count(1)?;
     for _ in 0..strings {
         let length = r.index()?;
@@ -155,16 +157,15 @@ fn parse(data: &[u8]) -> Result<Module> {
             end,
         };
         let stack = s.byte()?;
-        let parameters = s.byte()?;
+        let _parameters = s.byte()?;
         let upvalues = s.byte()?;
-        s.flag()?;
-        let flags = s.byte()?;
-        require(
-            parameters <= stack && upvalues <= 200,
-            "invalid-register-counts",
-        )?;
-        let type_length = s.index()?;
-        s.take(type_length)?;
+        let _vararg = s.byte()?;
+        let mut flags = 0;
+        if version >= 4 {
+            flags = s.byte()?;
+            let type_length = s.index()?;
+            s.take(type_length)?;
+        }
         let words = s.count(4)?;
         require(words > 0, "empty-instruction-array")?;
         let code_offset = s.at;
@@ -192,12 +193,14 @@ fn parse(data: &[u8]) -> Result<Module> {
                     s.take(4)?;
                 }
                 5 | 8 => {
-                    require(tag != 8 || version >= 7, "unsupported-table-constant")?;
+                    // Keys must be earlier constants (a later one is still nil
+                    // and the loader cannot use it as a key). Values may refer
+                    // forward: the loader fills those in as nil.
                     for _ in 0..s.count(if tag == 5 { 1 } else { 5 })? {
                         let key = s.index()?;
                         let value = if tag == 8 { s.word()? as i32 } else { -1 };
                         require(
-                            key < index && value >= -1 && (value < 0 || (value as usize) < index),
+                            key < index && (value < 0 || (value as usize) < constant_count),
                             "table-constant-reference-out-of-range",
                         )?;
                     }
@@ -207,12 +210,10 @@ fn parse(data: &[u8]) -> Result<Module> {
                     require(child < pid, "closure-prototype-unavailable")?;
                 }
                 7 | 11 => {
-                    require(tag != 11 || version >= 13, "unsupported-vector-constant")?;
                     s.take(if tag == 7 { 16 } else { 32 })?;
                 }
                 9 => {
-                    require(version >= 8, "unsupported-integer-constant")?;
-                    let negative = s.flag()?;
+                    let negative = s.byte()? != 0;
                     let magnitude = s.var(64)?;
                     require(
                         magnitude <= i64::MAX as u64 + u64::from(negative),
@@ -231,37 +232,30 @@ fn parse(data: &[u8]) -> Result<Module> {
         }
         s.index()?;
         s.string_ref(strings, true)?;
-        if s.flag()? {
+        // Line and debug info are read exactly as the loader reads them and
+        // are otherwise not validated: they never affect opcode decoding.
+        if s.byte()? != 0 {
             let gap = s.byte()?;
             require(gap <= 31, "invalid-line-interval")?;
             s.take(words)?;
             s.take((((words - 1) >> gap) + 1) * 4)?;
         }
-        if s.flag()? {
+        if s.byte()? != 0 {
             for _ in 0..s.count(4)? {
                 s.string_ref(strings, false)?;
-                let first = s.index()?;
-                let last = s.index()?;
-                let register = s.byte()?;
-                require(
-                    first <= last && last <= words && register < stack,
-                    "invalid-debug-local",
-                )?;
+                s.index()?;
+                s.index()?;
+                s.byte()?;
             }
-            let names = s.count(1)?;
-            require(names == upvalues as usize, "upvalue-name-count-mismatch")?;
-            for _ in 0..names {
+            for _ in 0..s.count(1)? {
                 s.string_ref(strings, false)?;
             }
         }
         if version >= 11 {
             for _ in 0..s.count(2)? {
                 let kind = s.byte()?;
-                let value = s.index()?;
-                require(
-                    (kind == 0 && value < words) || (kind == 1 && value < constants.len()),
-                    "invalid-feedback-entry",
-                )?;
+                require(kind <= 1, "invalid-feedback-entry")?;
+                s.index()?;
             }
         }
         if version >= 12 && flags & 8 != 0 {
@@ -543,8 +537,13 @@ pub struct Normalized {
     pub bytes: Vec<u8>,
     pub metadata: Value,
 }
+/// Decodes Roblox's opcode encoding (each opcode multiplied by 227).
+pub const ROBLOX_DECODE_MULTIPLIER: u8 = 203;
+
 /// An explicit multiplier is useful for owned format fixtures. Auto mode
-/// accepts standard opcodes first, otherwise demands exactly one valid odd map.
+/// accepts standard opcodes first, then Roblox's encoding, otherwise demands
+/// exactly one valid odd map. Small programs can decode validly under several
+/// maps, so the known encoding is tried before the uniqueness search.
 pub fn normalize(data: &[u8], requested: Option<u8>) -> Result<Normalized> {
     let module = parse(data)?;
     let (multiplier, patches) = if let Some(multiplier) = requested {
@@ -552,6 +551,8 @@ pub fn normalize(data: &[u8], requested: Option<u8>) -> Result<Normalized> {
         (multiplier, decode(&module, multiplier)?)
     } else if let Ok(patches) = decode(&module, 1) {
         (1, patches)
+    } else if let Ok(patches) = decode(&module, ROBLOX_DECODE_MULTIPLIER) {
+        (ROBLOX_DECODE_MULTIPLIER, patches)
     } else {
         let mut candidate = None;
         for multiplier in (3..=255).step_by(2) {
@@ -626,10 +627,11 @@ mod tests {
         for size in 0..TINY.len() {
             assert!(normalize(&TINY[..size], Some(1)).is_err(), "cut {size}");
         }
-        for version in [0, 5, 7, 8, 10, 11, 12, 15] {
+        // Versions the pinned VM loader refuses (it accepts 3..=14).
+        for version in [0, 1, 2, 15, 16, 100, 255] {
             let mut bad = TINY.to_vec();
             bad[0] = version;
-            assert!(normalize(&bad, None).is_err());
+            assert!(normalize(&bad, None).is_err(), "version {version}");
         }
         let module = parse(TINY).unwrap();
         let first = module.prototypes[0].code_offset;
@@ -669,6 +671,133 @@ mod tests {
         assert!(decode(&module(vec![op("CAPTURE"), op("RETURN")]), 1).is_err());
         assert!(decode(&module(vec![op("GETGLOBAL")]), 1).is_err());
     }
+    /// Every program the pinned compiler produces must normalize back to its
+    /// exact bytes, both plain and with Roblox's opcode encoding (x227).
+    #[cfg(feature = "rust-host")]
+    #[test]
+    fn every_compiler_output_round_trips_plain_and_encoded() {
+        use mlua::chunk::Compiler;
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf();
+        let mut sources: Vec<(String, String)> = Vec::new();
+        let mut stack = vec![
+            root.join("vendor/roblox-player-scripts-745"),
+            root.join("examples"),
+            root.join("tests"),
+        ];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().is_some_and(|e| e == "lua" || e == "luau") {
+                    if let Ok(text) = std::fs::read_to_string(&path) {
+                        sources.push((path.display().to_string(), text));
+                    }
+                }
+            }
+        }
+        // Generated stress programs for encodings real scripts can hit.
+        let many_strings: String = (0..70_000).map(|i| format!("t.k{i} = 's{i}'\n")).collect();
+        sources.push(("many-constants".into(), format!("local t = {{}}\n{many_strings}return t")));
+        let long_jump: String = (0..12_000).map(|i| format!("  x = x + {i}\n")).collect();
+        sources.push(("long-jump".into(), format!("local x = 0\nif x == 0 then\n{long_jump}end\nwhile x < 10 do\n{long_jump}end\nreturn x")));
+        sources.push(("closures".into(), r#"
+            local a, b, c = 1, 2, 3
+            local function f(...) local d = select('#', ...)
+                return function() a += 1; return a + b + c + d end, function() return f end end
+            for i = 1, 3 do local j = i; task = function() return i + j end end
+            return f(1, 2, 3)"#.into()));
+        sources.push(("features".into(), r#"
+            local v = Vector3.new(1, 2, 3)
+            local t = {x = 1, y = 2, z = "s", [1] = true}
+            local s = `a{v}b{t.x}c`
+            local m = math.max(1, 2, 3) + math.floor(2.5) + bit32.band(7, 3) + #s + 7 // 2
+            for k, x in t do m += if type(x) == "number" then x else 0 end
+            for i, x in ipairs({1, 2}) do m -= x end
+            for k, x in pairs(t) do end
+            local ok = pcall(function() error("x") end)
+            local function typed(a: number, b: Vector3): number return a end
+            local y = 2^0.5 - 1/3 % 2
+            return m, ok, typed(1, v), y, t.x == nil, t.y ~= 2, s == "a"
+        "#.into()));
+        let options = [(0u8, 0u8, 0u8, 0u8), (1, 1, 0, 0), (2, 0, 0, 0), (2, 2, 1, 0), (1, 2, 1, 2), (2, 1, 0, 1)];
+        let mut checked = 0;
+        let mut failures = std::collections::BTreeMap::<String, Vec<String>>::new();
+        for (name, text) in &sources {
+            for (optimize, debug, types, coverage) in options {
+                let compiler = Compiler::new()
+                    .set_optimization_level(optimize)
+                    .set_debug_level(debug)
+                    .set_type_info_level(types)
+                    .set_coverage_level(coverage)
+                    .set_vector_ctor("Vector3.new")
+                    .set_vector_type("Vector3")
+                    .set_userdata_types(["Instance", "CFrame", "Vector3"]);
+                let Ok(plain) = compiler.compile(text) else { continue };
+                if plain.first() == Some(&0) {
+                    continue; // a compile error message, not bytecode
+                }
+                let mut record = |stage: &str, error: String| {
+                    failures.entry(format!("{stage}: {error}")).or_default().push(format!("{name} O{optimize}g{debug}t{types}c{coverage} ({} B)", plain.len()));
+                };
+                checked += 1;
+                match normalize(&plain, None) {
+                    Ok(n) if n.bytes == plain => {}
+                    Ok(_) => record("plain", "bytes-changed".into()),
+                    Err(e) => record("plain", e.to_string()),
+                }
+                let Ok(module) = parse(&plain) else { continue };
+                let Ok(patches) = decode(&module, 1) else { continue };
+                let mut encoded = plain.clone();
+                for (at, op) in patches {
+                    encoded[at] = op.wrapping_mul(227);
+                }
+                for requested in [None, Some(203)] {
+                    match normalize(&encoded, requested) {
+                        Ok(n) if n.bytes == plain => {}
+                        Ok(_) => record(if requested.is_some() { "x203" } else { "auto" }, "bytes-changed".into()),
+                        Err(e) => record(if requested.is_some() { "x203" } else { "auto" }, e.to_string()),
+                    }
+                }
+            }
+        }
+        for (error, cases) in &failures {
+            eprintln!("{error}: {} cases, e.g. {:?}", cases.len(), &cases[..cases.len().min(3)]);
+        }
+        eprintln!("checked {checked} programs from {} sources", sources.len());
+        assert!(checked > 200, "corpus too small: {checked}");
+        assert!(failures.is_empty(), "{} failure kinds", failures.len());
+    }
+
+    /// Versions 6..=10 share one layout (7 and 8 only add constant kinds, 9
+    /// and 10 only opcodes that real scripts here do not use), so the pinned
+    /// Roblox v6 scripts restamped as each of them must normalize unchanged,
+    /// plain and Roblox-encoded. These versions used to be rejected outright.
+    #[test]
+    fn every_loader_version_with_the_v6_layout_normalizes() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("vendor/roblox-player-scripts-745");
+        let manifest: Value =
+            serde_json::from_slice(&std::fs::read(root.join("bytecode-v6-manifest.json")).unwrap())
+                .unwrap();
+        for entry in manifest["files"].as_array().unwrap() {
+            let original = std::fs::read(root.join(entry["bytecode_path"].as_str().unwrap())).unwrap();
+            for version in [6u8, 7, 8, 9, 10] {
+                let mut plain = original.clone();
+                plain[0] = version;
+                assert_eq!(normalize(&plain, None).unwrap().bytes, plain, "v{version}");
+                let module = parse(&plain).unwrap();
+                let mut encoded = plain.clone();
+                for (at, op) in decode(&module, 1).unwrap() {
+                    encoded[at] = op.wrapping_mul(227);
+                }
+                assert_eq!(normalize(&encoded, None).unwrap().bytes, plain, "v{version} encoded");
+            }
+        }
+    }
+
     #[test]
     fn varint_overflow_is_rejected() {
         for (bits, data) in [(32, vec![255; 5]), (64, vec![255; 10])] {

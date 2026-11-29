@@ -104,7 +104,7 @@ pub(crate) fn refresh(lua: &Lua) -> mlua::Result<()> {
 }
 /// Ordered Mass notifications already cover these parts. An equal direct input
 /// must not hide an external material change in the same committed batch.
-pub(crate) fn synchronize(
+pub(in crate::rust_host) fn synchronize(
     lua: &Lua,
     ctx: &WorldRef,
     planned: &crate::rust_host::property_events::Receipt<'_>,

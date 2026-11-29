@@ -36,6 +36,7 @@ pub mod lifecycle;
 pub mod misc_values;
 pub mod movement;
 pub mod numeric;
+pub mod pathfinding;
 pub mod playback;
 pub(crate) mod player_lifecycle;
 pub(crate) mod program_context;
@@ -63,6 +64,8 @@ pub mod standalone;
 pub mod temporal;
 pub mod value_types;
 pub mod values;
+pub mod property_map;
+pub mod small_map;
 pub mod world;
 pub(crate) mod world_aliases;
 
@@ -74,12 +77,14 @@ pub fn install_bindings(lua: &mlua::Lua, ctx: &world::WorldRef) -> mlua::Result<
     numeric::install(lua)?;
     cframe::install(lua)?;
     closures::install(lua)?;
+    frame_phases::install(lua)?;
     value_types::install(lua)?;
     sequences::install(lua)?;
     temporal::install(lua)?;
     signals::install(lua, ctx)?;
     idle::install(lua, ctx)?;
     world::install(lua, ctx)?;
+    frame_phases::install_world(ctx);
     curves::install(ctx);
     bindables::install(lua, ctx)?;
     misc_values::install(lua, ctx)?;
@@ -94,6 +99,7 @@ pub fn install_bindings(lua: &mlua::Lua, ctx: &world::WorldRef) -> mlua::Result<
     drawing::install(lua, ctx)?;
     playback::install(lua, ctx)?;
     services::install(lua, ctx)?;
+    pathfinding::install(lua, ctx)?;
     service_requests::install(lua, ctx)?;
     source_helpers::install(lua, ctx)?;
     decompile_binding::install(lua, ctx)?;
@@ -132,6 +138,8 @@ mod host_tests;
 mod instance_helpers_tests;
 #[cfg(test)]
 mod numeric_tests;
+#[cfg(test)]
+mod pathfinding_tests;
 #[cfg(test)]
 mod services_tests;
 #[cfg(test)]

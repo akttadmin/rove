@@ -38,6 +38,7 @@ fn provider(lua: &Lua, world: &WorldRef) -> mlua::Result<Value> {
 
 #[test]
 fn register_list_validate_and_unregister() -> mlua::Result<()> {
+    let _guard = crate::asset_crypto::test_lock();
     let (lua, world) = setup()?;
     lua.globals().set("cp", provider(&lua, &world)?)?;
 
@@ -70,12 +71,14 @@ fn register_list_validate_and_unregister() -> mlua::Result<()> {
     .exec()?;
     assert!(crate::asset_crypto::key_for(707).is_none());
     assert!(crate::asset_crypto::key_for(909).is_none());
+    crate::asset_crypto::reset();
     Ok(())
 }
 
 #[test]
 fn registered_asset_bytes_are_decrypted_and_failures_reported() -> mlua::Result<()> {
     use aes_gcm::aead::{Aead, KeyInit};
+    let _guard = crate::asset_crypto::test_lock();
     let (_lua, _world) = setup()?;
     let key = vec![3u8; 32];
     let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
@@ -97,5 +100,6 @@ fn registered_asset_bytes_are_decrypted_and_failures_reported() -> mlua::Result<
     assert!(crate::asset_crypto::decrypt_asset(66, bad).is_err());
     crate::asset_crypto::record_failure(66, "asset_decrypt_tag_mismatch");
     assert!(crate::asset_crypto::failures().contains(&(66, "asset_decrypt_tag_mismatch")));
+    crate::asset_crypto::reset();
     Ok(())
 }

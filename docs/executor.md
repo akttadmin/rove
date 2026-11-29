@@ -16,9 +16,10 @@ Headless Roblox executor built on rove's Rust client + the official Luau VM.
 
 Notes:
 - scripts run in the client VM; `game`, services, instances, remotes, signals,
-  scheduler and physics reads are available
+  scheduler and live/local physics are available
+- `./bin/rove-exec` enables `--physics` by default (pass `--no-physics` to opt out);
+  `rove auth` verifies the cookie and `rove join` accepts `--physics` / `--no-physics`
 - server-side anti-cheat that rejects non-standard clients can still block joins
-- `rove auth` verifies the cookie; `rove join --physics` enables own-character movement
 
 ## Session results (Nov 21, 2026)
 
@@ -190,29 +191,131 @@ toolchain, cmake and the SDK sysroot:
 
 The pinned Tovek decompiler binary is checked in, so `decompile()` works.
 
-## memory work (follow-up)
+## memory work (Waves 1–5)
 
 Live peak RSS on Crossroads fell from ~141 MB to ~75-95 MB with the same
-behaviour, and steady state sits at 20-30 MB. What changed, in order of
-payoff:
+behaviour, and steady state sits at 20-30 MB. Completed RAM and per-tick
+allocation architecture across `client-core` and `rust-client`:
 
-- Release builds compile natively for arm64 (see the build note above). This
-  alone accounted for the largest single drop.
-- `property_revisions` is `HashMap<String, u64>` instead of a JSON map: 8 B per
-  property instead of a boxed number plus ~184 B of map overhead.
-- Property storage pages are 16 KiB instead of 64 KiB, so a cold read maps only
-  what it asks for.
-- Far pristine parts are pruned back to their shared record every 250 ms
-  (384-stud radius, 2048-node budget, measured from the character). A wrapper
-  only goes away when every property it holds is byte-identical in the record,
-  its attribute map is known and empty, and it is a plain `Part`; otherwise it
-  stays. `nodes.class_name`/`live_parent` avoid materializing ancestors, so
-  written-position lookups no longer expand the whole chain.
-- `GetAttribute` also reads the shared record and the `$Attribute` holder, and
-  an unknown attribute map answers nil like the engine. Vector2 attributes are
-  exposed as a `Vector3Value` with `z = 0`, which is what Roblox's own
-  GridPosition reader expects.
+- **Native arm64 release builds & 16 KiB cold pages**: compiling natively via
+  `./bin/cargo` avoids Rosetta overhead, `property_revisions` uses compact
+  `u64` entries instead of JSON numbers, and cold property storage uses 16 KiB
+  pages so sparse reads fault in smaller spans.
+- **40-byte `PackedProperties` binary shape codecs (`client-core/src/packed_properties.rs`)**:
+  replicated node properties and `PackedMetadata` replace per-node
+  `serde_json::Value` maps with a 40-byte `PackedProperties` struct combining a
+  16-shard weak-interned `PropertyShape` (`Box<[Arc<str>]>`), 53 lossless binary
+  value tags (`Vector2`/`Vector3`, `Color3`, `UDim`/`UDim2`, `BrickColor`,
+  `Enum`, `$ref`, `CFrame` axis/quaternion/matrix forms, `NumberRange`, `Rect`,
+  `Faces`, `DateTime`, `rbxassetid://` IDs, and common-string indices), an
+  inline 22-byte `TypedBytes` buffer (zero heap allocations on small property
+  sets) with weak-interned `Arc<[u8]>` heap slices for larger sets, and shared
+  overflow payloads.
+- **`Arc<str>` string interning & `Arc<[u8]>` wire key sharing**: `WorldStore`
+  interns `class_name`, `name` (sharing `class_name` directly when
+  `Name == ClassName`), and `parent` (reusing live parent `NodeRecord.id`
+  `Arc<str>`s) in a weak-bucketed `InternPool` with bounded round-robin expiry
+  pruning; `PackedProperties` interns property keys as `Arc<str>`; and
+  `received_store` shares a single `Arc<[u8]>` key across `Space.rows` and
+  `Space.order` with zero-allocation `&[u8]` slice lookups and `< 1/4`
+  shrink-on-delete.
+- **Lazy `&'static str`-backed `Enum` / `EnumItem` VM materialization (`enums.rs`)**:
+  `EnumType` and `EnumItem` borrow `&'static str` metadata directly from the
+  static catalog (`Copy`, zero Rust heap strings) and materialize/cache Luau
+  userdata on demand in per-VM registry tables instead of eagerly allocating all
+  ~660 enum types and ~5,000+ enum items per root VM and Actor VM.
+- **Non-materializing `ProjectedNode` queries**: untouched replicated instances
+  remain compact `NodeEntry` stubs (`OnceCell<Box<Node>>`). Hierarchy and
+  selector walks (`FindFirstChild*`, `FindFirstAncestor*`, `IsDescendantOf`,
+  `QueryDescendants`), `getinstances` / `getnilinstances` / `getscripts`
+  (`instance_cache.rs`), `CollectionService` tag lookups, `PathfindingService`
+  spatial-bucketed obstacle/modifier extraction, `joint_graph` ancestry/endpoint
+  checks, and delta-filtered `material_history` / `assembly_history` read
+  `NodeMap` headers and projected fields without materializing `Node` wrappers.
+  `GetAttribute` likewise reads shared records and `$Attribute` holders without
+  forcing wrapper expansion.
+- **Extended `prune_far` eviction & `NodeData::compact_slot`**: every 250 ms
+  (384-stud XZ radius, 2,048-node budget per pass from the character), pristine
+  far parts (`Part`, `MeshPart`, `WedgePart`, `CornerWedgePart`, `TrussPart`,
+  `UnionOperation`) and pristine far decorative/constraint leaf children
+  (`Decal`, `Texture`, `SurfaceAppearance`, `SpecialMesh`, `BlockMesh`,
+  `CylinderMesh`, `PointLight`, `SpotLight`, `SurfaceLight`, `ParticleEmitter`,
+  `Beam`, `Trail`, `WeldConstraint`, `RigidConstraint`) drop their `Box<Node>`
+  wrapper back to `ProjectedNode`. `NodeData::compact_slot` frees empty
+  `Box<NodeData>` allocations (`local_revision == 0`) and shrinks cleared
+  override/attribute/tag maps, while `NodeEntry::compact_destroyed` compacts
+  destroyed wrappers.
+- **Zero-alloc hot-path lookups, streaming `script_catalog`, lazy `TopologyCache`, and allocator relief**:
+  `SignalHub` (`SignalKeyRef`) and `World::methods` (`(&str, &str)` with
+  `OnceLock`-cached `class_chain`) use `hashbrown::HashMap` `Equivalent`
+  lookups with zero per-call key allocations and empty-entry shrinking;
+  `script_catalog` computes SHA-256 digests and byte counts through streaming
+  `io::Write` adapters and shrinks digest maps on despawn; `owned_part_poses`
+  keeps `TopologyCache` lazy on idle 60 Hz ticks while `owned_part_scene` shares
+  `WorldView` `Arc<str>` IDs and `isr_sender` / `physics_sender` use stack
+  GUIDs and exact-sized wire buffers; and `memory_maintenance` runs rate-limited
+  per-thread `mi_collect(false)` (every 250 ms under `allocator-mimalloc`) and
+  process-wide `malloc_zone_pressure_relief(null, 0)` on macOS (`malloc_trim(0)`
+  on Linux/glibc, every 2 s) between batches to return wholly unused allocator
+  pages without evicting live allocations.
 
-Not done yet, in rough payoff order: typed property columns instead of
-`serde_json::Value`, streaming window driven by the server's own highlight
-sets, and interning class/name strings.
+## Physics, teleports, and executor surface (Wave 9, Nov 27)
+
+- **Default live physics & non-bricking recovery (`bin/rove-exec`, `join_cli.rs`, `live_session.rs`)**:
+  `bin/rove-exec` passes `--physics` by default (`--no-physics` disables it).
+  `locate_character_root` resolves `Humanoid.RootPart` -> `Character.PrimaryPart` ->
+  child `HumanoidRootPart` -> `Torso`/`UpperTorso` so R15, classic R6, and
+  streamed rigs start prediction reliably without `PrimaryPart`. Pre-ready
+  handshakes return cleanly, single owned-part ISR encode errors reject only
+  that part, and transient prediction errors record `last_physics_warning`
+  instead of permanently latching `physics_error`.
+- **Rotated colliders, R6/streamed defaults, `Flying`, and `BodyMoverVelocity` (`live_physics.rs`, `physics_properties.rs`)**:
+  decodes all 24 wire `rotation_id` shorthands, 6-byte packed quaternions, and
+  9-float rotations for both character poses and world AABB colliders (fixing
+  rotated `SpawnLocation`s, floors, roads, and walls); treats `Workspace`
+  `Gravity` (`196.2`) as constructor-known even without `top_container_flags`;
+  accepts all `HumanoidStateType` values (`0..=18`) with zero-gravity `Flying`
+  (`6`); and sustains `BodyMoverVelocity` intents for `BodyVelocity` and
+  `LinearVelocity` fly scripts.
+- **Live remote `ID_PHYSICS` (`133`/`231`) VM forwarding (`live_session.rs`, `live_runtime.rs`)**:
+  coalesces up to 256 dirty remote player and server-owned unanchored part poses
+  per tick and applies `CFrame`, `Position`, `Orientation`, `Rotation`,
+  `AssemblyLinearVelocity`, and `AssemblyAngularVelocity` (with rigid/character
+  limb rebasing) on the VM thread via `world::set_engine_property`, while
+  preserving local script overrides ("bring player to me").
+- **In-VM physics solver, impulses, and character teleports (`local_physics.rs`, `movement.rs`, `part_velocity.rs`)**:
+  adds `WorldRoot:StepPhysics(dt, parts?)`, `stepphysics`, `setphysicsenabled`,
+  and `isphysicsenabled` with an `O(1)` (`< 1 µs`, zero-alloc) idle per-frame
+  fast exit; simulates legacy `BodyMover`s (`BodyVelocity`, `BodyPosition`,
+  `BodyGyro`, `BodyForce`, `BodyThrust`, `BodyAngularVelocity`), modern
+  constraints (`LinearVelocity`, `VectorForce`, `AlignPosition`,
+  `AlignOrientation`, `AngularVelocity`, `Torque`), standalone `Humanoid`
+  movement/jumping/`Flying`, and `Touched`/`TouchEnded`; adds
+  `BasePart:ApplyImpulse`, `ApplyAngularImpulse`, `ApplyImpulseAtPosition`,
+  `Humanoid:EquipTool`, `UnequipTools`, and `FloorMaterial`; and fixes
+  `HumanoidRootPart.Position =`, `PivotTo`, `MoveTo`, `f32` rotation drift
+  orthonormalization, and remote character bringing.
+- **Executor globals & `TeleportService` (`instance_helpers.rs`, `interactions.rs`, `services.rs`)**:
+  adds executor-marked `setsimulationradius` / `setsimradius` (clamping
+  `math.huge` to `1e9` and updating `LocalPlayer`), `getproperties`,
+  `gethiddenproperties`, extended `gethiddenproperty` / `sethiddenproperty`,
+  assembly-root `isnetworkowner`, `firetouchtransmitter` (plus boolean toggles),
+  immediate non-yielding `fireproximityprompt` skip, auto-provisioned
+  `TeleportService` + `TeleportOptions`, `Player` ping/group/appearance helpers
+  (`GetNetworkPing`, `IsFriendsWith`, `IsInGroup`, `GetRankInGroup`,
+  `GetRoleInGroup`, `HasAppearanceLoaded`, `ClearCharacterAppearance`), and
+  `Workspace:GetServerTimeNow()` / `GetRealPhysicsFPS()` / `GetNumAwakeParts()` /
+  `DistributedGameTime` / `FallenPartsDestroyHeight`.
+- **Verification**: 1,905 default / 1,909 `embedded-worker` tests green across
+  `rust-client` (1,585), `client-core` (259), `terminal` (46 default / 50
+  `embedded-worker`), `rust-runtime-sys` (8), and `animation-codec` (7) with 0
+  compiler warnings; release `rove run` completes all 19 checks in
+  `examples/rust-host-smoke.luau` in `0.041 s` at `14.2 MiB` peak memory
+  footprint (`26.4 MiB` max RSS).
+
+Remaining limits: streaming windows driven by the server's own highlight sets
+are not implemented yet, places with custom loading/terrain-streaming gates can
+still withhold character spawn until their custom handshake completes, and
+local unit/smoke suites verify the embedded Luau VM and Rust host rather than
+live server anti-cheat acceptance (this is not a `100% sUNC` or anti-cheat
+bypass claim).

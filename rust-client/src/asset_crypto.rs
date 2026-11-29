@@ -11,7 +11,9 @@
 //! corrupted payload therefore fails cleanly instead of yielding garbage.
 
 use aes_gcm::aead::{Aead, KeyInit};
-use aes_gcm::{Aes128Gcm, Aes256Gcm};
+use aes_gcm::{Aes128Gcm, Aes256Gcm, AesGcm};
+
+type Aes192Gcm = AesGcm<aes::Aes192, aes_gcm::aead::consts::U12>;
 use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock};
 
@@ -202,15 +204,9 @@ fn open(key: &[u8], nonce: &[u8], body: &[u8]) -> Option<Vec<u8>> {
             cipher.decrypt(nonce.into(), body).ok()
         }};
     }
-    // aes-gcm exposes 128/256 only; a 192-bit key is widened to 256 with the
-    // trailing 8 bytes zero-padded, which matches a zero-extended key schedule.
     match key.len() {
         16 => attempt!(Aes128Gcm),
-        24 => {
-            let mut widened = [0u8; 32];
-            widened[..24].copy_from_slice(key);
-            attempt!(Aes256Gcm)
-        }
+        24 => attempt!(Aes192Gcm),
         32 => attempt!(Aes256Gcm),
         _ => None,
     }
@@ -264,6 +260,15 @@ pub fn decrypt_asset(asset_id: u64, payload: Vec<u8>) -> Result<(Vec<u8>, bool),
 }
 
 #[cfg(test)]
+pub(crate) fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static TEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    TEST_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use aes_gcm::aead::{Aead, KeyInit};
@@ -298,6 +303,27 @@ mod tests {
     }
 
     #[test]
+    fn decrypts_aes128_aes192_and_aes256_keys() {
+        let nonce = [5u8; 12];
+        let body = b"multi-key-size payload";
+
+        let key128 = [0x11u8; 16];
+        let mut p128 = nonce.to_vec();
+        p128.extend(Aes128Gcm::new_from_slice(&key128).unwrap().encrypt((&nonce).into(), body.as_ref()).unwrap());
+        assert_eq!(decrypt_with_key(&key128, &p128).unwrap(), body);
+
+        let key192 = [0x22u8; 24];
+        let mut p192 = nonce.to_vec();
+        p192.extend(Aes192Gcm::new_from_slice(&key192).unwrap().encrypt((&nonce).into(), body.as_ref()).unwrap());
+        assert_eq!(decrypt_with_key(&key192, &p192).unwrap(), body);
+
+        let key256 = [0x33u8; 32];
+        let mut p256 = nonce.to_vec();
+        p256.extend(seal(&key256, &nonce, body));
+        assert_eq!(decrypt_with_key(&key256, &p256).unwrap(), body);
+    }
+
+    #[test]
     fn wrong_key_reports_tag_mismatch() {
         let nonce = [1u8; 12];
         let mut payload = nonce.to_vec();
@@ -310,14 +336,17 @@ mod tests {
 
     #[test]
     fn unregistered_asset_passes_through() {
+        let _guard = test_lock();
         reset();
         let (bytes, decrypted) = decrypt_asset(42, b"plain".to_vec()).unwrap();
         assert_eq!(bytes, b"plain");
         assert!(!decrypted);
+        reset();
     }
 
     #[test]
     fn registration_is_per_asset_with_default_fallback() {
+        let _guard = test_lock();
         reset();
         register_asset(1, &"aa".repeat(32)).unwrap();
         assert!(key_for(1).is_some());
@@ -331,6 +360,7 @@ mod tests {
         assert!(key_for(1).is_none());
         assert!(encrypted_assets().is_empty());
         assert!(!has_any_key());
+        reset();
     }
 }
 

@@ -6,7 +6,7 @@ use serde_json::{json, Value as Json};
 use std::{
     cell::RefCell,
     rc::Rc,
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use super::world::{self, WorldRef};

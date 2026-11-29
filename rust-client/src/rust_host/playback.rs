@@ -16,8 +16,7 @@ use std::{
 };
 
 use mlua::{
-    AnyUserData, Lua, MetaMethod, MultiValue, ObjectLike, UserData, UserDataFields,
-    UserDataMethods, Value,
+    AnyUserData, Lua, MetaMethod, MultiValue, UserData, UserDataFields, UserDataMethods, Value,
 };
 use serde_json::{json, Value as Json};
 
@@ -40,7 +39,7 @@ mod animation_fetch;
 #[path = "animation_tree.rs"]
 mod animation_tree;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct TweenInfo {
     time: f64,
     style: i32,
@@ -66,6 +65,20 @@ impl UserData for TweenInfo {
     }
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
         methods.add_meta_method(MetaMethod::ToString, |_, _, ()| Ok("TweenInfo"));
+        methods.add_meta_method(MetaMethod::Eq, |_, a, b: AnyUserData| {
+            if let Ok(other) = b.borrow::<Self>() {
+                return Ok(a == &*other);
+            }
+            if let Ok(other) = b.borrow::<super::sequences::TweenInfo>() {
+                return Ok(a.time == other.time
+                    && a.style == other.style
+                    && a.direction == other.direction
+                    && a.repeats == other.repeats
+                    && a.reverses == other.reverses
+                    && a.delay == other.delay);
+            }
+            Ok(false)
+        });
         methods.add_meta_method(MetaMethod::NewIndex, |_, _, _: (Value, Value)| {
             Err::<(), mlua::Error>(err("TweenInfo values are immutable"))
         });
@@ -191,6 +204,8 @@ fn tween_info_new(lua: &Lua, args: MultiValue) -> mlua::Result<AnyUserData> {
     })
 }
 
+type RetiredSignals = Rc<RefCell<Vec<(std::rc::Weak<RefCell<world::World>>, String)>>>;
+
 #[derive(Clone)]
 struct TweenState {
     id: String,
@@ -203,6 +218,18 @@ struct TweenState {
     state: i32,
     last: f64,
     last_error: Option<String>,
+    retired: std::rc::Weak<RefCell<Vec<(std::rc::Weak<RefCell<world::World>>, String)>>>,
+}
+impl Drop for TweenState {
+    fn drop(&mut self) {
+        if !self.id.is_empty() {
+            if let Some(retired) = self.retired.upgrade() {
+                if let Ok(mut queue) = retired.try_borrow_mut() {
+                    queue.push((Rc::downgrade(&self.world), std::mem::take(&mut self.id)));
+                }
+            }
+        }
+    }
 }
 #[derive(Default)]
 struct Store {
@@ -210,6 +237,7 @@ struct Store {
     tweens: Vec<Rc<RefCell<TweenState>>>,
     sounds: Vec<SoundState>,
     tracks: Vec<Rc<RefCell<TrackState>>>,
+    retired_signals: RetiredSignals,
     animation_requested: HashSet<String>,
     animation_errors: HashMap<String, String>,
     animation_clips: HashMap<String, Rc<animation_clip::Clip>>,
@@ -218,6 +246,57 @@ struct Store {
     next_animation_intent: u64,
     next_tween_id: u64,
 }
+
+fn shrink_vec<T>(vec: &mut Vec<T>) {
+    let len = vec.len();
+    let cap = vec.capacity();
+    if len == 0 {
+        if cap > 8 {
+            vec.shrink_to_fit();
+        }
+    } else if cap > 16 && len * 4 <= cap {
+        vec.shrink_to(len * 2);
+    }
+}
+
+fn prune_tweens(tweens: &mut Vec<Rc<RefCell<TweenState>>>) {
+    tweens.retain(|entry| {
+        let Ok(s) = entry.try_borrow() else {
+            return true;
+        };
+        match s.state {
+            1 | 2 => true,
+            4 | 5 => false,
+            _ => Rc::strong_count(entry) > 1,
+        }
+    });
+    shrink_vec(tweens);
+}
+
+fn drain_retired_signals(lua: &Lua) {
+    let pending = {
+        let Some(store) = lua.app_data_ref::<Store>() else {
+            return;
+        };
+        let Ok(mut queue) = store.retired_signals.try_borrow_mut() else {
+            return;
+        };
+        if queue.is_empty() {
+            return;
+        }
+        let items = std::mem::take(&mut *queue);
+        items
+    };
+    if lua.app_data_ref::<super::signals::SignalHubRef>().is_none() {
+        return;
+    }
+    for (weak_world, id) in pending {
+        if let Some(world) = weak_world.upgrade() {
+            let _ = super::signals::cleanup_instance(lua, &world, &id);
+        }
+    }
+}
+
 #[derive(Clone)]
 struct TweenHandle {
     state: Rc<RefCell<TweenState>>,
@@ -243,7 +322,7 @@ impl UserData for TweenHandle {
                 (s.id.clone(), s.target.clone(), s.goals.clone())
             };
             {
-                let store = lua
+                let mut store = lua
                     .app_data_mut::<Store>()
                     .ok_or_else(|| err("Tween playback store is unavailable"))?;
                 for prior in &store.tweens {
@@ -257,11 +336,21 @@ impl UserData for TweenHandle {
                             .any(|(key, _)| goals.iter().any(|(goal, _)| goal == key))
                     {
                         previous.elapsed = 0.;
+                        previous.last = 0.;
+                        previous.starts = Vec::new();
                         previous.state = 5;
                         notify(lua, &mut previous, 5)?;
                     }
                 }
+                prune_tweens(&mut store.tweens);
+                if !store.tweens.iter().any(|t| Rc::ptr_eq(t, &this.state)) {
+                    if store.tweens.len() >= TWEEN_LIMIT {
+                        return Err(err("Tween instance budget exceeded"));
+                    }
+                    store.tweens.push(this.state.clone());
+                }
             }
+            drain_retired_signals(lua);
             let mut s = this.state.borrow_mut();
             if s.state != 3 {
                 s.elapsed = 0.;
@@ -289,12 +378,24 @@ impl UserData for TweenHandle {
             Ok(())
         });
         m.add_method("Cancel", |lua, this, ()| {
-            let mut s = this.state.borrow_mut();
-            if s.state != 0 && s.state != 5 {
-                s.elapsed = 0.;
-                s.last = 0.;
-                s.state = 5;
-                notify(lua, &mut s, 5)?;
+            let cancelled = {
+                let mut s = this.state.borrow_mut();
+                if s.state != 0 && s.state != 5 {
+                    s.elapsed = 0.;
+                    s.last = 0.;
+                    s.starts = Vec::new();
+                    s.state = 5;
+                    notify(lua, &mut s, 5)?;
+                    true
+                } else {
+                    false
+                }
+            };
+            if cancelled {
+                if let Some(mut store) = lua.app_data_mut::<Store>() {
+                    prune_tweens(&mut store.tweens);
+                }
+                drain_retired_signals(lua);
             }
             Ok(())
         });
@@ -316,35 +417,67 @@ fn notify(lua: &Lua, s: &mut TweenState, state: i32) -> mlua::Result<()> {
         )?)]),
     )
 }
+fn tween_service_receiver(ctx: &WorldRef, id: &str, method: &str) -> mlua::Result<()> {
+    let world = ctx.borrow();
+    if !world.nodes.is_live(id) || world.nodes.class_name(id) != Some("TweenService") {
+        return Err(err(format!("TweenService:{method} requires a live TweenService")));
+    }
+    Ok(())
+}
+fn extract_tween_info(value: &Value) -> mlua::Result<TweenInfo> {
+    let Value::UserData(u) = value else {
+        return Err(err("TweenInfo expected"));
+    };
+    if let Ok(info) = u.borrow::<TweenInfo>() {
+        return Ok(info.clone());
+    }
+    if let Ok(seq_info) = u.borrow::<super::sequences::TweenInfo>() {
+        if !seq_info.time.is_finite()
+            || seq_info.time < 0.
+            || seq_info.time > 86400.
+            || !seq_info.delay.is_finite()
+            || seq_info.delay < 0.
+            || seq_info.delay > 86400.
+        {
+            return Err(err(
+                "TweenInfo time and delay must be finite and within 86400 seconds",
+            ));
+        }
+        if seq_info.repeats < -1 {
+            return Err(err("TweenInfo.RepeatCount must be an integer >= -1"));
+        }
+        return Ok(TweenInfo {
+            time: seq_info.time,
+            style: seq_info.style,
+            direction: seq_info.direction,
+            repeats: seq_info.repeats,
+            reverses: seq_info.reverses,
+            delay: seq_info.delay,
+        });
+    }
+    Err(err("TweenInfo expected"))
+}
 fn tween_create(
     lua: &Lua,
     ctx: &WorldRef,
-    _id: &str,
+    id: &str,
     args: MultiValue,
 ) -> mlua::Result<MultiValue> {
+    tween_service_receiver(ctx, id, "Create")?;
     let a = args.into_vec();
-    if a.len() < 3 {
+    if a.len() != 3 {
         return Err(err(
             "TweenService:Create expects instance, TweenInfo, and goals",
         ));
     }
     let target =
         world::instance_id(&a[0]).ok_or_else(|| err("Tween target must be an Instance"))?;
-    if !world::instance_belongs_to(&a[0], ctx)
-        || ctx
-            .borrow()
-            .nodes
-            .get(&target)
-            .is_none_or(|node| node.destroyed)
-    {
+    if !world::instance_belongs_to(&a[0], ctx) || !ctx.borrow().nodes.is_live(&target) {
         return Err(err(
             "Tween target must be a live Instance in the same world",
         ));
     }
-    let info = match &a[1] {
-        Value::UserData(u) => u.borrow::<TweenInfo>()?.clone(),
-        _ => return Err(err("TweenInfo expected")),
-    };
+    let info = extract_tween_info(&a[1])?;
     let Value::Table(goals) = &a[2] else {
         return Err(err("Tween goals must be a table"));
     };
@@ -366,42 +499,45 @@ fn tween_create(
     if values.is_empty() {
         return Err(err("Tween goals cannot be empty"));
     }
-    let starts = values
-        .iter()
-        .map(|(k, _)| Ok((k.clone(), world::get_property(ctx, &target, k)?)))
-        .collect::<mlua::Result<Vec<_>>>()?;
-    let mut store = ensure_store(lua);
-    if store.tweens.len() >= TWEEN_LIMIT {
-        return Err(err("Tween instance budget exceeded"));
-    }
-    store.next_tween_id = store.next_tween_id.wrapping_add(1).max(1);
-    let tween_id = format!("local-tween-{}", store.next_tween_id);
-    let state = Rc::new(RefCell::new(TweenState {
-        id: tween_id,
-        target: target.clone(),
-        world: ctx.clone(),
-        goals: values,
-        starts,
-        info,
-        elapsed: 0.,
-        state: 0,
-        last: 0.,
-        last_error: None,
-    }));
-    store.tweens.push(state.clone());
-    drop(store);
+    let state = {
+        let mut store = ensure_store(lua);
+        prune_tweens(&mut store.tweens);
+        if store.tweens.len() >= TWEEN_LIMIT {
+            return Err(err("Tween instance budget exceeded"));
+        }
+        store.next_tween_id = store.next_tween_id.wrapping_add(1).max(1);
+        let tween_id = format!("local-tween-{}", store.next_tween_id);
+        let retired = Rc::downgrade(&store.retired_signals);
+        let state = Rc::new(RefCell::new(TweenState {
+            id: tween_id,
+            target,
+            world: ctx.clone(),
+            goals: values,
+            starts: Vec::new(),
+            info,
+            elapsed: 0.,
+            state: 0,
+            last: 0.,
+            last_error: None,
+            retired,
+        }));
+        store.tweens.push(state.clone());
+        state
+    };
+    drain_retired_signals(lua);
     Ok(MultiValue::from_vec(vec![Value::UserData(
         lua.create_userdata(TweenHandle { state })?,
     )]))
 }
 fn tween_get_value(
     _lua: &Lua,
-    _ctx: &WorldRef,
-    _id: &str,
+    ctx: &WorldRef,
+    id: &str,
     args: MultiValue,
 ) -> mlua::Result<MultiValue> {
+    tween_service_receiver(ctx, id, "GetValue")?;
     let a = args.into_vec();
-    if a.len() < 3 {
+    if a.len() != 3 {
         return Err(err(
             "TweenService:GetValue expects alpha, EasingStyle and EasingDirection",
         ));
@@ -429,6 +565,102 @@ fn tween_get_value(
         style, direction, alpha,
     ))]))
 }
+const MAX_UDIM_SCALE: f64 = 1.0e9;
+
+fn parse_f64_n<const N: usize>(v: &Json) -> Option<[f64; N]> {
+    let items = v.as_array()?;
+    if items.len() != N {
+        return None;
+    }
+    let mut out = [0.0; N];
+    for (i, item) in items.iter().enumerate() {
+        let n = item.as_f64()?;
+        if !n.is_finite() {
+            return None;
+        }
+        out[i] = n;
+    }
+    Some(out)
+}
+fn parse_f32_n<const N: usize>(v: &Json) -> Option<[f64; N]> {
+    let out = parse_f64_n::<N>(v)?;
+    if out
+        .iter()
+        .any(|n| n.abs() > f32::MAX as f64 || !(*n as f32).is_finite())
+    {
+        return None;
+    }
+    Some(out)
+}
+fn parse_i16_n<const N: usize>(v: &Json) -> Option<[i16; N]> {
+    let items = v.as_array()?;
+    if items.len() != N {
+        return None;
+    }
+    let mut out = [0i16; N];
+    for (i, item) in items.iter().enumerate() {
+        let n = if let Some(int) = item.as_i64() {
+            i16::try_from(int).ok()?
+        } else {
+            let f = item.as_f64()?;
+            if !f.is_finite() || f.fract() != 0.0 || f < i16::MIN as f64 || f > i16::MAX as f64 {
+                return None;
+            }
+            f as i16
+        };
+        out[i] = n;
+    }
+    Some(out)
+}
+fn parse_udim_payload(v: &Json) -> Option<(f64, i32)> {
+    let [scale, offset] = parse_f64_n::<2>(v)?;
+    if scale.abs() > MAX_UDIM_SCALE || offset.abs() > i32::MAX as f64 {
+        return None;
+    }
+    Some((scale, offset.trunc() as i32))
+}
+fn parse_udim2_payload(v: &Json) -> Option<((f64, i32), (f64, i32))> {
+    let pair = v.as_array().filter(|a| a.len() == 2)?;
+    let x = parse_udim_payload(pair[0].as_object().filter(|o| o.len() == 1)?.get("$udim")?)?;
+    let y = parse_udim_payload(pair[1].as_object().filter(|o| o.len() == 1)?.get("$udim")?)?;
+    Some((x, y))
+}
+fn parse_rect_payload(v: &Json) -> Option<[f64; 4]> {
+    let pair = v.as_array().filter(|a| a.len() == 2)?;
+    let [x0, y0] =
+        parse_f32_n::<2>(pair[0].as_object().filter(|o| o.len() == 1)?.get("$vector2")?)?;
+    let [x1, y1] =
+        parse_f32_n::<2>(pair[1].as_object().filter(|o| o.len() == 1)?.get("$vector2")?)?;
+    Some([x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)])
+}
+fn parse_number_range_payload(v: &Json) -> Option<[f64; 2]> {
+    let [min, max] = parse_f32_n::<2>(v)?;
+    if (min as f32) > (max as f32) {
+        return None;
+    }
+    Some([min, max])
+}
+fn parse_cframe_payload(v: &Json) -> Option<([f64; 3], [f64; 9])> {
+    let obj = v.as_object()?;
+    let pos = parse_f64_n::<3>(obj.get("position")?)?;
+    let rot = parse_f64_n::<9>(obj.get("rotation")?)?;
+    super::cframe::matrix_quat(rot).ok()?;
+    Some((pos, rot))
+}
+fn numeric_tree_match(a: &Json, b: &Json) -> bool {
+    match (a, b) {
+        (Json::Number(x), Json::Number(y)) => {
+            x.as_f64().is_some_and(f64::is_finite) && y.as_f64().is_some_and(f64::is_finite)
+        }
+        (Json::Array(x), Json::Array(y)) => {
+            !x.is_empty()
+                && x.len() <= 12
+                && x.len() == y.len()
+                && x.iter().zip(y).all(|(ax, by)| numeric_tree_match(ax, by))
+        }
+        _ => false,
+    }
+}
 fn compatible(a: &Json, b: &Json) -> bool {
     match (a, b) {
         (Json::Number(x), Json::Number(y)) => {
@@ -436,10 +668,7 @@ fn compatible(a: &Json, b: &Json) -> bool {
         }
         (Json::Bool(_), Json::Bool(_)) => true,
         (Json::Array(x), Json::Array(y)) => {
-            x.len() == y.len()
-                && x.iter()
-                    .zip(y)
-                    .all(|(a, b)| numeric_tree(a) && numeric_tree(b))
+            x.len() == y.len() && x.iter().zip(y).all(|(ax, by)| numeric_tree_match(ax, by))
         }
         (Json::Object(x), Json::Object(y)) => {
             if x.len() != 1 || y.len() != 1 {
@@ -449,60 +678,85 @@ fn compatible(a: &Json, b: &Json) -> bool {
                 return false;
             };
             let Some(bv) = y.get(tag) else { return false };
-            if !matches!(
-                tag.as_str(),
-                "$cframe" | "$vector2" | "$vector3" | "$color3" | "$udim" | "$udim2" | "$rect"
-            ) {
-                return false;
-            }
-            if tag == "$cframe" {
-                av.is_object() && bv.is_object()
-            } else {
-                typed_numeric_shape(tag, av, bv)
+            match tag.as_str() {
+                "$udim" => parse_udim_payload(av).is_some() && parse_udim_payload(bv).is_some(),
+                "$udim2" => parse_udim2_payload(av).is_some() && parse_udim2_payload(bv).is_some(),
+                "$rect" => parse_rect_payload(av).is_some() && parse_rect_payload(bv).is_some(),
+                "$number_range" => {
+                    parse_number_range_payload(av).is_some()
+                        && parse_number_range_payload(bv).is_some()
+                }
+                "$vector2" => parse_f64_n::<2>(av).is_some() && parse_f64_n::<2>(bv).is_some(),
+                "$vector3" => parse_f32_n::<3>(av).is_some() && parse_f32_n::<3>(bv).is_some(),
+                "$vector2int16" => parse_i16_n::<2>(av).is_some() && parse_i16_n::<2>(bv).is_some(),
+                "$vector3int16" => parse_i16_n::<3>(av).is_some() && parse_i16_n::<3>(bv).is_some(),
+                "$color3" => parse_f64_n::<3>(av).is_some() && parse_f64_n::<3>(bv).is_some(),
+                "$cframe" => {
+                    parse_cframe_payload(av).is_some() && parse_cframe_payload(bv).is_some()
+                }
+                _ => false,
             }
         }
         _ => false,
     }
 }
-fn numeric_tree(v: &Json) -> bool {
-    match v {
-        Json::Number(n) => n.as_f64().is_some_and(f64::is_finite),
-        Json::Array(a) => !a.is_empty() && a.len() <= 12 && a.iter().all(numeric_tree),
-        _ => false,
+fn lerp_f64(a: f64, b: f64, t: f64) -> f64 {
+    if t == 0.0 {
+        return a;
+    }
+    if t == 1.0 {
+        return b;
+    }
+    let diff = b - a;
+    let raw = if diff.is_finite() {
+        a + diff * t
+    } else {
+        a * (1.0 - t) + b * t
+    };
+    if raw.is_nan() {
+        if t >= 1.0 { b } else { a }
+    } else {
+        raw.clamp(-f64::MAX, f64::MAX)
     }
 }
-fn shape(v: &Json) -> String {
-    match v {
-        Json::Number(_) => "n".into(),
-        Json::Array(a) => format!("[{}]", a.iter().map(shape).collect::<Vec<_>>().join(",")),
-        _ => "?".into(),
+fn lerp_f32(a: f64, b: f64, t: f64) -> f32 {
+    lerp_f64(a, b, t).clamp(-(f32::MAX as f64), f32::MAX as f64) as f32
+}
+fn lerp_i16(a: i16, b: i16, t: f64) -> i16 {
+    if t == 0.0 {
+        a
+    } else if t == 1.0 {
+        b
+    } else {
+        (a as f64 + (b as f64 - a as f64) * t)
+            .round()
+            .clamp(i16::MIN as f64, i16::MAX as f64) as i16
     }
 }
-fn typed_numeric_shape(tag: &str, a: &Json, b: &Json) -> bool {
-    if tag == "$udim2" || tag == "$rect" {
-        let (Some(x), Some(y)) = (a.as_array(), b.as_array()) else {
-            return false;
-        };
-        return x.len() == 2 && y.len() == 2 && x.iter().zip(y).all(|(a, b)| compatible(a, b));
-    }
-    numeric_tree(a) && numeric_tree(b) && shape(a) == shape(b)
+fn lerp_udim((s0, o0): (f64, i32), (s1, o1): (f64, i32), t: f64) -> Json {
+    let scale = lerp_f64(s0, s1, t).clamp(-MAX_UDIM_SCALE, MAX_UDIM_SCALE);
+    let offset = if t == 0.0 {
+        o0
+    } else if t == 1.0 {
+        o1
+    } else {
+        (o0 as f64 + (o1 as f64 - o0 as f64) * t)
+            .round()
+            .clamp(i32::MIN as f64, i32::MAX as f64) as i32
+    };
+    json!({"$udim": [scale, offset]})
 }
 fn interpolate(a: &Json, b: &Json, t: f64) -> Json {
     match (a, b) {
-        (Json::Number(x), Json::Number(y)) => json!(
-            x.as_f64().unwrap_or(0.) + (y.as_f64().unwrap_or(0.) - x.as_f64().unwrap_or(0.)) * t
-        ),
+        (Json::Number(x), Json::Number(y)) => {
+            json!(lerp_f64(x.as_f64().unwrap_or(0.), y.as_f64().unwrap_or(0.), t))
+        }
         (Json::Bool(x), Json::Bool(y)) => {
-            json!(((*x as i32 as f64) + ((*y as i32 - *x as i32) as f64) * t) != 0.)
+            json!(((*x as i32 as f64) + ((*y as i32 - *x as i32) as f64) * t.clamp(0.0, 1.0)) != 0.)
         }
         (Json::Array(x), Json::Array(y)) => {
-            Json::Array(x.iter().zip(y).map(|(a, b)| interpolate(a, b, t)).collect())
+            Json::Array(x.iter().zip(y).map(|(ax, by)| interpolate(ax, by, t)).collect())
         }
-        (Json::Object(x), Json::Object(y)) => Json::Object(
-            x.iter()
-                .filter_map(|(k, a)| y.get(k).map(|b| (k.clone(), interpolate(a, b, t))))
-                .collect(),
-        ),
         _ => {
             if t >= 1. {
                 b.clone()
@@ -512,15 +766,134 @@ fn interpolate(a: &Json, b: &Json, t: f64) -> Json {
         }
     }
 }
-fn tween_value(lua: &Lua, a: &Json, b: &Json, t: f64) -> mlua::Result<Json> {
-    if a.get("$cframe").is_some() && b.get("$cframe").is_some() {
-        let from = values::from_json(lua, a)?;
-        let to = values::from_json(lua, b)?;
-        let Value::UserData(from) = from else {
-            return Err(err("CFrame codec returned a non-userdata value"));
-        };
-        let result: AnyUserData = from.call_method("Lerp", (to, t))?;
-        return values::to_json(lua, &Value::UserData(result));
+fn tween_value(_lua: &Lua, a: &Json, b: &Json, t: f64) -> mlua::Result<Json> {
+    if !t.is_finite() {
+        return Err(err("Tween alpha must be finite"));
+    }
+    if let (Json::Object(x), Json::Object(y)) = (a, b) {
+        if x.len() == 1 && y.len() == 1 {
+            if let Some((tag, av)) = x.iter().next() {
+                if let Some(bv) = y.get(tag) {
+                    return match tag.as_str() {
+                        "$udim" => {
+                            let (Some(u0), Some(u1)) =
+                                (parse_udim_payload(av), parse_udim_payload(bv))
+                            else {
+                                return Err(err("invalid UDim tween value"));
+                            };
+                            Ok(lerp_udim(u0, u1, t))
+                        }
+                        "$udim2" => {
+                            let (Some((x0, y0)), Some((x1, y1))) =
+                                (parse_udim2_payload(av), parse_udim2_payload(bv))
+                            else {
+                                return Err(err("invalid UDim2 tween value"));
+                            };
+                            Ok(json!({"$udim2": [lerp_udim(x0, x1, t), lerp_udim(y0, y1, t)]}))
+                        }
+                        "$rect" => {
+                            let (Some(r0), Some(r1)) =
+                                (parse_rect_payload(av), parse_rect_payload(bv))
+                            else {
+                                return Err(err("invalid Rect tween value"));
+                            };
+                            let ax = lerp_f32(r0[0], r1[0], t);
+                            let ay = lerp_f32(r0[1], r1[1], t);
+                            let bx = lerp_f32(r0[2], r1[2], t);
+                            let by = lerp_f32(r0[3], r1[3], t);
+                            Ok(json!({
+                                "$rect": [
+                                    {"$vector2": [ax.min(bx), ay.min(by)]},
+                                    {"$vector2": [ax.max(bx), ay.max(by)]}
+                                ]
+                            }))
+                        }
+                        "$number_range" => {
+                            let (Some([min0, max0]), Some([min1, max1])) =
+                                (parse_number_range_payload(av), parse_number_range_payload(bv))
+                            else {
+                                return Err(err("invalid NumberRange tween value"));
+                            };
+                            let lo = lerp_f32(min0, min1, t);
+                            let hi = lerp_f32(max0, max1, t);
+                            Ok(json!({"$number_range": [lo.min(hi), lo.max(hi)]}))
+                        }
+                        "$vector2" => {
+                            let (Some(v0), Some(v1)) = (parse_f64_n::<2>(av), parse_f64_n::<2>(bv))
+                            else {
+                                return Err(err("invalid Vector2 tween value"));
+                            };
+                            Ok(json!({
+                                "$vector2": [lerp_f64(v0[0], v1[0], t), lerp_f64(v0[1], v1[1], t)]
+                            }))
+                        }
+                        "$vector3" => {
+                            let (Some(v0), Some(v1)) = (parse_f32_n::<3>(av), parse_f32_n::<3>(bv))
+                            else {
+                                return Err(err("invalid Vector3 tween value"));
+                            };
+                            Ok(json!({
+                                "$vector3": [
+                                    lerp_f32(v0[0], v1[0], t) as f64,
+                                    lerp_f32(v0[1], v1[1], t) as f64,
+                                    lerp_f32(v0[2], v1[2], t) as f64
+                                ]
+                            }))
+                        }
+                        "$vector2int16" => {
+                            let (Some(v0), Some(v1)) = (parse_i16_n::<2>(av), parse_i16_n::<2>(bv))
+                            else {
+                                return Err(err("invalid Vector2int16 tween value"));
+                            };
+                            Ok(json!({
+                                "$vector2int16": [lerp_i16(v0[0], v1[0], t), lerp_i16(v0[1], v1[1], t)]
+                            }))
+                        }
+                        "$vector3int16" => {
+                            let (Some(v0), Some(v1)) = (parse_i16_n::<3>(av), parse_i16_n::<3>(bv))
+                            else {
+                                return Err(err("invalid Vector3int16 tween value"));
+                            };
+                            Ok(json!({
+                                "$vector3int16": [
+                                    lerp_i16(v0[0], v1[0], t),
+                                    lerp_i16(v0[1], v1[1], t),
+                                    lerp_i16(v0[2], v1[2], t)
+                                ]
+                            }))
+                        }
+                        "$color3" => {
+                            let (Some(c0), Some(c1)) = (parse_f64_n::<3>(av), parse_f64_n::<3>(bv))
+                            else {
+                                return Err(err("invalid Color3 tween value"));
+                            };
+                            Ok(json!({
+                                "$color3": [
+                                    lerp_f64(c0[0], c1[0], t),
+                                    lerp_f64(c0[1], c1[1], t),
+                                    lerp_f64(c0[2], c1[2], t)
+                                ]
+                            }))
+                        }
+                        "$cframe" => {
+                            let (Some((p0, r0)), Some((p1, r1))) =
+                                (parse_cframe_payload(av), parse_cframe_payload(bv))
+                            else {
+                                return Err(err("invalid CFrame tween value"));
+                            };
+                            let pos = [
+                                lerp_f64(p0[0], p1[0], t),
+                                lerp_f64(p0[1], p1[1], t),
+                                lerp_f64(p0[2], p1[2], t),
+                            ];
+                            let rot = super::cframe::slerp(r0, r1, t)?;
+                            Ok(json!({"$cframe": {"position": pos, "rotation": rot}}))
+                        }
+                        _ => Err(err("unsupported tween value type")),
+                    };
+                }
+            }
+        }
     }
     Ok(interpolate(a, b, t))
 }
@@ -585,7 +958,13 @@ fn ease(style: i32, direction: i32, x: f64) -> f64 {
     }
 }
 
+fn world_key(ctx: &WorldRef) -> usize {
+    Rc::as_ptr(ctx) as usize
+}
+
 struct SoundState {
+    world_key: usize,
+    world: std::rc::Weak<RefCell<world::World>>,
     id: String,
     asset: String,
     attempted: bool,
@@ -596,6 +975,7 @@ struct SoundState {
     loaded: bool,
     looped: bool,
     speed: f64,
+    volume: f64,
     loops: u64,
     pending: Option<Receiver<Option<f64>>>,
     pending_action: Option<String>,
@@ -624,10 +1004,70 @@ struct TrackState {
     loop_override: bool,
 }
 
+fn prune_sounds(sounds: &mut Vec<SoundState>, reclaim_idle: bool) {
+    sounds.retain(|s| {
+        if s.id.is_empty() {
+            return false;
+        }
+        let Some(world) = s.world.upgrade() else {
+            return false;
+        };
+        if let Ok(state) = world.try_borrow() {
+            if !state.nodes.is_live(&s.id) {
+                return false;
+            }
+        }
+        if reclaim_idle
+            && !s.playing
+            && s.pending.is_none()
+            && s.pending_action.is_none()
+            && s.position == 0.
+            && s.requested_position == 0.
+            && !s.attempted
+        {
+            return false;
+        }
+        true
+    });
+    shrink_vec(sounds);
+}
+
+fn prune_tracks(tracks: &mut Vec<Rc<RefCell<TrackState>>>) {
+    tracks.retain(|track| {
+        let Ok(t) = track.try_borrow() else {
+            return true;
+        };
+        if t.id.is_empty() {
+            return false;
+        }
+        if t.playing || t.active || Rc::strong_count(track) > 1 {
+            return true;
+        }
+        if let Ok(world) = t.world.try_borrow() {
+            if world.nodes.contains_key(&t.animator) && !world.nodes.is_live(&t.animator) {
+                return false;
+            }
+        }
+        true
+    });
+    shrink_vec(tracks);
+}
+
 fn sound_state(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<usize> {
+    let wk = world_key(ctx);
     let mut store = ensure_store(lua);
-    if let Some(index) = store.sounds.iter().position(|s| s.id == id) {
+    if let Some(index) = store
+        .sounds
+        .iter()
+        .position(|s| s.world_key == wk && s.id == id)
+    {
         return Ok(index);
+    }
+    if store.sounds.len() >= 512 {
+        prune_sounds(&mut store.sounds, false);
+    }
+    if store.sounds.len() >= 512 {
+        prune_sounds(&mut store.sounds, true);
     }
     if store.sounds.len() >= 512 {
         return Err(err("local sound limit exceeded"));
@@ -636,17 +1076,55 @@ fn sound_state(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<usize> {
         .ok()
         .and_then(|v| v.as_str().map(str::to_owned))
         .unwrap_or_default();
+    let position = world::get_property(ctx, id, "TimePosition")
+        .ok()
+        .and_then(|v| v.as_f64())
+        .filter(|n| n.is_finite())
+        .map(|n| n.clamp(0., 86400.))
+        .unwrap_or(0.);
+    let speed = world::get_property(ctx, id, "PlaybackSpeed")
+        .ok()
+        .and_then(|v| v.as_f64())
+        .filter(|n| n.is_finite())
+        .map(|n| n.clamp(0., 1000.))
+        .unwrap_or(1.);
+    let volume = world::get_property(ctx, id, "Volume")
+        .ok()
+        .and_then(|v| v.as_f64())
+        .filter(|n| n.is_finite())
+        .map(|n| n.clamp(0., 10.))
+        .unwrap_or(0.5);
+    let looped = world::get_property(ctx, id, "Looped")
+        .ok()
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let playing = world::get_property(ctx, id, "Playing")
+        .ok()
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let duration = world::get_property(ctx, id, "TimeLength")
+        .ok()
+        .and_then(|v| v.as_f64())
+        .filter(|n| n.is_finite() && *n > 0. && *n <= 86400.);
+    let loaded = duration.is_some()
+        || world::get_property(ctx, id, "IsLoaded")
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
     store.sounds.push(SoundState {
+        world_key: wk,
+        world: Rc::downgrade(ctx),
         id: id.into(),
-        asset: asset.clone(),
+        asset,
         attempted: false,
-        position: 0.,
-        requested_position: 0.,
-        duration: None,
-        playing: false,
-        loaded: false,
-        looped: false,
-        speed: 1.,
+        position,
+        requested_position: position,
+        duration,
+        playing,
+        loaded,
+        looped,
+        speed,
+        volume,
         loops: 0,
         pending: None,
         pending_action: None,
@@ -1007,6 +1485,36 @@ fn queue_audio_decode(bytes: Vec<u8>) -> Option<Receiver<Option<f64>>> {
     }
     Some(receive)
 }
+fn sync_sound_feedback(
+    lua: &Lua,
+    ctx: &WorldRef,
+    id: &str,
+    playing: Option<bool>,
+    position: Option<f64>,
+) -> mlua::Result<()> {
+    if !ctx.borrow().nodes.is_live(id) {
+        return Ok(());
+    }
+    let has_hub = lua.app_data_ref::<super::signals::SignalHubRef>().is_some();
+    if let Some(playing) = playing {
+        let _ = world::set_engine_property(ctx, id, "Playing", json!(playing), None);
+        let _ = world::set_engine_property(ctx, id, "IsPlaying", json!(playing), None);
+        let _ = world::set_engine_property(ctx, id, "IsPaused", json!(!playing), None);
+        if has_hub {
+            for key in ["Playing", "IsPlaying", "IsPaused"] {
+                world::emit_property_changed(lua, ctx, id, key)?;
+            }
+        }
+    }
+    if let Some(position) = position {
+        let _ = world::set_engine_property(ctx, id, "TimePosition", json!(position), None);
+        if has_hub {
+            world::emit_property_changed(lua, ctx, id, "TimePosition")?;
+        }
+    }
+    Ok(())
+}
+
 fn sound_load(lua: &Lua, ctx: &WorldRef, id: &str, index: usize) -> mlua::Result<bool> {
     let uri = world::get_property(ctx, id, "SoundId")
         .ok()
@@ -1016,7 +1524,11 @@ fn sound_load(lua: &Lua, ctx: &WorldRef, id: &str, index: usize) -> mlua::Result
         let mut store = ensure_store(lua);
         let s = &mut store.sounds[index];
         if s.asset != uri {
+            let (wk, weak_world, looped, speed, volume) =
+                (s.world_key, s.world.clone(), s.looped, s.speed, s.volume);
             *s = SoundState {
+                world_key: wk,
+                world: weak_world,
                 id: id.into(),
                 asset: uri.clone(),
                 attempted: false,
@@ -1025,8 +1537,9 @@ fn sound_load(lua: &Lua, ctx: &WorldRef, id: &str, index: usize) -> mlua::Result
                 duration: None,
                 playing: false,
                 loaded: false,
-                looped: false,
-                speed: 1.,
+                looped,
+                speed,
+                volume,
                 loops: 0,
                 pending: None,
                 pending_action: None,
@@ -1036,6 +1549,9 @@ fn sound_load(lua: &Lua, ctx: &WorldRef, id: &str, index: usize) -> mlua::Result
             return Ok(s.loaded);
         }
         s.attempted = true;
+        if s.loaded && s.duration.is_some() {
+            return Ok(true);
+        }
     }
     if !uri.starts_with("rbxasset://workspace/") {
         return Ok(false);
@@ -1065,58 +1581,80 @@ fn sound_action(
     lua: &Lua,
     ctx: &WorldRef,
     id: &str,
-    _args: MultiValue,
+    args: MultiValue,
     action: &str,
 ) -> mlua::Result<MultiValue> {
+    if !world::is_a(ctx, id, "Sound") {
+        return Err(err("live Sound required"));
+    }
+    if !args.is_empty() {
+        return Err(err(format!("{action} takes no arguments")));
+    }
+    // Play/Pause/Resume/Stop on a destroyed Sound do nothing in Roblox.
+    if !ctx.borrow().nodes.is_live(id) {
+        return Ok(MultiValue::new());
+    }
     let index = sound_state(lua, ctx, id)?;
     if action == "Play" || action == "Resume" {
         let _ = sound_load(lua, ctx, id, index)?;
     }
-    let mut store = ensure_store(lua);
-    let sound = &mut store.sounds[index];
-    match action {
-        "Play" => {
-            sound.position = sound.requested_position;
-            sound.loops = 0;
-            sound.playing = sound.loaded;
-            sound.pending_action =
-                (!sound.loaded && sound.pending.is_some()).then(|| "Play".to_owned());
-        }
-        "Resume" => {
-            sound.playing = sound.loaded;
-            sound.pending_action =
-                (!sound.loaded && sound.pending.is_some()).then(|| "Resume".to_owned());
-        }
-        "Pause" => {
-            sound.playing = false;
-            sound.pending_action = None;
-        }
-        _ => {
-            sound.playing = false;
-            sound.position = 0.;
-            sound.loops = 0;
-            sound.pending_action = None;
-        }
-    }
-    let fire = sound.loaded || action == "Pause" || action == "Stop";
-    let asset = sound.asset.clone();
-    drop(store);
-    if fire {
+    let (fire_signal, asset, playing_update, pos_update) = {
+        let mut store = ensure_store(lua);
+        let sound = &mut store.sounds[index];
+        let prev_playing = sound.playing;
+        let prev_pos = sound.position;
+        let signal = match action {
+            "Play" => {
+                sound.position = sound.requested_position;
+                sound.requested_position = 0.;
+                sound.loops = 0;
+                if !sound.loaded && sound.pending.is_some() {
+                    sound.playing = false;
+                    sound.pending_action = Some("Play".to_owned());
+                    None
+                } else {
+                    sound.pending_action = None;
+                    sound.playing = true;
+                    Some("Played")
+                }
+            }
+            "Resume" => {
+                if !sound.loaded && sound.pending.is_some() {
+                    sound.playing = false;
+                    sound.pending_action = Some("Resume".to_owned());
+                    None
+                } else {
+                    sound.pending_action = None;
+                    sound.playing = true;
+                    Some("Resumed")
+                }
+            }
+            "Pause" => {
+                sound.playing = false;
+                sound.pending_action = None;
+                Some("Paused")
+            }
+            _ => {
+                sound.playing = false;
+                sound.position = 0.;
+                sound.requested_position = 0.;
+                sound.loops = 0;
+                sound.pending_action = None;
+                Some("Stopped")
+            }
+        };
+        let playing_update = (sound.playing != prev_playing).then_some(sound.playing);
+        let pos_update = ((sound.position - prev_pos).abs() > f64::EPSILON).then_some(sound.position);
+        (signal, sound.asset.clone(), playing_update, pos_update)
+    };
+    sync_sound_feedback(lua, ctx, id, playing_update, pos_update)?;
+    if let Some(signal) = fire_signal {
         playback_event(
             lua,
             ctx,
             id,
-            match action {
-                "Play" => "Played",
-                "Resume" => "Resumed",
-                "Pause" => "Paused",
-                _ => "Stopped",
-            },
-            if action == "Pause" || action == "Stop" || action == "Play" || action == "Resume" {
-                vec![Value::String(lua.create_string(&asset)?)]
-            } else {
-                vec![]
-            },
+            signal,
+            vec![Value::String(lua.create_string(&asset)?)],
         )?;
     }
     Ok(MultiValue::new())
@@ -1131,16 +1669,98 @@ fn sound_getter(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<
     ) {
         return Ok(Some(super::signals::signal(lua, ctx, id, key)?));
     }
-    let index = sound_state(lua, ctx, id)?;
+    let wk = world_key(ctx);
+    let existing = lua
+        .app_data_ref::<Store>()
+        .and_then(|store| store.sounds.iter().position(|s| s.world_key == wk && s.id == id));
+    if existing.is_none() {
+        let is_workspace_asset = world::get_property(ctx, id, "SoundId")
+            .ok()
+            .and_then(|v| v.as_str().map(|s| s.starts_with("rbxasset://workspace/")))
+            .unwrap_or(false);
+        if !is_workspace_asset {
+            let playing = world::get_property(ctx, id, "Playing")
+                .ok()
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let duration = world::get_property(ctx, id, "TimeLength")
+                .ok()
+                .and_then(|v| v.as_f64())
+                .filter(|n| n.is_finite() && *n > 0. && *n <= 86400.);
+            return match key {
+                "SoundId" => {
+                    let asset = world::get_property(ctx, id, "SoundId")
+                        .ok()
+                        .and_then(|v| v.as_str().map(str::to_owned))
+                        .unwrap_or_default();
+                    Ok(Some(Value::String(lua.create_string(&asset)?)))
+                }
+                "IsLoaded" => {
+                    let loaded = duration.is_some()
+                        || world::get_property(ctx, id, "IsLoaded")
+                            .ok()
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                    Ok(Some(Value::Boolean(loaded)))
+                }
+                "IsPlaying" | "Playing" | "isPlaying" => Ok(Some(Value::Boolean(playing))),
+                "IsPaused" => Ok(Some(Value::Boolean(!playing))),
+                "TimeLength" => Ok(Some(Value::Number(duration.unwrap_or(0.)))),
+                "TimePosition" => {
+                    let pos = world::get_property(ctx, id, "TimePosition")
+                        .ok()
+                        .and_then(|v| v.as_f64())
+                        .filter(|n| n.is_finite())
+                        .map(|n| n.clamp(0., 86400.))
+                        .unwrap_or(0.);
+                    Ok(Some(Value::Number(pos)))
+                }
+                "PlaybackSpeed" => {
+                    let speed = world::get_property(ctx, id, "PlaybackSpeed")
+                        .ok()
+                        .and_then(|v| v.as_f64())
+                        .filter(|n| n.is_finite())
+                        .map(|n| n.clamp(0., 1000.))
+                        .unwrap_or(1.);
+                    Ok(Some(Value::Number(speed)))
+                }
+                "Volume" => {
+                    let volume = world::get_property(ctx, id, "Volume")
+                        .ok()
+                        .and_then(|v| v.as_f64())
+                        .filter(|n| n.is_finite())
+                        .map(|n| n.clamp(0., 10.))
+                        .unwrap_or(0.5);
+                    Ok(Some(Value::Number(volume)))
+                }
+                "Looped" => {
+                    let looped = world::get_property(ctx, id, "Looped")
+                        .ok()
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    Ok(Some(Value::Boolean(looped)))
+                }
+                _ => Ok(None),
+            };
+        }
+    }
+    let index = match existing {
+        Some(idx) => idx,
+        None => sound_state(lua, ctx, id)?,
+    };
     let _ = sound_load(lua, ctx, id, index)?;
     let store = ensure_store(lua);
     let s = &store.sounds[index];
     match key {
+        "SoundId" => Ok(Some(Value::String(lua.create_string(&s.asset)?))),
         "IsLoaded" => Ok(Some(Value::Boolean(s.loaded))),
         "IsPlaying" | "Playing" | "isPlaying" => Ok(Some(Value::Boolean(s.playing))),
         "IsPaused" => Ok(Some(Value::Boolean(!s.playing))),
         "TimeLength" => Ok(Some(Value::Number(s.duration.unwrap_or(0.)))),
         "TimePosition" => Ok(Some(Value::Number(s.position))),
+        "PlaybackSpeed" => Ok(Some(Value::Number(s.speed))),
+        "Volume" => Ok(Some(Value::Number(s.volume))),
+        "Looped" => Ok(Some(Value::Boolean(s.looped))),
         _ => Ok(None),
     }
 }
@@ -1151,11 +1771,15 @@ macro_rules! sound_getter_adapter {
         }
     };
 }
+sound_getter_adapter!(get_sound_id, "SoundId");
 sound_getter_adapter!(get_sound_is_loaded, "IsLoaded");
 sound_getter_adapter!(get_sound_is_playing, "IsPlaying");
 sound_getter_adapter!(get_sound_playing, "Playing");
 sound_getter_adapter!(get_sound_time_length, "TimeLength");
 sound_getter_adapter!(get_sound_time_position, "TimePosition");
+sound_getter_adapter!(get_sound_speed, "PlaybackSpeed");
+sound_getter_adapter!(get_sound_volume, "Volume");
+sound_getter_adapter!(get_sound_looped, "Looped");
 sound_getter_adapter!(get_sound_is_paused, "IsPaused");
 sound_getter_adapter!(get_sound_is_playing_legacy, "isPlaying");
 sound_getter_adapter!(get_sound_loaded_signal, "Loaded");
@@ -1183,52 +1807,105 @@ fn sound_setter(
     if !world::is_a(ctx, id, "Sound")
         || !matches!(
             key,
-            "SoundId" | "TimePosition" | "PlaybackSpeed" | "Playing" | "Looped"
+            "SoundId" | "TimePosition" | "PlaybackSpeed" | "Volume" | "Playing" | "Looped"
         )
     {
         return Ok(false);
     }
+    if !ctx.borrow().nodes.is_live(id) {
+        // Roblox lets scripts keep writing to a destroyed Sound (only Parent
+        // is locked); it just never plays again. RbxCharacterSounds relies on
+        // this when a character is removed. Check the value like a live
+        // sound would, store it, and leave playback alone.
+        let checked = checked_sound_value(key, &value)?;
+        let wk = world_key(ctx);
+        {
+            let mut store = ensure_store(lua);
+            if let Some(s) = store.sounds.iter_mut().find(|s| s.world_key == wk && s.id == id) {
+                // Keep what the getters read in step with the write, but
+                // never (re)start playback.
+                match key {
+                    "Volume" => s.volume = checked.as_f64().unwrap_or(s.volume),
+                    "PlaybackSpeed" => s.speed = checked.as_f64().unwrap_or(s.speed),
+                    "Looped" => s.looped = checked.as_bool().unwrap_or(s.looped),
+                    "TimePosition" => {
+                        s.position = checked.as_f64().unwrap_or(s.position);
+                        s.requested_position = s.position;
+                    }
+                    "SoundId" => {
+                        s.asset = checked.as_str().unwrap_or_default().to_owned();
+                        s.position = 0.;
+                        s.requested_position = 0.;
+                        s.duration = None;
+                        s.loaded = false;
+                        s.attempted = false;
+                        s.playing = false;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        world::set_property(lua, ctx, id, key, checked)?;
+        return Ok(true);
+    }
     let index = sound_state(lua, ctx, id)?;
+    let was_playing;
     {
         let mut store = ensure_store(lua);
         let s = &mut store.sounds[index];
+        was_playing = s.playing;
         match key {
             "SoundId" => {
                 let new = match &value {
-                    Value::String(v) => v.to_str()?.to_string(),
+                    Value::String(v) => {
+                        if v.as_bytes().contains(&0) {
+                            return Err(err("SoundId must not contain NUL"));
+                        }
+                        v.to_str()?.to_string()
+                    }
                     _ => return Err(err("SoundId must be a string")),
                 };
                 if new.len() > 16384 {
                     return Err(err("SoundId is too long"));
                 }
-                world::set_property(lua, ctx, id, key, json!(new))?;
                 s.position = 0.;
                 s.requested_position = 0.;
                 s.duration = None;
                 s.loaded = false;
-                s.asset = new;
+                s.asset = new.clone();
                 s.attempted = false;
                 s.playing = false;
                 s.loops = 0;
+                s.pending = None;
+                s.pending_action = None;
+                drop(store);
+                world::set_property(lua, ctx, id, key, json!(new))?;
+                if was_playing {
+                    sync_sound_feedback(lua, ctx, id, Some(false), Some(0.))?;
+                }
                 return Ok(true);
             }
             "TimePosition" => {
                 let n = number_value(&value)?;
-                if n < 0. {
-                    return Err(err("TimePosition must be nonnegative"));
+                if !(0.0..=86400.0).contains(&n) {
+                    return Err(err("TimePosition must be between 0 and 86400 seconds"));
                 }
                 s.position = n;
                 s.requested_position = n;
             }
             "PlaybackSpeed" => {
                 let n = number_value(&value)? as f32 as f64;
-                if n < 0. {
-                    return Err(err("PlaybackSpeed must be nonnegative"));
-                }
-                if !n.is_finite() {
-                    return Err(err("PlaybackSpeed exceeds float range"));
+                if !n.is_finite() || !(0.0..=1000.0).contains(&n) {
+                    return Err(err("PlaybackSpeed must be finite and between 0 and 1000"));
                 }
                 s.speed = n;
+            }
+            "Volume" => {
+                let n = number_value(&value)? as f32 as f64;
+                if !n.is_finite() || !(0.0..=10.0).contains(&n) {
+                    return Err(err("Volume must be finite and between 0 and 10"));
+                }
+                s.volume = n;
             }
             "Playing" => {
                 let Value::Boolean(v) = &value else {
@@ -1247,13 +1924,15 @@ fn sound_setter(
     }
     if key == "Playing" {
         let play = matches!(&value, Value::Boolean(true));
-        let _ = sound_action(
-            lua,
-            ctx,
-            id,
-            MultiValue::new(),
-            if play { "Resume" } else { "Pause" },
-        )?;
+        if play != was_playing {
+            let _ = sound_action(
+                lua,
+                ctx,
+                id,
+                MultiValue::new(),
+                if play { "Resume" } else { "Pause" },
+            )?;
+        }
         let j = values::to_json(lua, &value)?;
         world::set_property(lua, ctx, id, key, j)?;
         return Ok(true);
@@ -1261,6 +1940,51 @@ fn sound_setter(
     let j = values::to_json(lua, &value)?;
     world::set_property(lua, ctx, id, key, j)?;
     Ok(true)
+}
+/// The same type and range rules a live Sound applies to a write.
+fn checked_sound_value(key: &str, value: &Value) -> mlua::Result<Json> {
+    Ok(match key {
+        "SoundId" => {
+            let Value::String(v) = value else {
+                return Err(err("SoundId must be a string"));
+            };
+            if v.as_bytes().contains(&0) {
+                return Err(err("SoundId must not contain NUL"));
+            }
+            if v.as_bytes().len() > 16384 {
+                return Err(err("SoundId is too long"));
+            }
+            json!(v.to_str()?.to_string())
+        }
+        "TimePosition" => {
+            let n = number_value(value)?;
+            if !(0.0..=86400.0).contains(&n) {
+                return Err(err("TimePosition must be between 0 and 86400 seconds"));
+            }
+            json!(n)
+        }
+        "PlaybackSpeed" => {
+            let n = number_value(value)? as f32 as f64;
+            if !n.is_finite() || !(0.0..=1000.0).contains(&n) {
+                return Err(err("PlaybackSpeed must be finite and between 0 and 1000"));
+            }
+            json!(n)
+        }
+        "Volume" => {
+            let n = number_value(value)? as f32 as f64;
+            if !n.is_finite() || !(0.0..=10.0).contains(&n) {
+                return Err(err("Volume must be finite and between 0 and 10"));
+            }
+            json!(n)
+        }
+        "Playing" | "Looped" => {
+            let Value::Boolean(v) = value else {
+                return Err(err(if key == "Playing" { "Playing must be boolean" } else { "Looped must be boolean" }));
+            };
+            json!(*v)
+        }
+        _ => return Err(err("not a writable Sound property")),
+    })
 }
 macro_rules! sound_setter_adapter {
     ($fn_name:ident,$property:literal) => {
@@ -1272,8 +1996,18 @@ macro_rules! sound_setter_adapter {
 sound_setter_adapter!(set_sound_id, "SoundId");
 sound_setter_adapter!(set_sound_time_position, "TimePosition");
 sound_setter_adapter!(set_sound_speed, "PlaybackSpeed");
+sound_setter_adapter!(set_sound_volume, "Volume");
 sound_setter_adapter!(set_sound_playing, "Playing");
 sound_setter_adapter!(set_sound_looped, "Looped");
+fn set_sound_readonly(
+    lua: &Lua,
+    ctx: &WorldRef,
+    id: &str,
+    key: &str,
+    value: Value,
+) -> mlua::Result<bool> {
+    sound_setter(lua, ctx, id, key, value)
+}
 fn number_value(value: &Value) -> mlua::Result<f64> {
     let n = match value {
         Value::Number(n) => *n,
@@ -1306,11 +2040,7 @@ fn animator_is_local_character(ctx: &WorldRef, animator: &str) -> bool {
         if id == character {
             return true;
         }
-        current = ctx
-            .borrow()
-            .nodes
-            .get(&id)
-            .and_then(|node| node.parent.clone());
+        current = ctx.borrow().nodes.parent(&id).flatten();
         guard += 1;
         if guard > 100_000 {
             break;
@@ -1582,14 +2312,12 @@ impl UserData for TrackHandle {
                     "AnimationPlayed",
                     vec![track_value.clone()],
                 )?;
-                let parent = {
-                    snapshot
-                        .world
-                        .borrow()
-                        .nodes
-                        .get(&snapshot.animator)
-                        .and_then(|n| n.parent.clone())
-                };
+                let parent = snapshot
+                    .world
+                    .borrow()
+                    .nodes
+                    .parent(&snapshot.animator)
+                    .flatten();
                 if let Some(parent) = parent {
                     playback_event(
                         lua,
@@ -1771,7 +2499,7 @@ fn animator_load(
             in_workspace = true;
             break;
         }
-        current = ctx.borrow().nodes.get(&node).and_then(|n| n.parent.clone());
+        current = ctx.borrow().nodes.parent(&node).flatten();
         guard += 1;
         if guard > 100_000 {
             break;
@@ -1783,6 +2511,7 @@ fn animator_load(
     let animator = animator_for(lua, ctx, id, true)?;
     let reference = animation_content_reference(ctx, &animation)?;
     let mut store = ensure_store(lua);
+    prune_tracks(&mut store.tracks);
     if store.tracks.len() >= 256 {
         return Err(err("animation track limit exceeded"));
     }
@@ -1839,9 +2568,7 @@ fn animator_for(lua: &Lua, ctx: &WorldRef, id: &str, create: bool) -> mlua::Resu
         return Err(err("Animator, Humanoid or AnimationController required"));
     }
     for child in world::children(ctx, id) {
-        if world::is_a(ctx, &child, "Animator")
-            && !ctx.borrow().nodes.get(&child).is_none_or(|n| n.destroyed)
-        {
+        if world::is_a(ctx, &child, "Animator") && ctx.borrow().nodes.is_live(&child) {
             return Ok(child);
         }
     }
@@ -2135,31 +2862,36 @@ fn ensure_store(lua: &Lua) -> mlua::AppDataRefMut<'_, Store> {
 }
 
 pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+    if matches!(lua.globals().get::<Value>("Enum")?, Value::Nil) {
+        super::enums::install(lua)?;
+    }
     let ti = lua.create_table()?;
     ti.set("new", lua.create_function(tween_info_new)?)?;
     lua.globals().set("TweenInfo", ti)?;
     super::signals::install(lua, ctx)?;
     world::register_method(ctx, "TweenService", "Create", tween_create);
     world::register_method(ctx, "TweenService", "GetValue", tween_get_value);
-    for name in ["Play", "Pause", "Resume", "Stop"] {
-        world::register_method(
-            ctx,
-            "Sound",
-            name,
-            match name {
-                "Play" => sound_play,
-                "Pause" => sound_pause,
-                "Resume" => sound_resume,
-                _ => sound_stop,
-            },
-        );
+    for (name, method) in [
+        ("Play", sound_play as world::Method),
+        ("Pause", sound_pause),
+        ("Resume", sound_resume),
+        ("Stop", sound_stop),
+        ("play", sound_play),
+        ("pause", sound_pause),
+        ("stop", sound_stop),
+    ] {
+        world::register_method(ctx, "Sound", name, method);
     }
     for (key, getter) in [
-        ("IsLoaded", get_sound_is_loaded as world::Getter),
+        ("SoundId", get_sound_id as world::Getter),
+        ("IsLoaded", get_sound_is_loaded),
         ("IsPlaying", get_sound_is_playing),
         ("Playing", get_sound_playing),
         ("TimeLength", get_sound_time_length),
         ("TimePosition", get_sound_time_position),
+        ("PlaybackSpeed", get_sound_speed),
+        ("Volume", get_sound_volume),
+        ("Looped", get_sound_looped),
         ("IsPaused", get_sound_is_paused),
         ("isPlaying", get_sound_is_playing_legacy),
         ("Loaded", get_sound_loaded_signal),
@@ -2176,10 +2908,14 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         ("SoundId", set_sound_id as world::Setter),
         ("TimePosition", set_sound_time_position),
         ("PlaybackSpeed", set_sound_speed),
+        ("Volume", set_sound_volume),
         ("Playing", set_sound_playing),
         ("Looped", set_sound_looped),
     ] {
         world::register_setter(ctx, key, setter);
+    }
+    for key in ["IsLoaded", "TimeLength", "IsPlaying", "isPlaying", "IsPaused"] {
+        world::register_keyed_setter(ctx, key, set_sound_readonly);
     }
     for class in ["Animator", "Humanoid", "AnimationController"] {
         world::register_method(ctx, class, "LoadAnimation", animator_load);
@@ -2261,82 +2997,145 @@ pub fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
         })();
         if let Err(error) = applied {
             s.last_error = Some(error.to_string());
+            s.starts = Vec::new();
             s.state = 5;
             notify(lua, &mut s, 5)?;
             continue;
         }
         if done {
+            s.starts = Vec::new();
             s.state = 4;
             notify(lua, &mut s, 4)?;
         }
     }
+    let wk = world_key(ctx);
+    let mut sound_events: Vec<(String, &'static str, Vec<Value>, Option<bool>, Option<f64>, Option<f64>)> =
+        Vec::new();
     for sound in &mut store.sounds {
+        if sound.world_key != wk {
+            continue;
+        }
+        if !ctx.borrow().nodes.is_live(&sound.id) {
+            sound.id = String::new();
+            sound.asset = String::new();
+            sound.pending = None;
+            sound.pending_action = None;
+            continue;
+        }
         let decoded = sound.pending.as_ref().map(|rx| rx.try_recv());
+        let mut waiting_decode = false;
         match decoded {
             Some(Ok(Some(duration))) => {
                 sound.pending = None;
                 sound.loaded = true;
                 sound.duration = Some(duration);
-                playback_event(lua, ctx, &sound.id, "Loaded", vec![])?;
+                sound_events.push((
+                    sound.id.clone(),
+                    "Loaded",
+                    vec![Value::String(lua.create_string(&sound.asset)?)],
+                    None,
+                    None,
+                    Some(duration),
+                ));
                 if let Some(action) = sound.pending_action.take() {
                     sound.playing = true;
-                    playback_event(
-                        lua,
-                        ctx,
-                        &sound.id,
-                        if action == "Play" {
-                            "Played"
-                        } else {
-                            "Resumed"
-                        },
+                    sound_events.push((
+                        sound.id.clone(),
+                        if action == "Play" { "Played" } else { "Resumed" },
                         vec![Value::String(lua.create_string(&sound.asset)?)],
-                    )?;
+                        Some(true),
+                        None,
+                        None,
+                    ));
                 }
             }
             Some(Ok(None)) | Some(Err(mpsc::TryRecvError::Disconnected)) => {
                 sound.pending = None;
                 sound.loaded = false;
                 sound.pending_action = None;
+                if sound.playing {
+                    sound.playing = false;
+                    sound_events.push((sound.id.clone(), "", Vec::new(), Some(false), None, None));
+                }
             }
-            Some(Err(mpsc::TryRecvError::Empty)) | None => {}
+            Some(Err(mpsc::TryRecvError::Empty)) => {
+                waiting_decode = true;
+            }
+            None => {}
         }
-        if !sound.playing || !sound.loaded {
+        if waiting_decode || !sound.playing {
             continue;
         }
-        let Some(duration) = sound.duration else {
-            sound.playing = false;
-            continue;
-        };
-        if duration <= 0. {
-            sound.playing = false;
+        if elapsed <= 0. || sound.speed <= 0. {
             continue;
         }
-        sound.position += elapsed * sound.speed;
-        if sound.position >= duration {
-            if sound.looped {
-                let count = (sound.position / duration).floor().max(1.) as u64;
-                sound.loops = sound.loops.saturating_add(count);
-                sound.position %= duration;
-                playback_event(
-                    lua,
-                    ctx,
-                    &sound.id,
-                    "DidLoop",
-                    vec![
-                        Value::String(lua.create_string(&sound.asset)?),
-                        Value::Integer(sound.loops.min(i64::MAX as u64) as i64),
-                    ],
-                )?;
-            } else {
+        let prev_pos = sound.position;
+        sound.position = (sound.position + elapsed * sound.speed).min(86400. * 1024.);
+        if let Some(duration) = sound.duration {
+            if duration <= 0. {
                 sound.position = 0.;
+                sound.requested_position = 0.;
                 sound.playing = false;
-                playback_event(
-                    lua,
-                    ctx,
-                    &sound.id,
+                sound_events.push((
+                    sound.id.clone(),
                     "Ended",
                     vec![Value::String(lua.create_string(&sound.asset)?)],
-                )?;
+                    Some(false),
+                    Some(0.),
+                    None,
+                ));
+                continue;
+            }
+            if sound.position >= duration {
+                if sound.looped {
+                    let count = (sound.position / duration).floor().max(1.) as u64;
+                    sound.loops = sound.loops.saturating_add(count);
+                    sound.position %= duration;
+                    sound_events.push((
+                        sound.id.clone(),
+                        "DidLoop",
+                        vec![
+                            Value::String(lua.create_string(&sound.asset)?),
+                            Value::Integer(sound.loops.min(i64::MAX as u64) as i64),
+                        ],
+                        None,
+                        Some(sound.position),
+                        None,
+                    ));
+                } else {
+                    sound.position = 0.;
+                    sound.requested_position = 0.;
+                    sound.playing = false;
+                    sound_events.push((
+                        sound.id.clone(),
+                        "Ended",
+                        vec![Value::String(lua.create_string(&sound.asset)?)],
+                        Some(false),
+                        Some(0.),
+                        None,
+                    ));
+                }
+            } else if (sound.position - prev_pos).abs() > f64::EPSILON {
+                sound_events.push((
+                    sound.id.clone(),
+                    "",
+                    Vec::new(),
+                    None,
+                    Some(sound.position),
+                    None,
+                ));
+            }
+        } else {
+            sound.position = sound.position.min(86400.);
+            if (sound.position - prev_pos).abs() > f64::EPSILON {
+                sound_events.push((
+                    sound.id.clone(),
+                    "",
+                    Vec::new(),
+                    None,
+                    Some(sound.position),
+                    None,
+                ));
             }
         }
     }
@@ -2444,9 +3243,25 @@ pub fn step(lua: &Lua, ctx: &WorldRef, elapsed: f64) -> mlua::Result<()> {
     }
     // Missing local asset bytes remain unloaded; known clips run their actual
     // keyframe/marker timelines and audio advances only when duration is known.
-    store.sounds.retain(|s| !s.id.is_empty());
-    store.tracks.retain(|t| !t.borrow().id.is_empty());
+    prune_tweens(&mut store.tweens);
+    prune_sounds(&mut store.sounds, false);
+    prune_tracks(&mut store.tracks);
     drop(store);
+    drain_retired_signals(lua);
+    for (sound_id, event_name, args, playing_update, pos_update, loaded_duration) in sound_events {
+        if let Some(duration) = loaded_duration {
+            let _ = world::set_engine_property(ctx, &sound_id, "IsLoaded", json!(true), None);
+            let _ = world::set_engine_property(ctx, &sound_id, "TimeLength", json!(duration), None);
+            if lua.app_data_ref::<super::signals::SignalHubRef>().is_some() {
+                world::emit_property_changed(lua, ctx, &sound_id, "IsLoaded")?;
+                world::emit_property_changed(lua, ctx, &sound_id, "TimeLength")?;
+            }
+        }
+        sync_sound_feedback(lua, ctx, &sound_id, playing_update, pos_update)?;
+        if !event_name.is_empty() {
+            playback_event(lua, ctx, &sound_id, event_name, args)?;
+        }
+    }
     animation_poses::step(lua, ctx)?;
     animation_fetch::step(lua)?;
     Ok(())

@@ -211,7 +211,7 @@ fn script_thread_owner_metadata_is_isolated_between_luau_vms() {
 
 #[test]
 fn ordinary_coroutines_inherit_calling_script_and_running_script_visibility() {
-    let (lua, scheduler, world, script) = setup();
+    let (lua, scheduler, _world, script) = setup();
     let environment = lua.create_table().unwrap();
     environment.set("script", script.clone()).unwrap();
     let fallback = lua.create_table().unwrap();

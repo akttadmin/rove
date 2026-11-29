@@ -50,9 +50,16 @@ impl SessionDelta {
     }
 
     pub(crate) fn has_shared_field(&self, index: usize, key: &str) -> bool {
-        self.shared
+        if self.shared.is_empty() {
+            return false;
+        }
+        let start = self
+            .shared
+            .partition_point(|binding| binding.action_index < index);
+        self.shared[start..]
             .iter()
-            .any(|binding| binding.action_index == index && binding.property == key)
+            .take_while(|binding| binding.action_index == index)
+            .any(|binding| binding.property == key)
     }
 
     pub(crate) fn action_owned(&self, index: usize) -> Result<Value, String> {
@@ -63,18 +70,30 @@ impl SessionDelta {
             .and_then(|actions| actions.get(index))
             .ok_or("journal action missing")?
             .clone();
-        if let Some(binding) = self.creates.iter().find(|binding| binding.action_index == index) {
-            crate::replication::materialize_created_properties(&mut action, binding)
-                .map_err(|error| error.to_string())?;
-        }
-        for binding in self
-            .shared
-            .iter()
-            .filter(|binding| binding.action_index == index)
+        if let Ok(create_pos) = self
+            .creates
+            .binary_search_by_key(&index, |binding| binding.action_index)
         {
-            if crate::lightweight::omitted(&binding.property) { continue; }
-            crate::replication::materialize_shared_property(&mut action, binding)
-                .map_err(|error| error.to_string())?;
+            crate::replication::materialize_created_properties(
+                &mut action,
+                &self.creates[create_pos],
+            )
+            .map_err(|error| error.to_string())?;
+        }
+        if !self.shared.is_empty() {
+            let start = self
+                .shared
+                .partition_point(|binding| binding.action_index < index);
+            for binding in self.shared[start..]
+                .iter()
+                .take_while(|binding| binding.action_index == index)
+            {
+                if crate::lightweight::omitted(&binding.property) {
+                    continue;
+                }
+                crate::replication::materialize_shared_property(&mut action, binding)
+                    .map_err(|error| error.to_string())?;
+            }
         }
         crate::lightweight::filter_action(&mut action);
         Ok(action)
@@ -133,8 +152,8 @@ impl DerefMut for SessionDelta {
     fn deref_mut(&mut self) -> &mut Value {
         if !self.shared.is_empty() || !self.creates.is_empty() {
             self.compact = <Self as Deref>::deref(self).clone();
-            self.shared.clear();
-            self.creates.clear();
+            self.shared = Vec::new();
+            self.creates = Vec::new();
             self.eager = OnceLock::new();
         }
         &mut self.compact
@@ -224,6 +243,8 @@ pub struct SessionCore {
     instance_state: crate::instance_state::Receiver,
     world: Option<WorldStore>,
     journal: ReplayJournal<SessionRecord>,
+    max_records: usize,
+    max_bytes: usize,
     next_packet_sequence: u64,
     committed_packets: u64,
     rejected_packets: u64,
@@ -250,10 +271,48 @@ impl SessionCore {
             },
             world: None,
             journal: ReplayJournal::with_limits(max_records, max_bytes)?,
+            max_records,
+            max_bytes,
             next_packet_sequence: 1,
             committed_packets: 0,
             rejected_packets: 0,
         })
+    }
+
+    /// Reset all session state (schema, world, ISR stamps, and journal) and
+    /// reclaim tracking allocations while preserving configured journal limits.
+    pub fn reset(&mut self) -> Result<(), JournalError> {
+        let journal = ReplayJournal::with_limits(self.max_records, self.max_bytes)?;
+        self.decoder = None;
+        self.world = None;
+        self.instance_state.reset();
+        self.journal = journal;
+        self.next_packet_sequence = 1;
+        self.committed_packets = 0;
+        self.rejected_packets = 0;
+        Ok(())
+    }
+
+    /// Reset world, shared-string table, ISR tracking stamps, and journal while
+    /// keeping the installed schema ready for a new globals + join stream.
+    pub fn reset_world(&mut self) -> Result<(), JournalError> {
+        let journal = ReplayJournal::with_limits(self.max_records, self.max_bytes)?;
+        if let Some(decoder) = self.decoder.as_mut() {
+            decoder.reset_state();
+        }
+        self.world = None;
+        self.instance_state.reset();
+        self.journal = journal;
+        self.next_packet_sequence = 1;
+        self.committed_packets = 0;
+        self.rejected_packets = 0;
+        Ok(())
+    }
+
+    /// Drop any per-instance ISR tracking state for `id` and shrink tracking
+    /// capacity if load factor fell below threshold.
+    pub fn remove_instance(&mut self, id: &str) {
+        self.instance_state.remove_instance(id);
     }
 
     /// Install an already parsed schema, useful for controlled integrations
@@ -310,12 +369,10 @@ impl SessionCore {
         decoder
             .validate_globals(&globals)
             .map_err(|error| SessionError::InvalidPacket(error.to_string()))?;
-        let base = self
-            .world
-            .as_ref()
-            .map(Clone::clone)
-            .unwrap_or_else(empty_world);
-        let mut staged_world = base;
+        let mut staged_world = match self.world.as_ref() {
+            Some(existing) => existing.clone(),
+            None => empty_world(),
+        };
         staged_world
             .apply_delta(&globals.world_delta)
             .map_err(SessionError::InvalidWorld)?;
@@ -347,8 +404,11 @@ impl SessionCore {
         self.decoder
             .as_mut()
             .expect("decoder checked above")
-            .commit_globals(&globals)
+            .commit_globals_validated(&globals)
             .map_err(|error| SessionError::InvalidPacket(error.to_string()))?;
+        if staged_world.is_empty() {
+            self.instance_state.clear_stamps();
+        }
         self.world = Some(staged_world);
         self.next_packet_sequence = next_packet_sequence;
         self.committed_packets += 1;
@@ -370,58 +430,108 @@ impl SessionCore {
     /// Malformed or stale datagrams are counted without ending the connection.
     /// Journal failures leave both the world and timestamp fences unchanged.
     pub fn ingest_instance_state(&mut self, payload: &[u8]) -> Result<Option<IngestOutcome>, SessionError> {
-        let (Some(decoder), Some(world)) = (self.decoder.as_ref(), self.world.clone()) else {
-            self.instance_state.unavailable();
-            return Ok(None);
+        let transaction = {
+            let (Some(decoder), Some(world_ref)) = (self.decoder.as_ref(), self.world.as_ref())
+            else {
+                self.instance_state.unavailable();
+                return Ok(None);
+            };
+            let view = world_ref.view();
+            let Some(mut prepared) = self.instance_state.prepare(payload, &decoder.schema, &view)
+            else {
+                self.rejected_packets = self.rejected_packets.saturating_add(1);
+                return Ok(None);
+            };
+            if prepared.records.is_empty() {
+                return Ok(None);
+            }
+            let transaction = decoder
+                .instance_state_transaction(std::mem::take(&mut prepared.records))
+                .map_err(|error| SessionError::InvalidPacket(error.to_string()))?;
+            decoder
+                .validate_commit(&transaction.packet)
+                .map_err(|error| SessionError::InvalidPacket(error.to_string()))?;
+            (transaction, prepared)
         };
-        let Some(mut prepared) = self.instance_state.prepare(payload, &decoder.schema, &world.view()) else {
-            self.rejected_packets = self.rejected_packets.saturating_add(1);
-            return Ok(None);
-        };
-        if prepared.records.is_empty() { return Ok(None); }
-        let transaction = decoder.instance_state_transaction(std::mem::take(&mut prepared.records))
-            .map_err(|error| SessionError::InvalidPacket(error.to_string()))?;
-        decoder.validate_commit(&transaction.packet)
-            .map_err(|error| SessionError::InvalidPacket(error.to_string()))?;
-        let outcome = self.commit_compact_transaction(161, transaction, &world)?;
+        let (transaction, prepared) = transaction;
+        let outcome = self.commit_compact_transaction(161, transaction)?;
         self.instance_state.committed(prepared);
         Ok(Some(outcome))
     }
 
     fn ingest_replication(&mut self, payload: &[u8]) -> Result<IngestOutcome, SessionError> {
         let decoder = self.decoder.as_ref().ok_or(SessionError::SchemaRequired)?;
-        let world = self.world.clone().ok_or(SessionError::GlobalsRequired)?;
+        if self.world.is_none() {
+            return Err(SessionError::GlobalsRequired);
+        }
         let transaction = decoder
             .packet_compact(payload)
             .map_err(|error| SessionError::InvalidPacket(error.to_string()))?;
         decoder
             .validate_commit(&transaction.packet)
             .map_err(|error| SessionError::InvalidPacket(error.to_string()))?;
-        self.commit_compact_transaction(PACKET_REPLICATION, transaction, &world)
+        self.commit_compact_transaction(PACKET_REPLICATION, transaction)
     }
 
     fn commit_compact_transaction(
         &mut self,
         kind: u8,
         compact: crate::replication::CompactPacketTransaction,
-        current_world: &WorldStore,
     ) -> Result<IngestOutcome, SessionError> {
-        let mut staged_world = current_world.clone();
+        let mut staged_world = self
+            .world
+            .as_ref()
+            .ok_or(SessionError::GlobalsRequired)?
+            .clone();
+        let prev_world_len = staged_world.len();
         {
             let decoder = self.decoder.as_ref().ok_or(SessionError::SchemaRequired)?;
-            let shared = decoder.shared_payload_resolver(&compact.packet);
-            staged_world
-                .apply_compact_delta_with_creates(
-                    &compact.packet.world_delta, Some(&shared),
-                    &compact.shared_properties, &compact.created_properties,
-                )
-                .map_err(SessionError::InvalidWorld)?;
+            let needs_shared_resolver = decoder.shared_string_count() > 0
+                || !compact.packet.shared_additions.is_empty();
+            if needs_shared_resolver {
+                let shared = decoder.shared_payload_resolver(&compact.packet);
+                staged_world
+                    .apply_compact_delta_with_creates(
+                        &compact.packet.world_delta,
+                        Some(&shared),
+                        &compact.shared_properties,
+                        &compact.created_properties,
+                    )
+                    .map_err(SessionError::InvalidWorld)?;
+            } else {
+                staged_world
+                    .apply_compact_delta_with_creates(
+                        &compact.packet.world_delta,
+                        None,
+                        &compact.shared_properties,
+                        &compact.created_properties,
+                    )
+                    .map_err(SessionError::InvalidWorld)?;
+            }
         }
         // Keep the same immutable shared payloads in the accepted journal.
         // The staged apply has validated every placeholder and action index.
         let mut transaction = compact.packet;
-        let shared = compact.shared_properties;
-        let creates = compact.created_properties;
+        let mut shared = compact.shared_properties;
+        let mut creates = compact.created_properties;
+        crate::replication::shrink_vec_excess(&mut shared);
+        crate::replication::shrink_vec_excess(&mut creates);
+        let mut compact_delta = std::mem::take(&mut transaction.world_delta);
+        if let Some(actions) = compact_delta.get_mut("actions").and_then(Value::as_array_mut) {
+            crate::replication::shrink_vec_excess(actions);
+        }
+        let mut events = std::mem::take(&mut transaction.events);
+        let mut pings = std::mem::take(&mut transaction.pings);
+        let mut tags = std::mem::take(&mut transaction.tags);
+        let mut regions = std::mem::take(&mut transaction.regions);
+        let mut metadata = std::mem::take(&mut transaction.metadata);
+        let mut property_changes = std::mem::take(&mut transaction.property_changes);
+        crate::replication::shrink_vec_excess(&mut events);
+        crate::replication::shrink_vec_excess(&mut pings);
+        crate::replication::shrink_vec_excess(&mut tags);
+        crate::replication::shrink_vec_excess(&mut regions);
+        crate::replication::shrink_vec_excess(&mut metadata);
+        crate::replication::shrink_vec_excess(&mut property_changes);
         let packet_sequence = self.next_packet_sequence;
         let next_packet_sequence = packet_sequence
             .checked_add(1)
@@ -431,20 +541,21 @@ impl SessionCore {
             packet_kind: kind,
             world_sequence,
             world_delta: SessionDelta {
-                compact: std::mem::take(&mut transaction.world_delta),
+                compact: compact_delta,
                 shared,
                 creates,
                 eager: OnceLock::new(),
             },
-            events: std::mem::take(&mut transaction.events),
-            pings: std::mem::take(&mut transaction.pings),
-            tags: std::mem::take(&mut transaction.tags),
-            regions: std::mem::take(&mut transaction.regions),
-            metadata: std::mem::take(&mut transaction.metadata),
-            property_changes: std::mem::take(&mut transaction.property_changes),
+            events,
+            pings,
+            tags,
+            regions,
+            metadata,
+            property_changes,
         });
         let estimate = estimate_record(&record);
-        self.journal
+        let appended = self
+            .journal
             .append_arc(packet_sequence, record, estimate)
             .map_err(|failure| SessionError::Journal(failure.error))?;
         // The replay record owns the complete accepted delta. Keeping its
@@ -454,8 +565,11 @@ impl SessionCore {
         self.decoder
             .as_mut()
             .expect("decoder checked above")
-            .commit(&transaction)
+            .commit_validated(&transaction)
             .map_err(|error| SessionError::InvalidPacket(error.to_string()))?;
+        if kind == PACKET_REPLICATION {
+            self.reconcile_despawned_instances(&appended.value, prev_world_len, &staged_world);
+        }
         self.world = Some(staged_world);
         self.next_packet_sequence = next_packet_sequence;
         self.committed_packets += 1;
@@ -463,6 +577,57 @@ impl SessionCore {
             packet_sequence,
             world_sequence,
         })
+    }
+
+    fn reconcile_despawned_instances(
+        &mut self,
+        record: &SessionRecord,
+        prev_world_len: usize,
+        staged_world: &WorldStore,
+    ) {
+        if self.instance_state.tracked_len() == 0 {
+            return;
+        }
+        if staged_world.is_empty() {
+            self.instance_state.clear_stamps();
+            return;
+        }
+        let mut create_count = 0usize;
+        let mut remove_count = 0usize;
+        let actions = record.world_delta.lifecycle_actions().unwrap_or(&[]);
+        for action in actions {
+            match action.get("kind").and_then(Value::as_str) {
+                Some("create") => create_count += 1,
+                Some("remove") => remove_count += 1,
+                _ => {}
+            }
+        }
+        let has_gc_or_region_unload = record.metadata.iter().any(|meta| {
+            matches!(
+                meta.get("kind").and_then(Value::as_str),
+                Some("remove_region" | "remove_instance_gc" | "delete_pure_object")
+            )
+        });
+        if remove_count == 0 && !has_gc_or_region_unload {
+            return;
+        }
+        // If a streaming unload burst (>= 8 removes), region/GC unload, or
+        // parent-container removal cascaded to child nodes, prune against the
+        // live WorldView and shrink capacity immediately.
+        let new_world_len = staged_world.len();
+        let exact_leaf_accounting =
+            prev_world_len.saturating_add(create_count) == new_world_len.saturating_add(remove_count);
+        if remove_count >= 8 || has_gc_or_region_unload || !exact_leaf_accounting {
+            self.instance_state.prune_for_world(&staged_world.view());
+        } else {
+            for action in actions {
+                if action.get("kind").and_then(Value::as_str) == Some("remove") {
+                    if let Some(id) = action.get("id").and_then(Value::as_str) {
+                        self.instance_state.remove_instance(id);
+                    }
+                }
+            }
+        }
     }
 
     pub fn retain(&mut self, after_sequence: u64) -> Result<ReaderId, JournalError> {
@@ -887,5 +1052,210 @@ mod tests {
         assert_eq!(session.journal_stats(), journal_before);
         session.acknowledge(reader, 1).unwrap();
         session.release(reader).unwrap();
+    }
+
+    #[test]
+    fn multi_property_part_joins_pack_eagerly_and_despawn_bursts_reclaim_capacity() {
+        let part_schema = Schema {
+            version: 3,
+            flags: 0,
+            enums: Vec::<EnumDesc>::new(),
+            classes: vec![
+                ClassDesc {
+                    id: 0,
+                    name: "Part".into(),
+                    properties: vec![0, 1, 2],
+                    events: vec![],
+                    isr_properties: vec![3],
+                    unknown_u16: 0,
+                },
+                ClassDesc {
+                    id: 1,
+                    name: "Model".into(),
+                    properties: vec![0],
+                    events: vec![],
+                    isr_properties: vec![],
+                    unknown_u16: 0,
+                },
+            ],
+            properties: vec![
+                PropertyDesc {
+                    id: 0,
+                    class: 0,
+                    name: "Name".into(),
+                    type_id: 49,
+                    enum_id: None,
+                    lr_type: None,
+                },
+                PropertyDesc {
+                    id: 1,
+                    class: 0,
+                    name: "Anchored".into(),
+                    type_id: 9,
+                    enum_id: None,
+                    lr_type: None,
+                },
+                PropertyDesc {
+                    id: 2,
+                    class: 0,
+                    name: "Transparency".into(),
+                    type_id: 11,
+                    enum_id: None,
+                    lr_type: None,
+                },
+                PropertyDesc {
+                    id: 3,
+                    class: 0,
+                    name: "ReplicationPV".into(),
+                    type_id: 57,
+                    enum_id: None,
+                    lr_type: None,
+                },
+            ],
+            events: vec![],
+            strings: vec![],
+            names: vec!["Part".into(), "ChunkModel".into()],
+            lr_types: vec![],
+            parent_property_id: 4,
+            decoded_bytes: 0,
+        };
+
+        let mut session =
+            SessionCore::with_schema(part_schema.clone(), 16, 4 * 1024 * 1024).unwrap();
+        session.set_instance_state_legacy_pv(true);
+        session.ingest(&empty_globals()).unwrap();
+        let reader = session.retain(0).unwrap();
+
+        // Build one join packet creating parent Model (1:1) and 200 multi-property
+        // child Parts (1:10..=1:209) whose per-part eager JSON size (~158 B) is well
+        // below the old 512-byte threshold.
+        let mut join_pkt = vec![131, 2, 1];
+        join_pkt.extend_from_slice(&1u32.to_le_bytes());
+        join_pkt.extend_from_slice(&1u16.to_le_bytes()); // Model
+        join_pkt.extend_from_slice(&[0, 128 | 1, 255, 255, 0]); // Name="ChunkModel", nil parent
+        for idx in 10..210u32 {
+            join_pkt.extend_from_slice(&[2, 1]);
+            join_pkt.extend_from_slice(&idx.to_le_bytes());
+            join_pkt.extend_from_slice(&0u16.to_le_bytes()); // Part
+            // Group 2: Name = "Part" (schema name 0), Anchored = true, Transparency = 0.25
+            join_pkt.extend_from_slice(&[0, 128, 1, 1, 2]);
+            join_pkt.extend_from_slice(&0.25f32.to_le_bytes());
+            join_pkt.extend_from_slice(&[255, 255, 1]);
+            join_pkt.extend_from_slice(&1u32.to_le_bytes()); // parent = 1:1
+        }
+        join_pkt.push(0);
+        session.ingest(&join_pkt).unwrap();
+
+        let rows = session.read_after(reader, 0, 8).unwrap();
+        let join_receipt = &rows[1].value;
+        // All 200 multi-property Parts must be packed in `creates`; only Name stays in header!
+        assert_eq!(join_receipt.world_delta.creates.len(), 200);
+        assert!(join_receipt.world_delta.eager.get().is_none());
+        let first_part_props = join_receipt.world_delta.lifecycle_actions().unwrap()[1]["node"]
+            ["properties"]
+            .as_object()
+            .unwrap();
+        assert_eq!(first_part_props.len(), 1);
+        assert_eq!(first_part_props.get("Name"), Some(&json!("Part")));
+        // Binary-searched action_owned must materialize full properties without inflating eager.
+        let materialized = join_receipt.world_delta.action_owned(150).unwrap();
+        assert_eq!(materialized["node"]["properties"]["Anchored"], json!(true));
+        assert_eq!(materialized["node"]["properties"]["Transparency"], json!(0.25));
+        assert!(join_receipt.world_delta.eager.get().is_none());
+        session
+            .acknowledge(reader, rows.last().unwrap().sequence)
+            .unwrap();
+
+        // Apply ISR movement for all 200 Parts so Receiver.stamps grows >= 200.
+        let mut isr = vec![161];
+        isr.extend_from_slice(&50u32.to_le_bytes());
+        isr.extend_from_slice(&1u32.to_le_bytes());
+        isr.extend_from_slice(&i32::MAX.to_le_bytes());
+        isr.extend_from_slice(&200u16.to_le_bytes());
+        isr.extend_from_slice(&[0, 0]);
+        for idx in 10..210u32 {
+            isr.push(1);
+            isr.extend_from_slice(&idx.to_le_bytes());
+            isr.extend_from_slice(&0u16.to_le_bytes());
+            isr.extend_from_slice(&1u16.to_le_bytes());
+            isr.extend_from_slice(&1u64.to_le_bytes());
+            isr.extend_from_slice(&1u16.to_le_bytes());
+            isr.push(0xe1);
+        }
+        assert!(session.ingest_instance_state(&isr).unwrap().is_some());
+        assert_eq!(session.instance_state.tracked_len(), 200);
+        let peak_cap = session.instance_state.stamps_capacity();
+        assert!(peak_cap >= 200);
+
+        // Removing the single parent Model (1:1) cascades to all 200 child Parts;
+        // SessionCore must prune all 200 stamps and shrink capacity to 0 immediately.
+        let mut rm_parent = vec![131, 1, 1];
+        rm_parent.extend_from_slice(&1u32.to_le_bytes());
+        rm_parent.push(0);
+        session.ingest(&rm_parent).unwrap();
+        assert_eq!(session.instance_state.tracked_len(), 0);
+        assert_eq!(session.instance_state.stamps_capacity(), 0);
+
+        // Spawn 200 root Parts, apply ISR, then unload 196 via opcode 27 batched_remove.
+        let mut spawn2 = vec![131];
+        for idx in 500..700u32 {
+            spawn2.extend_from_slice(&[2, 1]);
+            spawn2.extend_from_slice(&idx.to_le_bytes());
+            spawn2.extend_from_slice(&0u16.to_le_bytes());
+            spawn2.extend_from_slice(&[1, 0, 2]);
+            spawn2.extend_from_slice(&0.5f32.to_le_bytes());
+            spawn2.extend_from_slice(&[255, 255, 0]);
+        }
+        spawn2.push(0);
+        let r2 = session.read_after(reader, 2, 8).unwrap();
+        session
+            .acknowledge(reader, r2.last().unwrap().sequence)
+            .unwrap();
+        session.ingest(&spawn2).unwrap();
+
+        let mut isr2 = vec![161];
+        isr2.extend_from_slice(&60u32.to_le_bytes());
+        isr2.extend_from_slice(&1u32.to_le_bytes());
+        isr2.extend_from_slice(&i32::MAX.to_le_bytes());
+        isr2.extend_from_slice(&200u16.to_le_bytes());
+        isr2.extend_from_slice(&[0, 0]);
+        for idx in 500..700u32 {
+            isr2.push(1);
+            isr2.extend_from_slice(&idx.to_le_bytes());
+            isr2.extend_from_slice(&0u16.to_le_bytes());
+            isr2.extend_from_slice(&1u16.to_le_bytes());
+            isr2.extend_from_slice(&1u64.to_le_bytes());
+            isr2.extend_from_slice(&1u16.to_le_bytes());
+            isr2.push(0xe1);
+        }
+        assert!(session.ingest_instance_state(&isr2).unwrap().is_some());
+        let peak_cap2 = session.instance_state.stamps_capacity();
+        assert!(peak_cap2 >= 200);
+
+        let mut batch_rm = vec![131, 27];
+        batch_rm.extend_from_slice(&196u32.to_le_bytes());
+        for idx in 504..700u32 {
+            batch_rm.push(1);
+            batch_rm.extend_from_slice(&idx.to_le_bytes());
+        }
+        batch_rm.push(0);
+        let r3 = session.read_after(reader, 4, 8).unwrap();
+        session
+            .acknowledge(reader, r3.last().unwrap().sequence)
+            .unwrap();
+        session.ingest(&batch_rm).unwrap();
+        assert_eq!(session.instance_state.tracked_len(), 4);
+        assert!(session.instance_state.stamps_capacity() <= 64);
+
+        session.release(reader).unwrap();
+        session.reset_world().unwrap();
+        assert!(session.schema_installed());
+        assert!(session.world_view().is_none());
+        assert_eq!(session.instance_state.stamps_capacity(), 0);
+        assert_eq!(session.decoder.as_ref().unwrap().shared_capacity(), 0);
+
+        session.reset().unwrap();
+        assert!(!session.schema_installed());
+        assert_eq!(session.committed_packets(), 0);
     }
 }

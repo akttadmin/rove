@@ -21,10 +21,12 @@ impl Write for Budget {
 
 pub(super) fn clone_record(node: &Node, baseline: Json, curve: Json) -> Json {
     let mut record = json!({"id":node.id,"class_name":node.class_name,"name":node.name,
-        "parent":node.parent,"properties":node.properties,"attributes":node.attributes,
+        "parent":node.parent,"attributes":node.attributes,
         "attributes_known":node.attributes_known,"collection_tags":node.collection_tags,
         "collection_tags_known":node.collection_tags_known,"property_revisions":super::revisions_to_json(&node.revisions),
         "destroyed":false,"server_owned":false});
+    // Clones of local instances share constructor defaults; see write_row_properties.
+    super::write_row_properties(record.as_object_mut().unwrap(), &node.properties);
     if !baseline.is_null() {
         record["model_scale_baseline"] = baseline;
     }
@@ -128,9 +130,11 @@ pub(crate) fn apply_scale_batch(
         for (key, value) in &write.fields {
             w.local_revision = w.local_revision.wrapping_add(1).max(1);
             let revision = w.local_revision;
-            let node = w.nodes.get_mut(&write.id).unwrap();
-            node.local_overrides.insert(key.clone(), value.clone());
-            node.local_revision = revision;
+            // Scale fields never change a header field: keep an untouched
+            // received part as its shared record plus this data.
+            let data = w.nodes.data_mut(&write.id).unwrap();
+            data.local_overrides.insert(key.clone(), value.clone());
+            data.local_revision = revision;
         }
     }
     w.scale_state = state;

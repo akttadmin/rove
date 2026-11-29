@@ -40,7 +40,9 @@ unsafe extern "C-unwind" fn interrupt(state: *mut ffi::lua_State, gc: i32) {
         return;
     }
     if Instant::now() >= budget.deadline {
-        if unsafe { ffi::lua_isyieldable(state) } != 0 {
+        if unsafe { ffi::lua_isyieldable(state) } != 0
+            && unsafe { ffi::lua_checkstack(state, 2) } != 0
+        {
             budget.preempted.set(true);
             unsafe {
                 // A normal Lua yield is deliberately distinguishable from

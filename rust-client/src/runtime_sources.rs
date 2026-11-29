@@ -12,17 +12,24 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, VecDeque},
     fs,
+    io::Write,
     path::{Component, Path, PathBuf},
+    sync::{Arc, OnceLock},
 };
 
 const MAX_NODES: usize = 20_000;
 const MAX_CATALOG_ENTRIES: usize = 16384;
 const MAX_CATALOG_BYTES: usize = 16 * 1024 * 1024;
-const MAX_SOURCE_BYTES: usize = 128 * 1024;
+const MAX_SOURCE_BYTES: usize = crate::bytecode_format::MAX_BYTES;
 const MAX_BUILTIN_ENTRIES: usize = 256;
 const MAX_BUILTIN_BYTES: usize = 2 * 1024 * 1024;
 const BYTECODE_PROVENANCE: &str = "pinned_builtin_luau_0_705";
 const BYTECODE_COMMIT: &str = "93c83a46d7c6c1b040e58e82ef167340a7db1aef";
+const PINNED_CLASS_PARENTS_JSON: &str = include_str!("../../runtime/class-parents-745.json");
+
+static PINNED_CLASS_PARENTS_MAP: OnceLock<Arc<HashMap<String, String>>> = OnceLock::new();
+static PINNED_CLASS_PARENTS_VALUE: OnceLock<Arc<Value>> = OnceLock::new();
+static PINNED_BUILTIN_PLAYER_SCRIPTS: OnceLock<Arc<Value>> = OnceLock::new();
 
 #[derive(Debug)]
 pub enum RuntimeSourceError {
@@ -44,6 +51,143 @@ impl From<std::io::Error> for RuntimeSourceError {
     }
 }
 type Result<T> = std::result::Result<T, RuntimeSourceError>;
+
+struct ByteCounter(usize);
+impl Write for ByteCounter {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+    #[inline]
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[inline]
+fn json_encoded_len(value: &Value) -> Result<usize> {
+    let mut counter = ByteCounter(0);
+    serde_json::to_writer(&mut counter, value)
+        .map_err(|e| RuntimeSourceError::Invalid(e.to_string()))?;
+    Ok(counter.0)
+}
+
+#[inline]
+fn pinned_repo_root() -> &'static Path {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("workspace root parent of rust-client")
+}
+
+fn is_pinned_repo_root(repo_root: &Path) -> bool {
+    let pinned = pinned_repo_root();
+    if repo_root == pinned {
+        return true;
+    }
+    static PINNED_CANONICAL: OnceLock<Option<PathBuf>> = OnceLock::new();
+    let Some(pinned_canon) = PINNED_CANONICAL
+        .get_or_init(|| fs::canonicalize(pinned).ok())
+        .as_ref()
+    else {
+        return false;
+    };
+    if repo_root == pinned_canon.as_path() {
+        return true;
+    }
+    fs::canonicalize(repo_root)
+        .ok()
+        .is_some_and(|candidate| candidate == *pinned_canon)
+}
+
+fn parse_class_parents_map(bytes: &[u8]) -> Result<HashMap<String, String>> {
+    let root: Value = serde_json::from_slice(bytes)
+        .map_err(|e| RuntimeSourceError::Invalid(format!("invalid class-parent JSON: {e}")))?;
+    let parents = root
+        .get("parents")
+        .and_then(Value::as_object)
+        .ok_or_else(|| {
+            RuntimeSourceError::Invalid("class-parent file has no parents object".into())
+        })?;
+    let mut filtered = HashMap::with_capacity(parents.len());
+    for (class, parent) in parents {
+        if let Some(parent) = parent.as_str() {
+            filtered.insert(class.clone(), parent.to_owned());
+        }
+    }
+    filtered.shrink_to_fit();
+    Ok(filtered)
+}
+
+/// Borrow the immutable pinned `runtime/class-parents-745.json` map with zero disk I/O
+/// or per-call allocations after one-time initialization.
+pub fn pinned_class_parents_map() -> &'static HashMap<String, String> {
+    PINNED_CLASS_PARENTS_MAP
+        .get_or_init(|| {
+            Arc::new(
+                parse_class_parents_map(PINNED_CLASS_PARENTS_JSON.as_bytes())
+                    .expect("pinned runtime/class-parents-745.json must be valid"),
+            )
+        })
+        .as_ref()
+}
+
+/// Return a cheap `Arc` handle to the cached pinned `class-parents-745` map.
+pub fn pinned_class_parents_arc() -> Arc<HashMap<String, String>> {
+    Arc::clone(PINNED_CLASS_PARENTS_MAP.get_or_init(|| {
+        Arc::new(
+            parse_class_parents_map(PINNED_CLASS_PARENTS_JSON.as_bytes())
+                .expect("pinned runtime/class-parents-745.json must be valid"),
+        )
+    }))
+}
+
+/// Borrow the immutable pinned `runtime/class-parents-745.json` JSON object value.
+pub fn pinned_class_parents_value() -> &'static Value {
+    PINNED_CLASS_PARENTS_VALUE
+        .get_or_init(|| {
+            let map = pinned_class_parents_map();
+            let mut object = Map::with_capacity(map.len());
+            for (class, parent) in map {
+                object.insert(class.clone(), Value::String(parent.clone()));
+            }
+            Arc::new(Value::Object(object))
+        })
+        .as_ref()
+}
+
+/// Return a cheap `Arc` handle to the cached pinned `class-parents-745` JSON object value.
+pub fn pinned_class_parents_value_arc() -> Arc<Value> {
+    let _ = pinned_class_parents_value();
+    Arc::clone(
+        PINNED_CLASS_PARENTS_VALUE
+            .get()
+            .expect("pinned class parents value initialized"),
+    )
+}
+
+/// Borrow the validated pinned `PlayerScripts` bundle cached in process memory.
+pub fn pinned_builtin_player_scripts() -> Result<&'static Value> {
+    if let Some(cached) = PINNED_BUILTIN_PLAYER_SCRIPTS.get() {
+        return Ok(cached.as_ref());
+    }
+    let loaded = Arc::new(load_builtin_player_scripts_from_disk(pinned_repo_root())?);
+    let _ = PINNED_BUILTIN_PLAYER_SCRIPTS.set(loaded);
+    Ok(PINNED_BUILTIN_PLAYER_SCRIPTS
+        .get()
+        .expect("pinned builtin scripts initialized")
+        .as_ref())
+}
+
+/// Return a cheap `Arc` handle to the validated pinned `PlayerScripts` bundle.
+pub fn pinned_builtin_player_scripts_arc() -> Result<Arc<Value>> {
+    let _ = pinned_builtin_player_scripts()?;
+    Ok(Arc::clone(
+        PINNED_BUILTIN_PLAYER_SCRIPTS
+            .get()
+            .expect("pinned builtin scripts initialized"),
+    ))
+}
 
 /// Values supplied by one runtime owner. Optional fields remain omitted when unknown.
 #[derive(Clone, Debug, Default)]
@@ -78,8 +222,8 @@ impl RuntimeSourceMetadata {
             class_parents: Some(load_class_parents(repo_root)?),
             // Python currently emits these as known-empty maps; do not invent
             // constructor values from incomplete packet state.
-            defaults: Some(json!({})),
-            default_origins: Some(json!({})),
+            defaults: Some(Value::Object(Map::new())),
+            default_origins: Some(Value::Object(Map::new())),
             script_sources: script_catalog.map(validate_catalog).transpose()?,
             ..Self::default()
         };
@@ -129,7 +273,7 @@ pub fn resolve_local_player(snapshot: &Value, user_id: u64) -> Result<Option<Str
     if nodes.len() > MAX_NODES {
         return invalid("world snapshot exceeds 20000 nodes");
     }
-    let mut matches = Vec::new();
+    let mut matches: Option<&str> = None;
     for node in nodes {
         let Some(object) = node.as_object() else {
             return invalid("world node must be an object");
@@ -151,17 +295,23 @@ pub fn resolve_local_player(snapshot: &Value, user_id: u64) -> Result<Option<Str
                 .ok_or_else(|| {
                     RuntimeSourceError::Invalid("matching Player has no valid instance id".into())
                 })?;
-            matches.push(id.to_owned());
+            if matches.is_some() {
+                return invalid("multiple replicated Players match the issued UserId");
+            }
+            matches = Some(id);
         }
     }
-    match matches.len() {
-        0 => Ok(None),
-        1 => Ok(matches.pop()),
-        _ => invalid("multiple replicated Players match the issued UserId"),
-    }
+    Ok(matches.map(str::to_owned))
 }
 
 pub fn load_class_parents(repo_root: &Path) -> Result<Value> {
+    if is_pinned_repo_root(repo_root) {
+        return Ok(pinned_class_parents_value().clone());
+    }
+    load_class_parents_from_disk(repo_root)
+}
+
+fn load_class_parents_from_disk(repo_root: &Path) -> Result<Value> {
     let path = repo_root.join("runtime/class-parents-745.json");
     let root: Value = read_json(&path)?;
     let parents = root
@@ -170,7 +320,7 @@ pub fn load_class_parents(repo_root: &Path) -> Result<Value> {
         .ok_or_else(|| {
             RuntimeSourceError::Invalid("class-parent file has no parents object".into())
         })?;
-    let mut filtered = Map::new();
+    let mut filtered = Map::with_capacity(parents.len());
     for (class, parent) in parents {
         if let Some(parent) = parent.as_str() {
             filtered.insert(class.clone(), Value::String(parent.to_owned()));
@@ -201,14 +351,10 @@ pub fn validate_catalog(value: &Value) -> Result<Value> {
         }
         if let Some(source) = object.get("source").and_then(Value::as_str) {
             if source.len() > MAX_SOURCE_BYTES {
-                return invalid("script source exceeds 128 KiB");
+                return invalid("script source exceeds 8 MiB");
             }
         }
-        bytes = bytes.saturating_add(
-            serde_json::to_vec(entry)
-                .map_err(|e| RuntimeSourceError::Invalid(e.to_string()))?
-                .len(),
-        );
+        bytes = bytes.saturating_add(json_encoded_len(entry)?);
         if bytes > MAX_CATALOG_BYTES {
             return invalid("script catalog exceeds 16 MiB");
         }
@@ -238,16 +384,17 @@ impl ScriptCatalogCache {
             self.touch(id);
             return Ok(&self.entries[id].1);
         }
-        let size = serde_json::to_vec(&entry)
-            .map_err(|e| RuntimeSourceError::Invalid(e.to_string()))?
-            .len();
+        let size = json_encoded_len(&entry)?;
         if size > MAX_SOURCE_BYTES {
-            return invalid("cached script entry exceeds 128 KiB");
+            return invalid("cached script entry exceeds 8 MiB");
         }
         if let Some((_, _, old)) = self.entries.remove(id) {
             self.bytes = self.bytes.saturating_sub(old);
         }
-        self.order.retain(|key| key != id);
+        if let Some(pos) = self.order.iter().position(|key| key == id) {
+            self.order.remove(pos);
+        }
+        let mut evicted = false;
         while self.entries.len() >= MAX_CATALOG_ENTRIES
             || self.bytes.saturating_add(size) > MAX_CATALOG_BYTES
         {
@@ -256,17 +403,50 @@ impl ScriptCatalogCache {
             };
             if let Some((_, _, old_size)) = self.entries.remove(&oldest) {
                 self.bytes = self.bytes.saturating_sub(old_size);
+                evicted = true;
             }
         }
+        if evicted {
+            self.reclaim_excess_capacity(self.entries.len() + 1);
+        }
         self.bytes += size;
-        self.order.push_back(id.to_owned());
-        self.entries.insert(id.to_owned(), (digest, entry, size));
+        let owned_id = id.to_owned();
+        self.order.push_back(owned_id.clone());
+        self.entries.insert(owned_id, (digest, entry, size));
         Ok(&self.entries[id].1)
     }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.entries.shrink_to(0);
+        self.order.clear();
+        self.order.shrink_to(0);
+        self.bytes = 0;
+    }
+
+    fn reclaim_excess_capacity(&mut self, next_len: usize) {
+        let min_cap = next_len.max(16);
+        if self.entries.capacity() > min_cap.saturating_mul(4) {
+            self.entries.shrink_to(min_cap);
+        }
+        if self.order.capacity() > min_cap.saturating_mul(4) {
+            self.order.shrink_to(min_cap);
+        }
+    }
+
     fn touch(&mut self, id: &str) {
-        self.order.retain(|key| key != id);
+        if self.order.back().is_some_and(|key| key == id) {
+            return;
+        }
+        if let Some(pos) = self.order.iter().position(|key| key == id) {
+            if let Some(existing) = self.order.remove(pos) {
+                self.order.push_back(existing);
+                return;
+            }
+        }
         self.order.push_back(id.to_owned());
     }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }
@@ -279,10 +459,18 @@ impl ScriptCatalogCache {
 }
 
 /// Load the pinned client-owned PlayerScripts, checking manifests and hashes
-/// before exposing any source or bytecode. The caller should retain this bundle
-/// once per runtime session (the Python host uses a one-entry process cache).
+/// before exposing any source or bytecode. Cached in `OnceLock` for the pinned
+/// repository root so repeated sessions and validations perform zero disk I/O.
 pub fn load_builtin_player_scripts(repo_root: &Path) -> Result<Value> {
+    if is_pinned_repo_root(repo_root) {
+        return pinned_builtin_player_scripts().cloned();
+    }
+    load_builtin_player_scripts_from_disk(repo_root)
+}
+
+fn load_builtin_player_scripts_from_disk(repo_root: &Path) -> Result<Value> {
     let bundle = repo_root.join("vendor/roblox-player-scripts-745");
+    let canonical_bundle = bundle.canonicalize()?;
     let provenance: Value = read_json(&bundle.join("provenance.json"))?;
     let bytecode_manifest: Value = read_json(&bundle.join("bytecode-v6-manifest.json"))?;
     let compiler = bytecode_manifest
@@ -313,47 +501,51 @@ pub fn load_builtin_player_scripts(repo_root: &Path) -> Result<Value> {
         .ok_or_else(|| {
             RuntimeSourceError::Invalid("builtin bytecode manifest has no file table".into())
         })?;
-    let mut compiled = HashMap::new();
+    let mut compiled = HashMap::with_capacity(bc_rows.len());
     for row in bc_rows {
         let path = row
             .get("path")
             .and_then(Value::as_str)
             .ok_or_else(|| RuntimeSourceError::Invalid("invalid bytecode manifest path".into()))?;
-        if compiled.insert(path.to_owned(), row).is_some() {
+        if compiled.insert(path, row).is_some() {
             return invalid("builtin bytecode manifest contains duplicate paths");
         }
     }
-    let mut files = HashMap::new();
+    let mut files = HashMap::with_capacity(file_rows.len());
+    let mut lua_file_count = 0usize;
     for row in file_rows {
         let relative = row
             .get("path")
             .and_then(Value::as_str)
             .ok_or_else(|| RuntimeSourceError::Invalid("invalid builtin source path".into()))?;
-        let path = safe_bundle_path(&bundle, relative)?;
+        let path = safe_bundle_path(&bundle, &canonical_bundle, relative)?;
         let raw = fs::read(path)?;
         let expected = row.get("sha256").and_then(Value::as_str).ok_or_else(|| {
             RuntimeSourceError::Invalid("source manifest entry lacks hash".into())
         })?;
-        if hex(&Sha256::digest(&raw)) != expected {
+        let digest = hex(&Sha256::digest(&raw));
+        if digest != expected {
             return invalid("builtin source differs from its pinned source hash");
         }
         let text = String::from_utf8(raw)
             .map_err(|_| RuntimeSourceError::Invalid("builtin source is not UTF-8".into()))?;
-        files.insert(relative.to_owned(), text);
+        if relative.ends_with(".lua") {
+            lua_file_count += 1;
+        }
+        files.insert(relative.to_owned(), (text, digest));
     }
-    let expected_bc: Vec<_> = files
-        .keys()
-        .filter(|p| p.ends_with(".lua"))
-        .cloned()
-        .collect();
-    if expected_bc.len() != compiled.len() || expected_bc.iter().any(|p| !compiled.contains_key(p))
+    if lua_file_count != compiled.len()
+        || files
+            .keys()
+            .filter(|p| p.ends_with(".lua"))
+            .any(|p| !compiled.contains_key(p.as_str()))
     {
         return invalid("builtin bytecode manifest does not exactly cover Lua sources");
     }
     let topology = topology_roots(&bundle)?;
-    let mut nodes: HashMap<Vec<String>, Value> = HashMap::new();
+    let mut nodes: HashMap<Vec<String>, Value> = HashMap::with_capacity(lua_file_count * 2);
     let mut total = 0usize;
-    for (path, source) in &files {
+    for (path, (source, source_sha256)) in &files {
         if !path.ends_with(".lua") {
             continue;
         }
@@ -375,19 +567,33 @@ pub fn load_builtin_player_scripts(repo_root: &Path) -> Result<Value> {
         for depth in 1..names.len() {
             nodes
                 .entry(names[..depth].to_vec())
-                .or_insert(json!({"class_name":"Folder"}));
+                .or_insert_with(|| json!({"class_name":"Folder"}));
         }
-        let mut node = json!({"class_name": if names.len() == 1 { topology.get(&names[0]).map(String::as_str).unwrap_or("ModuleScript") } else { "ModuleScript" }, "source":source,
-            "repository_path":format!("scripts/PlayerScripts/{path}"), "source_sha256":hex(&Sha256::digest(source.as_bytes()))});
-        let bc = compiled[path].as_object().expect("validated manifest row");
-        if bc.get("source_sha256").and_then(Value::as_str) != node["source_sha256"].as_str() {
+        let class_name = if names.len() == 1 {
+            topology
+                .get(&names[0])
+                .map(String::as_str)
+                .unwrap_or("ModuleScript")
+        } else {
+            "ModuleScript"
+        };
+        let mut node = json!({
+            "class_name": class_name,
+            "source": source,
+            "repository_path": format!("scripts/PlayerScripts/{path}"),
+            "source_sha256": source_sha256,
+        });
+        let bc = compiled[path.as_str()]
+            .as_object()
+            .expect("validated manifest row");
+        if bc.get("source_sha256").and_then(Value::as_str) != Some(source_sha256.as_str()) {
             return invalid("builtin bytecode source hash mismatch");
         }
         let bc_path = bc
             .get("bytecode_path")
             .and_then(Value::as_str)
             .ok_or_else(|| RuntimeSourceError::Invalid("builtin bytecode path missing".into()))?;
-        let bytecode = fs::read(safe_bundle_path(&bundle, bc_path)?)?;
+        let bytecode = fs::read(safe_bundle_path(&bundle, &canonical_bundle, bc_path)?)?;
         if hex(&Sha256::digest(&bytecode))
             != bc
                 .get("bytecode_sha256")
@@ -408,11 +614,7 @@ pub fn load_builtin_player_scripts(repo_root: &Path) -> Result<Value> {
         node["bytecode_type_version"] = json!(3);
         node["bytecode_provenance"] = json!(BYTECODE_PROVENANCE);
         node["bytecode_compiler_commit"] = json!(BYTECODE_COMMIT);
-        total = total.saturating_add(
-            serde_json::to_vec(&node)
-                .map_err(|e| RuntimeSourceError::Invalid(e.to_string()))?
-                .len(),
-        );
+        total = total.saturating_add(json_encoded_len(&node)?);
         if nodes.len() >= MAX_BUILTIN_ENTRIES || total > MAX_BUILTIN_BYTES {
             return invalid("builtin PlayerScripts bundle exceeds native limits");
         }
@@ -489,14 +691,13 @@ fn read_json5_trailing_commas(path: &Path) -> Result<Value> {
     serde_json::from_str(&out)
         .map_err(|e| RuntimeSourceError::Invalid(format!("invalid JSON {}: {e}", path.display())))
 }
-fn safe_bundle_path(bundle: &Path, relative: &str) -> Result<PathBuf> {
+fn safe_bundle_path(bundle: &Path, canonical_bundle: &Path, relative: &str) -> Result<PathBuf> {
     let rel = Path::new(relative);
     if rel.components().any(|c| !matches!(c, Component::Normal(_))) {
         return invalid("invalid builtin asset path");
     }
-    let base = bundle.canonicalize()?;
     let path = bundle.join(rel).canonicalize()?;
-    if !path.starts_with(base) {
+    if !path.starts_with(canonical_bundle) {
         return invalid("builtin asset escapes its pinned bundle");
     }
     Ok(path)
@@ -590,11 +791,81 @@ mod tests {
                 > 100
         );
         let bundle = load_builtin_player_scripts(&root()).unwrap();
-        assert!(bundle.as_array().unwrap().len() > 0);
+        assert!(!bundle.as_array().unwrap().is_empty());
         for entry in bundle.as_array().unwrap() {
             if entry.get("bytecode_hex").is_some() {
                 assert_eq!(entry["bytecode_provenance"], BYTECODE_PROVENANCE);
             }
         }
+    }
+
+    #[test]
+    fn pinned_catalog_caches_match_uncached_disk_loads_and_share_pointers() {
+        let repo = root();
+        let disk_parents = load_class_parents_from_disk(&repo).unwrap();
+        let cached_parents_val = pinned_class_parents_value();
+        assert_eq!(cached_parents_val, &disk_parents);
+        assert_eq!(&load_class_parents(&repo).unwrap(), cached_parents_val);
+        assert!(std::ptr::eq(
+            pinned_class_parents_map(),
+            pinned_class_parents_map()
+        ));
+        assert!(Arc::ptr_eq(
+            &pinned_class_parents_arc(),
+            &pinned_class_parents_arc()
+        ));
+        assert!(Arc::ptr_eq(
+            &pinned_class_parents_value_arc(),
+            &pinned_class_parents_value_arc()
+        ));
+
+        let parents_map = pinned_class_parents_map();
+        assert_eq!(parents_map.len(), disk_parents.as_object().unwrap().len());
+        for (class, parent) in disk_parents.as_object().unwrap() {
+            assert_eq!(parents_map.get(class).map(String::as_str), parent.as_str());
+        }
+
+        let disk_builtins = load_builtin_player_scripts_from_disk(&repo).unwrap();
+        let cached_builtins = pinned_builtin_player_scripts().unwrap();
+        assert_eq!(cached_builtins, &disk_builtins);
+        assert!(std::ptr::eq(
+            cached_builtins,
+            pinned_builtin_player_scripts().unwrap()
+        ));
+        assert_eq!(&load_builtin_player_scripts(&repo).unwrap(), cached_builtins);
+
+        let missing = repo.join("__nonexistent_rove_repo_root__");
+        assert!(load_class_parents(&missing).is_err());
+        assert!(load_builtin_player_scripts(&missing).is_err());
+    }
+
+    #[test]
+    fn byte_counter_matches_to_vec_and_script_cache_reclaims_capacity() {
+        let sample = json!({
+            "source": "local x = 'hello\\nworld\\t\"quoted\"'\nreturn x",
+            "provenance": "received_source",
+            "nested": [1, 2, true, null, {"unicode": "é"}]
+        });
+        assert_eq!(
+            json_encoded_len(&sample).unwrap(),
+            serde_json::to_vec(&sample).unwrap().len()
+        );
+
+        let mut cache = ScriptCatalogCache::default();
+        for i in 0..200 {
+            let id = format!("s:{i}");
+            cache
+                .get_or_insert(&id, id.as_bytes(), json!({"source": "return 1"}))
+                .unwrap();
+        }
+        assert_eq!(cache.len(), 200);
+        let peak_entries_cap = cache.entries.capacity();
+        assert!(peak_entries_cap >= 200);
+
+        cache.clear();
+        assert!(cache.is_empty());
+        assert_eq!(cache.estimated_bytes(), 0);
+        assert_eq!(cache.entries.capacity(), 0);
+        assert_eq!(cache.order.capacity(), 0);
     }
 }

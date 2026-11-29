@@ -4,6 +4,7 @@ use std::{
     cell::RefCell,
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     rc::Rc,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -15,8 +16,69 @@ mod deadline_interrupt;
 pub type SchedulerRef = Rc<RefCell<Scheduler>>;
 
 const MAX_PENDING: usize = 16_384;
+const MIN_RETAINED_CAPACITY: usize = 32;
 const MAX_WAIT_SECONDS: f64 = 86_400.0;
 const NONYIELDING_LIMIT: Duration = Duration::from_secs(2);
+
+#[inline]
+fn empty_owner() -> Arc<str> {
+    static EMPTY: OnceLock<Arc<str>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::from("")))
+}
+
+#[inline]
+fn arc_owner_from_str(owner: &str) -> Arc<str> {
+    if owner.is_empty() {
+        empty_owner()
+    } else {
+        Arc::from(owner)
+    }
+}
+
+#[inline]
+fn arc_owner_from_string(owner: String) -> Arc<str> {
+    if owner.is_empty() {
+        empty_owner()
+    } else {
+        Arc::from(owner)
+    }
+}
+
+#[inline]
+fn shrink_vec<T>(items: &mut Vec<T>) {
+    if items.capacity() > MIN_RETAINED_CAPACITY
+        && items.len().saturating_mul(4) < items.capacity()
+    {
+        items.shrink_to(items.len().saturating_mul(2).max(MIN_RETAINED_CAPACITY));
+    }
+}
+
+#[inline]
+fn shrink_vec_deque<T>(items: &mut VecDeque<T>) {
+    if items.capacity() > MIN_RETAINED_CAPACITY
+        && items.len().saturating_mul(4) < items.capacity()
+    {
+        items.shrink_to(items.len().saturating_mul(2).max(MIN_RETAINED_CAPACITY));
+    }
+}
+
+#[inline]
+fn shrink_hash_map<K: Eq + std::hash::Hash, V>(items: &mut HashMap<K, V>) {
+    if items.capacity() > MIN_RETAINED_CAPACITY
+        && items.len().saturating_mul(4) < items.capacity()
+    {
+        items.shrink_to(items.len().saturating_mul(2).max(MIN_RETAINED_CAPACITY));
+    }
+}
+
+#[inline]
+fn shrink_hash_set<T: Eq + std::hash::Hash>(items: &mut HashSet<T>) {
+    if items.capacity() > MIN_RETAINED_CAPACITY
+        && items.len().saturating_mul(4) < items.capacity()
+    {
+        items.shrink_to(items.len().saturating_mul(2).max(MIN_RETAINED_CAPACITY));
+    }
+}
 
 /// Per-coroutine CPU budget. `total` accumulates active VM time across frames;
 /// waits do not consume CPU budget. `slice` bounds each scheduler resumption.
@@ -130,12 +192,17 @@ pub struct SchedulerSnapshot {
 pub struct Scheduler {
     ready: VecDeque<Pending>,
     sleeping: Vec<Pending>,
+    next_wake_at: Option<Instant>,
     tasks: HashMap<usize, TaskState>,
     outcomes: HashMap<usize, TaskOutcome>,
     outcome_order: VecDeque<usize>,
     diagnostics: HashMap<usize, TaskDiagnostics>,
     diagnostic_order: VecDeque<usize>,
     running: std::collections::HashSet<usize>,
+    waiting_count: usize,
+    done_completed: usize,
+    done_errors: usize,
+    done_cancelled: usize,
     next_sequence: u64,
     last_interactive_sequence: Option<u64>,
     marker: Option<Table>,
@@ -145,6 +212,8 @@ pub struct Scheduler {
     total_preemptions: u64,
     active_policy: Option<TaskPolicy>,
     contexts: Option<Table>,
+    #[cfg(test)]
+    wake_scans: u64,
 }
 
 struct Pending {
@@ -161,29 +230,33 @@ enum Wake {
 }
 
 struct TaskState {
-    cancelled: bool,
-    parked: bool,
     uninterrupted: Duration,
     cpu_elapsed: Duration,
     policy: TaskPolicy,
+    identity: i64,
+    owner: Arc<str>,
+    cancelled: bool,
+    parked: bool,
     retain_outcome: bool,
     interactive_eligible: bool,
-    identity: i64,
-    owner: String,
+    context_cached: bool,
+    parallel: bool,
 }
 
 impl Default for TaskState {
     fn default() -> Self {
         Self {
-            cancelled: false,
-            parked: false,
             uninterrupted: Duration::ZERO,
             cpu_elapsed: Duration::ZERO,
             policy: TaskPolicy::default(),
+            identity: 8,
+            owner: empty_owner(),
+            cancelled: false,
+            parked: false,
             retain_outcome: false,
             interactive_eligible: false,
-            identity: 8,
-            owner: String::new(),
+            context_cached: false,
+            parallel: false,
         }
     }
 }
@@ -205,6 +278,130 @@ impl Scheduler {
         Self::default()
     }
 
+    #[inline]
+    fn push_sleeper(&mut self, item: Pending) {
+        if let Some(due) = item.due {
+            self.next_wake_at = Some(self.next_wake_at.map_or(due, |earliest| earliest.min(due)));
+        }
+        self.sleeping.push(item);
+    }
+
+    fn recompute_next_wake_at(&mut self) {
+        self.next_wake_at = self.sleeping.iter().filter_map(|item| item.due).min();
+    }
+
+    fn remove_queued_thread(&mut self, key: usize) {
+        if !self.ready.is_empty() {
+            self.ready.retain(|item| thread_key(&item.thread) != key);
+        }
+        if !self.sleeping.is_empty() {
+            let earliest = self.next_wake_at;
+            let mut removed_earliest = false;
+            self.sleeping.retain(|item| {
+                if thread_key(&item.thread) == key {
+                    if item.due == earliest {
+                        removed_earliest = true;
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
+            if self.sleeping.is_empty() {
+                self.next_wake_at = None;
+            } else if removed_earliest {
+                self.recompute_next_wake_at();
+            }
+        }
+    }
+
+    #[inline]
+    fn set_task_parked(&mut self, key: usize, parked: bool) -> &mut TaskState {
+        let task = self.tasks.entry(key).or_default();
+        let was_waiting = task.parked && !task.cancelled;
+        task.parked = parked;
+        let now_waiting = task.parked && !task.cancelled;
+        if !was_waiting && now_waiting {
+            self.waiting_count += 1;
+        } else if was_waiting && !now_waiting {
+            self.waiting_count = self.waiting_count.saturating_sub(1);
+        }
+        task
+    }
+
+    #[inline]
+    fn remove_task(&mut self, key: usize) -> Option<TaskState> {
+        let removed = self.tasks.remove(&key);
+        if let Some(ref task) = removed {
+            if task.parked && !task.cancelled {
+                self.waiting_count = self.waiting_count.saturating_sub(1);
+            }
+        }
+        removed
+    }
+
+    #[inline]
+    fn waiting_count(&self) -> usize {
+        self.waiting_count
+    }
+
+    #[inline]
+    fn inc_done(&mut self, state: Option<TaskStateKind>) {
+        match state {
+            Some(TaskStateKind::Completed) => self.done_completed += 1,
+            Some(TaskStateKind::Error) => self.done_errors += 1,
+            Some(TaskStateKind::Cancelled) => self.done_cancelled += 1,
+            _ => {}
+        }
+    }
+
+    #[inline]
+    fn dec_done(&mut self, state: Option<TaskStateKind>) {
+        match state {
+            Some(TaskStateKind::Completed) => {
+                self.done_completed = self.done_completed.saturating_sub(1);
+            }
+            Some(TaskStateKind::Error) => {
+                self.done_errors = self.done_errors.saturating_sub(1);
+            }
+            Some(TaskStateKind::Cancelled) => {
+                self.done_cancelled = self.done_cancelled.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+
+    #[inline]
+    fn remove_diagnostic(&mut self, key: &usize) -> Option<TaskDiagnostics> {
+        let removed = self.diagnostics.remove(key);
+        if let Some(ref row) = removed {
+            self.dec_done(row.state);
+        }
+        removed
+    }
+
+    #[inline]
+    fn maybe_shrink_outcomes(&mut self) {
+        shrink_hash_map(&mut self.outcomes);
+        shrink_vec_deque(&mut self.outcome_order);
+    }
+
+    #[inline]
+    fn maybe_shrink_diagnostics(&mut self) {
+        shrink_hash_map(&mut self.diagnostics);
+        shrink_vec_deque(&mut self.diagnostic_order);
+    }
+
+    #[inline]
+    fn maybe_shrink_buffers(&mut self) {
+        shrink_vec_deque(&mut self.ready);
+        shrink_vec(&mut self.sleeping);
+        shrink_hash_map(&mut self.tasks);
+        self.maybe_shrink_outcomes();
+        self.maybe_shrink_diagnostics();
+        shrink_hash_set(&mut self.running);
+    }
+
     fn ensure_marker(&mut self, lua: &Lua) -> Result<Table> {
         if let Some(marker) = &self.marker {
             return Ok(marker.clone());
@@ -218,7 +415,7 @@ impl Scheduler {
         if let Some(contexts) = &self.contexts {
             return Ok(contexts.clone());
         }
-        let metatable = lua.create_table()?;
+        let metatable = lua.create_table_with_capacity(0, 1)?;
         metatable.set("__mode", "k")?;
         let contexts = lua.create_table()?;
         contexts.set_metatable(Some(metatable))?;
@@ -258,18 +455,21 @@ impl Scheduler {
                     .position(|old| !self.tasks.contains_key(old));
                 let Some(index) = oldest_inactive else { break };
                 if let Some(oldest) = self.diagnostic_order.remove(index) {
-                    self.diagnostics.remove(&oldest);
+                    self.remove_diagnostic(&oldest);
                 }
             }
             if self.diagnostic_order.len() < MAX_PENDING {
                 self.diagnostic_order.push_back(key);
             }
         }
-        self.diagnostics.entry(key).or_default().state = Some(if due.is_some() {
-            TaskStateKind::Sleeping
-        } else {
-            TaskStateKind::Ready
-        });
+        self.set_diagnostic_state(
+            key,
+            if due.is_some() {
+                TaskStateKind::Sleeping
+            } else {
+                TaskStateKind::Ready
+            },
+        );
         let item = Pending {
             thread,
             args,
@@ -279,7 +479,7 @@ impl Scheduler {
         };
         self.next_sequence = self.next_sequence.wrapping_add(1);
         if due.is_some() {
-            self.sleeping.push(item);
+            self.push_sleeper(item);
         } else {
             self.ready.push_back(item);
         }
@@ -290,10 +490,14 @@ impl Scheduler {
         if self.tasks.contains_key(&key) {
             return;
         }
-        self.diagnostics.remove(&key);
-        self.diagnostic_order.retain(|queued| *queued != key);
-        self.outcomes.remove(&key);
-        self.outcome_order.retain(|queued| *queued != key);
+        if self.remove_diagnostic(&key).is_some() {
+            self.diagnostic_order.retain(|queued| *queued != key);
+            self.maybe_shrink_diagnostics();
+        }
+        if self.outcomes.remove(&key).is_some() {
+            self.outcome_order.retain(|queued| *queued != key);
+            self.maybe_shrink_outcomes();
+        }
     }
 
     fn record_error(&mut self, error: String) {
@@ -325,18 +529,36 @@ impl Scheduler {
     }
 
     fn set_diagnostic_state(&mut self, key: usize, state: TaskStateKind) {
-        self.diagnostics.entry(key).or_default().state = Some(state);
+        let previous = {
+            let entry = self.diagnostics.entry(key).or_default();
+            entry.state.replace(state)
+        };
+        self.dec_done(previous);
+        self.inc_done(Some(state));
     }
 
     fn snapshot(&self) -> SchedulerSnapshot {
-        let mut snapshot = SchedulerSnapshot {
+        let ready = self.ready.len();
+        let sleeping = self.sleeping.len();
+        let running = self.running.len();
+        let waiting = self.waiting_count;
+        let done_completed = self.done_completed;
+        let done_errors = self.done_errors;
+        let done_cancelled = self.done_cancelled;
+        SchedulerSnapshot {
             active_tasks: self.tasks.len(),
-            ready: self.ready.len(),
-            sleeping: self.sleeping.len(),
-            running: self.running.len(),
-            cancelled: self.tasks.values().filter(|task| task.cancelled).count(),
-            ready_queue_entries: self.ready.len(),
-            sleeping_queue_entries: self.sleeping.len(),
+            pending_tasks: ready + sleeping + waiting + running,
+            ready,
+            sleeping,
+            waiting,
+            running,
+            cancelled: 0,
+            done: done_completed + done_errors + done_cancelled,
+            done_completed,
+            done_errors,
+            done_cancelled,
+            ready_queue_entries: ready,
+            sleeping_queue_entries: sleeping,
             queue_limit: MAX_PENDING,
             active_task_limit: MAX_PENDING,
             outcome_records: self.outcomes.len(),
@@ -344,25 +566,7 @@ impl Scheduler {
             diagnostic_records: self.diagnostics.len(),
             diagnostic_history_limit: MAX_PENDING,
             ready_owner_attribution_available: false,
-            ..SchedulerSnapshot::default()
-        };
-        snapshot.waiting = self
-            .tasks
-            .values()
-            .filter(|task| task.parked && !task.cancelled)
-            .count();
-        snapshot.pending_tasks =
-            snapshot.ready + snapshot.sleeping + snapshot.waiting + snapshot.running;
-        for diagnostic in self.diagnostics.values() {
-            match diagnostic.state {
-                Some(TaskStateKind::Completed) => snapshot.done_completed += 1,
-                Some(TaskStateKind::Error) => snapshot.done_errors += 1,
-                Some(TaskStateKind::Cancelled) => snapshot.done_cancelled += 1,
-                _ => {}
-            }
         }
-        snapshot.done = snapshot.done_completed + snapshot.done_errors + snapshot.done_cancelled;
-        snapshot
     }
 
     /// Bound diagnostics to counters, sanitized source labels and five sample
@@ -501,6 +705,15 @@ pub fn enqueue_owned(
     args: MultiValue,
     owner: String,
 ) -> Result<Thread> {
+    enqueue_owned_shared(lua, function, args, arc_owner_from_string(owner))
+}
+
+pub(super) fn enqueue_owned_shared(
+    lua: &Lua,
+    function: Function,
+    args: MultiValue,
+    owner: Arc<str>,
+) -> Result<Thread> {
     enqueue_inner(
         lua,
         function,
@@ -565,22 +778,75 @@ pub(super) fn enqueue_module(
         ));
     }
     let thread = enqueue(lua, function, args)?;
-    let owner = format!("script:{module_id}");
+    let owner: Arc<str> = Arc::from(format!("script:{module_id}"));
     let context = current_context(lua, &thread).ok_or_else(|| {
         mlua::Error::RuntimeError("scheduled ModuleScript context is unavailable".into())
     })?;
     // Keep the identity assigned by enqueue() from the requiring coroutine.
     // Only replace source ownership with the ModuleScript whose environment
     // the compiled function actually uses.
-    context.set("owner", owner.clone())?;
+    context.set("owner", owner.as_ref())?;
     context.set("script", module_instance)?;
     if let Some(scheduler) = lua.app_data_ref::<SchedulerRef>().map(|value| value.clone()) {
         if let Some(task) = scheduler.borrow_mut().tasks.get_mut(&thread_key(&thread)) {
             task.owner = owner;
+            task.context_cached = true;
         }
     }
     super::script_threads::retain(lua, &thread)?;
     Ok(thread)
+}
+
+fn context_owner_arc(context: &Table) -> Arc<str> {
+    context
+        .get::<Option<mlua::LuaString>>("owner")
+        .ok()
+        .flatten()
+        .and_then(|value| value.to_str().ok().map(|text| arc_owner_from_str(&text)))
+        .unwrap_or_else(empty_owner)
+}
+
+fn inherit_parent_metadata(
+    state: &Scheduler,
+    parent: &Thread,
+    need_script: bool,
+) -> (i64, Arc<str>, Option<Value>) {
+    if let Some((identity, owner)) = state
+        .tasks
+        .get(&thread_key(parent))
+        .filter(|task| task.context_cached)
+        .map(|task| (task.identity, Arc::clone(&task.owner)))
+    {
+        let script = if need_script && owner.starts_with("script:") {
+            state
+                .contexts
+                .as_ref()
+                .and_then(|contexts| contexts.get::<Option<Table>>(parent.clone()).ok().flatten())
+                .and_then(|ctx| ctx.get::<Value>("script").ok())
+                .filter(|value| !value.is_nil())
+        } else {
+            None
+        };
+        return (identity, owner, script);
+    }
+    let Some(parent_context) = state
+        .contexts
+        .as_ref()
+        .and_then(|contexts| contexts.get::<Option<Table>>(parent.clone()).ok().flatten())
+    else {
+        return (8, empty_owner(), None);
+    };
+    let identity = parent_context.get::<i64>("identity").unwrap_or(8);
+    let owner = context_owner_arc(&parent_context);
+    let script = if need_script && owner.starts_with("script:") {
+        parent_context
+            .get::<Value>("script")
+            .ok()
+            .filter(|value| !value.is_nil())
+    } else {
+        None
+    };
+    (identity, owner, script)
 }
 
 fn enqueue_inner(
@@ -589,7 +855,7 @@ fn enqueue_inner(
     args: MultiValue,
     policy: TaskPolicy,
     retain_outcome: bool,
-    owner: Option<String>,
+    owner: Option<Arc<str>>,
     creator: Option<&Thread>,
 ) -> Result<Thread> {
     if policy.slice.is_zero() || policy.total.is_zero() || policy.non_yielding_limit.is_zero() {
@@ -609,28 +875,21 @@ fn enqueue_inner(
     {
         let mut state = scheduler.borrow_mut();
         let parent_thread = creator.cloned().unwrap_or_else(|| lua.current_thread());
-        let parent_context = state.contexts.as_ref().and_then(|contexts| {
-            contexts
-                .get::<Option<Table>>(parent_thread.clone())
-                .ok()
-                .flatten()
-        });
-        let inherited_identity = parent_context
-            .as_ref()
-            .and_then(|ctx| ctx.get::<i64>("identity").ok())
-            .unwrap_or(8);
-        let inherited_owner = parent_context
-            .as_ref()
-            .and_then(|ctx| ctx.get::<String>("owner").ok())
-            .unwrap_or_default();
         let source_owned = owner
             .as_deref()
             .is_some_and(|value| value.starts_with("script:"));
+        let (inherited_identity, inherited_owner, inherited_script) =
+            inherit_parent_metadata(&state, &parent_thread, !source_owned);
+        let child_identity = match &owner {
+            Some(explicit)
+                if explicit.starts_with("script:")
+                    && explicit.as_ref() != inherited_owner.as_ref() =>
+            {
+                2
+            }
+            _ => inherited_identity,
+        };
         let child_owner = owner.unwrap_or(inherited_owner);
-        let inherited_script = parent_context
-            .as_ref()
-            .and_then(|ctx| ctx.get::<Value>("script").ok())
-            .filter(|value| !value.is_nil());
         let script = if source_owned {
             function
                 .environment()
@@ -641,22 +900,15 @@ fn enqueue_inner(
         } else {
             None
         };
-        let child_identity = if child_owner.starts_with("script:")
-            && child_owner
-                != parent_context
-                    .as_ref()
-                    .and_then(|ctx| ctx.get::<String>("owner").ok())
-                    .unwrap_or_default()
-        {
-            2
-        } else {
-            inherited_identity
-        };
         state.enqueue(thread.clone(), args, None, policy)?;
         let contexts = state.ensure_contexts(lua)?;
-        let context = lua.create_table()?;
+        let hash_slots =
+            1 + usize::from(!child_owner.is_empty()) + usize::from(script.is_some());
+        let context = lua.create_table_with_capacity(0, hash_slots)?;
         context.set("identity", child_identity)?;
-        context.set("owner", child_owner.clone())?;
+        if !child_owner.is_empty() {
+            context.set("owner", child_owner.as_ref())?;
+        }
         if let Some(script) = &script {
             context.set("script", script.clone())?;
         }
@@ -666,6 +918,7 @@ fn enqueue_inner(
             task.interactive_eligible = retain_outcome;
             task.identity = child_identity;
             task.owner = child_owner;
+            task.context_cached = true;
         }
         if script.is_some() {
             super::script_threads::retain(lua, &thread)?;
@@ -678,9 +931,24 @@ fn enqueue_inner(
 /// and direct `coroutine.create` threads use the native default identity 8.
 pub fn thread_identity(lua: &Lua) -> i64 {
     let current = lua.current_thread();
-    current_context(lua, &current)
-        .and_then(|context| context.get::<i64>("identity").ok())
-        .unwrap_or(8)
+    if let Some(scheduler) = lua.app_data_ref::<SchedulerRef>() {
+        let state = scheduler.borrow();
+        if let Some(identity) = state
+            .tasks
+            .get(&thread_key(&current))
+            .filter(|task| task.context_cached)
+            .map(|task| task.identity)
+        {
+            return identity;
+        }
+        return state
+            .contexts
+            .as_ref()
+            .and_then(|contexts| contexts.get::<Option<Table>>(current).ok().flatten())
+            .and_then(|context| context.get::<i64>("identity").ok())
+            .unwrap_or(8);
+    }
+    8
 }
 
 pub fn set_thread_identity(lua: &Lua, identity: i64) -> Result<()> {
@@ -700,6 +968,55 @@ pub fn set_thread_identity(lua: &Lua, identity: i64) -> Result<()> {
     context.set("identity", identity)?;
     if let Some(task) = state.tasks.get_mut(&thread_key(&current)) {
         task.identity = identity;
+    }
+    Ok(())
+}
+
+/// Whether the current coroutine is in the desynchronized (parallel) execution state.
+pub fn is_parallel(lua: &Lua) -> bool {
+    let current = lua.current_thread();
+    let Some(scheduler) = lua.app_data_ref::<SchedulerRef>() else {
+        return false;
+    };
+    let state = scheduler.borrow();
+    if let Some(task) = state.tasks.get(&thread_key(&current)) {
+        return task.parallel;
+    }
+    state
+        .contexts
+        .as_ref()
+        .and_then(|contexts| contexts.get::<Option<Table>>(current).ok().flatten())
+        .and_then(|ctx| ctx.get::<bool>("parallel").ok())
+        .unwrap_or(false)
+}
+
+/// Switch the current coroutine between desynchronized (`true`) and synchronized (`false`) state.
+pub fn set_parallel(lua: &Lua, parallel: bool) -> Result<()> {
+    let current = lua.current_thread();
+    let scheduler = lua
+        .app_data_ref::<SchedulerRef>()
+        .ok_or_else(|| mlua::Error::RuntimeError("scheduler is not installed".into()))?
+        .clone();
+    let mut state = scheduler.borrow_mut();
+    let key = thread_key(&current);
+    let in_tasks = if let Some(task) = state.tasks.get_mut(&key) {
+        task.parallel = parallel;
+        true
+    } else {
+        false
+    };
+    if let Some(contexts) = state.contexts.clone() {
+        if let Some(ctx) = contexts.get::<Option<Table>>(current.clone())? {
+            ctx.set("parallel", parallel)?;
+            return Ok(());
+        }
+    }
+    if parallel && !in_tasks {
+        let contexts = state.ensure_contexts(lua)?;
+        let ctx = lua.create_table_with_capacity(0, 2)?;
+        ctx.set("identity", 8i64)?;
+        ctx.set("parallel", true)?;
+        contexts.set(current, ctx)?;
     }
     Ok(())
 }
@@ -725,9 +1042,22 @@ pub(super) fn current_context(lua: &Lua, thread: &Thread) -> Option<Table> {
 }
 
 pub(super) fn script_for_thread(lua: &Lua, thread: &Thread) -> Option<Value> {
-    let context = current_context(lua, thread)?;
-    let owner = context.get::<String>("owner").ok()?;
-    if !owner.starts_with("script:") {
+    let scheduler = lua.app_data_ref::<SchedulerRef>()?;
+    let contexts = {
+        let state = scheduler.borrow();
+        if state
+            .tasks
+            .get(&thread_key(thread))
+            .is_some_and(|task| task.context_cached && !task.owner.starts_with("script:"))
+        {
+            return None;
+        }
+        state.contexts.clone()?
+    };
+    drop(scheduler);
+    let context: Table = contexts.get(thread.clone()).ok().flatten()?;
+    let owner = context.get::<Option<mlua::LuaString>>("owner").ok().flatten()?;
+    if !owner.to_str().ok()?.starts_with("script:") {
         return None;
     }
     context
@@ -764,10 +1094,13 @@ pub(super) fn destroy_script_owners(lua: &Lua, ids: &[String]) -> Result<std::co
     let mut preserved = std::collections::HashSet::new();
     for row in contexts.pairs::<Thread, Table>() {
         let (thread, context) = row?;
-        let Ok(owner) = context.get::<String>("owner") else {
+        let Ok(Some(owner_str)) = context.get::<Option<mlua::LuaString>>("owner") else {
             continue;
         };
-        if !owners.contains(&owner) {
+        let Ok(owner) = owner_str.to_str() else {
+            continue;
+        };
+        if !owners.contains(owner.as_ref()) {
             continue;
         }
         if thread_key(&thread) == current_key {
@@ -790,13 +1123,16 @@ fn install_thread_context(
     scheduler: &SchedulerRef,
     thread: &Thread,
     identity: i64,
-    owner: String,
+    owner: &str,
     script: Option<Value>,
 ) -> Result<()> {
     let contexts = scheduler.borrow_mut().ensure_contexts(lua)?;
-    let context = lua.create_table()?;
+    let hash_slots = 1 + usize::from(!owner.is_empty()) + usize::from(script.is_some());
+    let context = lua.create_table_with_capacity(0, hash_slots)?;
     context.set("identity", identity)?;
-    context.set("owner", owner)?;
+    if !owner.is_empty() {
+        context.set("owner", owner)?;
+    }
     if let Some(script) = script {
         context.set("script", script)?;
     }
@@ -817,14 +1153,10 @@ pub fn resume(lua: &Lua, thread: Thread, args: MultiValue) -> Result<()> {
     let key = thread_key(&thread);
     let policy = {
         let mut state = scheduler.borrow_mut();
-        state.ready.retain(|item| thread_key(&item.thread) != key);
-        state
-            .sleeping
-            .retain(|item| thread_key(&item.thread) != key);
-        let task = state.tasks.get_mut(&key);
-        if let Some(task) = task {
-            task.parked = false;
-            task.policy
+        state.remove_queued_thread(key);
+        if let Some(policy) = state.tasks.get(&key).map(|task| task.policy) {
+            state.set_task_parked(key, false);
+            policy
         } else {
             state.active_policy.unwrap_or_default()
         }
@@ -841,11 +1173,8 @@ pub fn park(lua: &Lua, thread: &Thread) -> Result<()> {
         .clone();
     let mut state = scheduler.borrow_mut();
     let key = thread_key(thread);
-    state.ready.retain(|item| thread_key(&item.thread) != key);
-    state
-        .sleeping
-        .retain(|item| thread_key(&item.thread) != key);
-    state.tasks.entry(key).or_default().parked = true;
+    state.remove_queued_thread(key);
+    state.set_task_parked(key, true);
     state.set_diagnostic_state(key, TaskStateKind::Waiting);
     Ok(())
 }
@@ -888,6 +1217,7 @@ pub fn take_outcome(scheduler: &SchedulerRef, thread: &Thread) -> Option<TaskOut
     let outcome = state.outcomes.remove(&key);
     if outcome.is_some() {
         state.outcome_order.retain(|item| *item != key);
+        state.maybe_shrink_outcomes();
     }
     outcome
 }
@@ -940,37 +1270,37 @@ pub fn install(lua: &Lua, scheduler: &SchedulerRef) -> Result<()> {
             let started = Instant::now();
             let policy = current_policy(lua);
             let parent = lua.current_thread();
-            let parent_context = current_context(lua, &parent);
-            let identity = parent_context
-                .as_ref()
-                .and_then(|ctx| ctx.get::<i64>("identity").ok())
-                .unwrap_or(8);
-            let owner = parent_context
-                .as_ref()
-                .and_then(|ctx| ctx.get::<String>("owner").ok())
-                .unwrap_or_default();
-            let script = parent_context
-                .as_ref()
-                .and_then(|ctx| ctx.get::<Value>("script").ok())
-                .filter(|value| !value.is_nil());
+            let (identity, owner, script) = {
+                let state = scheduler.borrow();
+                inherit_parent_metadata(&state, &parent, true)
+            };
             install_thread_context(
                 lua,
                 &scheduler,
                 &thread,
                 identity,
-                owner.clone(),
+                owner.as_ref(),
                 script.clone(),
             )?;
-            scheduler.borrow_mut().enqueue(
-                thread.clone(),
-                args,
-                Some(started + Duration::from_secs_f64(seconds)),
-                policy,
-            )?;
-            if let Some(item) = scheduler.borrow_mut().sleeping.last_mut() {
-                item.wake = Some(Wake::Delay);
+            let retain_script = owner.starts_with("script:") && script.is_some();
+            {
+                let mut state = scheduler.borrow_mut();
+                state.enqueue(
+                    thread.clone(),
+                    args,
+                    Some(started + Duration::from_secs_f64(seconds)),
+                    policy,
+                )?;
+                if let Some(item) = state.sleeping.last_mut() {
+                    item.wake = Some(Wake::Delay);
+                }
+                if let Some(task) = state.tasks.get_mut(&thread_key(&thread)) {
+                    task.identity = identity;
+                    task.owner = owner;
+                    task.context_cached = true;
+                }
             }
-            if owner.starts_with("script:") && script.is_some() {
+            if retain_script {
                 super::script_threads::retain(lua, &thread)?;
             }
             Ok(thread)
@@ -994,21 +1324,28 @@ pub fn install(lua: &Lua, scheduler: &SchedulerRef) -> Result<()> {
             let scheduler = scheduler.clone();
             let key = thread_key(&thread);
             let mut state = scheduler.borrow_mut();
-            state.ready.retain(|item| thread_key(&item.thread) != key);
-            state
-                .sleeping
-                .retain(|item| thread_key(&item.thread) != key);
+            state.remove_queued_thread(key);
             if state.tasks.contains_key(&key) {
                 state.publish_outcome(key, TaskOutcome::Cancelled);
-                state.tasks.remove(&key);
+                state.remove_task(key);
                 state.set_diagnostic_state(key, TaskStateKind::Cancelled);
             }
+            state.maybe_shrink_buffers();
         }
         super::script_threads::cleanup_finished(lua)?;
         Ok(())
     })?;
     task.set("cancel", cancel)?;
+    let desynchronize = lua.create_function(|lua, ()| set_parallel(lua, true))?;
+    let synchronize = lua.create_function(|lua, ()| set_parallel(lua, false))?;
+    task.set("desynchronize", desynchronize)?;
+    task.set("synchronize", synchronize)?;
     lua.globals().set("task", task.clone())?;
+
+    let is_parallel_fn = lua.create_function(|lua, ()| Ok(is_parallel(lua)))?;
+    super::closures::mark_executor_closure(lua, &is_parallel_fn)?;
+    lua.globals().set("isparallel", is_parallel_fn)?;
+    super::actors::install_executor_globals(lua)?;
 
     // Legacy Roblox globals have a different return contract from task APIs:
     // wait returns both the measured wait duration and an absolute elapsed
@@ -1045,10 +1382,26 @@ pub fn install(lua: &Lua, scheduler: &SchedulerRef) -> Result<()> {
     lua.globals().set(
         "checkcaller",
         lua.create_function(|lua, ()| {
-            let owner = current_context(lua, &lua.current_thread())
-                .and_then(|context| context.get::<String>("owner").ok())
-                .unwrap_or_default();
-            Ok(!owner.starts_with("script:"))
+            let current = lua.current_thread();
+            if let Some(scheduler) = lua.app_data_ref::<SchedulerRef>() {
+                let state = scheduler.borrow();
+                if let Some(is_caller) = state
+                    .tasks
+                    .get(&thread_key(&current))
+                    .filter(|task| task.context_cached)
+                    .map(|task| !task.owner.starts_with("script:"))
+                {
+                    return Ok(is_caller);
+                }
+                let is_script_owned = state
+                    .contexts
+                    .as_ref()
+                    .and_then(|contexts| contexts.get::<Option<Table>>(current).ok().flatten())
+                    .and_then(|ctx| ctx.get::<Option<mlua::LuaString>>("owner").ok().flatten())
+                    .is_some_and(|owner| owner.to_str().is_ok_and(|s| s.starts_with("script:")));
+                return Ok(!is_script_owned);
+            }
+            Ok(true)
         })?,
     )?;
 
@@ -1099,20 +1452,11 @@ pub fn install(lua: &Lua, scheduler: &SchedulerRef) -> Result<()> {
             .ok_or_else(|| mlua::Error::RuntimeError("scheduler is not installed".into()))?
             .clone();
         let parent = lua.current_thread();
-        let parent_context = current_context(lua, &parent);
-        let identity = parent_context
-            .as_ref()
-            .and_then(|ctx| ctx.get::<i64>("identity").ok())
-            .unwrap_or(8);
-        let owner = parent_context
-            .as_ref()
-            .and_then(|ctx| ctx.get::<String>("owner").ok())
-            .unwrap_or_default();
-        let script = parent_context
-            .as_ref()
-            .and_then(|ctx| ctx.get::<Value>("script").ok())
-            .filter(|value| !value.is_nil());
-        install_thread_context(lua, &scheduler, &child, identity, owner, script)
+        let (identity, owner, script) = {
+            let state = scheduler.borrow();
+            inherit_parent_metadata(&state, &parent, true)
+        };
+        install_thread_context(lua, &scheduler, &child, identity, owner.as_ref(), script)
     })?;
     let coroutine = lua.globals().get::<Table>("coroutine")?;
     let current_preempt_marker = lua.create_function(|lua, ()| {
@@ -1233,20 +1577,42 @@ pub(crate) fn step_phase(
     budget: Duration,
     fire: impl FnOnce() -> Result<()>,
 ) -> Result<StepReport> {
-    let (mut ready, mut sleeping) = {
+    let (mut ready, mut sleeping, saved_next_wake) = {
         let mut state = scheduler.borrow_mut();
+        let next_wake = state.next_wake_at.take();
         (
             std::mem::take(&mut state.ready),
             std::mem::take(&mut state.sleeping),
+            next_wake,
         )
     };
-    let result = fire().map(|()| step(lua, scheduler, Instant::now(), budget));
+    let fire_result = fire();
+    let has_phase_work = {
+        let state = scheduler.borrow();
+        !state.ready.is_empty() || state.next_wake_at.is_some()
+    };
+    let result = fire_result.map(|()| {
+        if has_phase_work {
+            step(lua, scheduler, Instant::now(), budget)
+        } else {
+            StepReport {
+                waiting: scheduler.borrow().waiting_count(),
+                ..StepReport::default()
+            }
+        }
+    });
     // Restore on enqueue errors too; unrelated jobs must never disappear.
     let mut state = scheduler.borrow_mut();
     ready.append(&mut state.ready);
     sleeping.append(&mut state.sleeping);
     state.ready = ready;
     state.sleeping = sleeping;
+    state.next_wake_at = match (saved_next_wake, state.next_wake_at) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
     result
 }
 
@@ -1290,7 +1656,6 @@ fn step_with_limits_for(
     only_thread: Option<usize>,
 ) -> StepReport {
     let budget = budget.min(NONYIELDING_LIMIT);
-    let host_deadline = Instant::now() + budget;
     let mut report = StepReport::default();
 
     // A targeted resume (interactive job or immediate callback) deliberately
@@ -1299,36 +1664,72 @@ fn step_with_limits_for(
     // reserved slice when many unrelated tasks are waiting. The next ordinary
     // scheduler step performs the normal due-task wakeup in FIFO order.
     if only_thread.is_none() {
-        let mut state = scheduler.borrow_mut();
-        let mut ready_sleepers = Vec::new();
-        let mut still_sleeping = Vec::with_capacity(state.sleeping.len());
-        for item in state.sleeping.drain(..) {
-            if item.due.is_some_and(|due| due <= now) {
-                ready_sleepers.push(item);
-            } else {
-                still_sleeping.push(item);
+        let should_wake = scheduler
+            .borrow()
+            .next_wake_at
+            .is_some_and(|earliest| earliest <= now);
+        if should_wake {
+            let mut state = scheduler.borrow_mut();
+            #[cfg(test)]
+            {
+                state.wake_scans = state.wake_scans.saturating_add(1);
             }
-        }
-        state.sleeping = still_sleeping;
-        ready_sleepers.sort_by_key(|item| (item.due, item.sequence));
-        for mut item in ready_sleepers {
-            if let Some(wake) = item.wake.take() {
-                match wake {
-                    Wake::Wait { started } => {
-                        let elapsed = now.saturating_duration_since(started).as_secs_f64();
-                        item.args = MultiValue::from_vec(vec![Value::Number(elapsed.into())]);
+            let mut ready_sleepers = Vec::new();
+            let mut next_wake: Option<Instant> = None;
+            let mut index = 0;
+            while index < state.sleeping.len() {
+                if state.sleeping[index].due.is_some_and(|due| due <= now) {
+                    ready_sleepers.push(state.sleeping.swap_remove(index));
+                } else {
+                    if let Some(due) = state.sleeping[index].due {
+                        next_wake = Some(next_wake.map_or(due, |cur| cur.min(due)));
                     }
-                    Wake::Delay => {}
+                    index += 1;
                 }
             }
-            state.set_diagnostic_state(thread_key(&item.thread), TaskStateKind::Ready);
-            // A sleeper becomes ready now, after tasks already in the queue.
-            item.sequence = state.next_sequence;
-            state.next_sequence = state.next_sequence.wrapping_add(1);
-            state.ready.push_back(item);
+            state.next_wake_at = next_wake;
+            ready_sleepers.sort_unstable_by_key(|item| (item.due, item.sequence));
+            for mut item in ready_sleepers {
+                if let Some(wake) = item.wake.take() {
+                    match wake {
+                        Wake::Wait { started } => {
+                            let elapsed = now.saturating_duration_since(started).as_secs_f64();
+                            let mut wake_args = MultiValue::new();
+                            wake_args.push_back(Value::Number(elapsed));
+                            item.args = wake_args;
+                        }
+                        Wake::Delay => {}
+                    }
+                }
+                state.set_diagnostic_state(thread_key(&item.thread), TaskStateKind::Ready);
+                // A sleeper becomes ready now, after tasks already in the queue.
+                item.sequence = state.next_sequence;
+                state.next_sequence = state.next_sequence.wrapping_add(1);
+                state.ready.push_back(item);
+            }
         }
     }
 
+    let has_ready_target = {
+        let state = scheduler.borrow();
+        match only_thread {
+            Some(wanted) => state
+                .ready
+                .iter()
+                .any(|item| thread_key(&item.thread) == wanted),
+            None => !state.ready.is_empty(),
+        }
+    };
+    if !has_ready_target {
+        let mut state = scheduler.borrow_mut();
+        state.maybe_shrink_buffers();
+        report.ready = state.ready.len();
+        report.sleeping = state.sleeping.len();
+        report.waiting = state.waiting_count();
+        return report;
+    }
+
+    let host_deadline = Instant::now() + budget;
     while Instant::now() < host_deadline {
         let next = {
             let mut state = scheduler.borrow_mut();
@@ -1374,7 +1775,7 @@ fn step_with_limits_for(
             let mut state = scheduler.borrow_mut();
             state.set_diagnostic_state(key, TaskStateKind::Cancelled);
             state.publish_outcome(key, TaskOutcome::Cancelled);
-            state.tasks.remove(&key);
+            state.remove_task(key);
             report.completed += 1;
             continue;
         }
@@ -1385,7 +1786,7 @@ fn step_with_limits_for(
             state.set_diagnostic_state(key, TaskStateKind::Error);
             state.record_error(message.clone());
             state.publish_outcome(key, TaskOutcome::TimedOut(message.clone()));
-            state.tasks.remove(&key);
+            state.remove_task(key);
             report.errors.push(message);
             report.completed += 1;
             continue;
@@ -1417,7 +1818,7 @@ fn step_with_limits_for(
                     state.set_diagnostic_state(key, TaskStateKind::Error);
                     state.record_error(message.clone());
                     state.publish_outcome(key, TaskOutcome::Error(message.clone()));
-                    state.tasks.remove(&key);
+                    state.remove_task(key);
                     report.errors.push(message);
                     report.completed += 1;
                     continue;
@@ -1453,7 +1854,7 @@ fn step_with_limits_for(
             state.diagnostics.entry(key).or_default().execution_ms +=
                 elapsed.as_secs_f64() * 1000.0;
             state.publish_outcome(key, TaskOutcome::Cancelled);
-            state.tasks.remove(&key);
+            state.remove_task(key);
             report.completed += 1;
             continue;
         }
@@ -1470,7 +1871,7 @@ fn step_with_limits_for(
             state.total_preemptions = state.total_preemptions.saturating_add(1);
             state.set_diagnostic_state(key, TaskStateKind::Error);
             state.publish_outcome(key, TaskOutcome::TimedOut(message.clone()));
-            state.tasks.remove(&key);
+            state.remove_task(key);
             report.errors.push(message);
             report.preempted += 1;
             report.completed += 1;
@@ -1486,7 +1887,7 @@ fn step_with_limits_for(
                 state.set_diagnostic_state(key, TaskStateKind::Error);
                 state.publish_outcome(key, TaskOutcome::Error(message.clone()));
                 report.errors.push(message);
-                state.tasks.remove(&key);
+                state.remove_task(key);
                 report.completed += 1;
                 continue;
             }
@@ -1496,7 +1897,7 @@ fn step_with_limits_for(
             state.diagnostics.entry(key).or_default().execution_ms +=
                 elapsed.as_secs_f64() * 1000.0;
             state.publish_outcome(key, TaskOutcome::Completed(output));
-            state.tasks.remove(&key);
+            state.remove_task(key);
             report.completed += 1;
             continue;
         }
@@ -1532,7 +1933,7 @@ fn step_with_limits_for(
                 state.set_diagnostic_state(key, TaskStateKind::Error);
                 state.publish_outcome(key, TaskOutcome::TimedOut(message.clone()));
                 report.errors.push(message);
-                state.tasks.remove(&key);
+                state.remove_task(key);
                 report.completed += 1;
                 continue;
             }
@@ -1551,21 +1952,24 @@ fn step_with_limits_for(
         };
         state.diagnostics.entry(key).or_default().execution_ms += elapsed.as_secs_f64() * 1000.0;
         if parked {
-            state.tasks.entry(key).or_default().interactive_eligible = false;
-            state.tasks.entry(key).or_default().cpu_elapsed = Duration::ZERO;
+            let task = state.tasks.entry(key).or_default();
+            task.interactive_eligible = false;
+            task.cpu_elapsed = Duration::ZERO;
             let diagnostic = state.diagnostics.entry(key).or_default();
             diagnostic.yields = diagnostic.yields.saturating_add(1);
             state.set_diagnostic_state(key, TaskStateKind::Waiting);
             continue;
         }
 
-        let values: Vec<Value> = output.into_iter().collect();
         let marker = state.marker.as_ref().map(Table::to_pointer);
-        let wait_seconds = match (values.first(), marker) {
-            (Some(Value::Table(value)), Some(marker)) if value.to_pointer() == marker => {
-                values.get(1).and_then(lua_number)
-            }
-            _ => None,
+        let is_wait_marker = matches!(
+            (output.get(0), marker),
+            (Some(Value::Table(value)), Some(marker)) if value.to_pointer() == marker
+        );
+        let wait_seconds = if is_wait_marker {
+            output.get(1).and_then(lua_number)
+        } else {
+            None
         };
         if let Some(seconds) = wait_seconds {
             if seconds.is_finite() && (0.0..=MAX_WAIT_SECONDS).contains(&seconds) {
@@ -1581,33 +1985,31 @@ fn step_with_limits_for(
                 task.cpu_elapsed = Duration::ZERO;
                 task.interactive_eligible = false;
                 state.set_diagnostic_state(key, TaskStateKind::Sleeping);
-                state.sleeping.push(item);
+                state.push_sleeper(item);
             } else {
                 let message = "invalid task.wait duration".to_owned();
                 state.record_error(message.clone());
                 state.set_diagnostic_state(key, TaskStateKind::Error);
                 state.publish_outcome(key, TaskOutcome::Error(message.clone()));
                 report.errors.push(message);
-                state.tasks.remove(&key);
+                state.remove_task(key);
                 report.completed += 1;
             }
-        } else if values.first().is_some_and(
-            |value| matches!(value, Value::Table(table) if Some(table.to_pointer()) == marker),
-        ) {
+        } else if is_wait_marker {
             let message = "invalid task.wait duration".to_owned();
             state.record_error(message.clone());
             state.set_diagnostic_state(key, TaskStateKind::Error);
             state.publish_outcome(key, TaskOutcome::Error(message.clone()));
             report.errors.push(message);
-            state.tasks.remove(&key);
+            state.remove_task(key);
             report.completed += 1;
         } else {
-            let yielded_values = MultiValue::from_vec(values);
-            let task = state.tasks.entry(key).or_default();
-            task.parked = true;
-            task.cpu_elapsed = Duration::ZERO;
-            task.interactive_eligible = false;
-            state.publish_outcome(key, TaskOutcome::Yielded(yielded_values));
+            {
+                let task = state.set_task_parked(key, true);
+                task.cpu_elapsed = Duration::ZERO;
+                task.interactive_eligible = false;
+            }
+            state.publish_outcome(key, TaskOutcome::Yielded(output));
             let diagnostic = state.diagnostics.entry(key).or_default();
             diagnostic.yields = diagnostic.yields.saturating_add(1);
             state.set_diagnostic_state(key, TaskStateKind::Waiting);
@@ -1617,17 +2019,16 @@ fn step_with_limits_for(
         }
     }
 
-    super::script_threads::cleanup_finished(lua).unwrap_or_else(|error| {
-        scheduler.borrow_mut().record_error(error.to_string());
-    });
-    let state = scheduler.borrow();
+    if report.resumed > 0 {
+        super::script_threads::cleanup_finished(lua).unwrap_or_else(|error| {
+            scheduler.borrow_mut().record_error(error.to_string());
+        });
+    }
+    let mut state = scheduler.borrow_mut();
+    state.maybe_shrink_buffers();
     report.ready = state.ready.len();
     report.sleeping = state.sleeping.len();
-    report.waiting = state
-        .tasks
-        .values()
-        .filter(|task| task.parked && !task.cancelled)
-        .count();
+    report.waiting = state.waiting_count();
     report
 }
 
@@ -1745,6 +2146,7 @@ mod queue_diagnostic_tests {
             for item in &mut state.sleeping {
                 item.due = Some(due);
             }
+            state.recompute_next_wake_at();
         }
 
         let interactive = enqueue_with_policy(
@@ -2023,6 +2425,248 @@ mod queue_diagnostic_tests {
         assert!(!scheduler.outcomes.contains_key(&key));
         assert!(!scheduler.outcome_order.contains(&key));
     }
+
+    #[test]
+    fn idle_steps_skip_scanning_future_sleepers_in_o1_until_next_wake_at() {
+        let lua = Lua::new();
+        let scheduler = Rc::new(RefCell::new(Scheduler::new()));
+        install(&lua, &scheduler).unwrap();
+        lua.load(
+            r#"
+            order = {}
+            early = task.delay(30, function() table.insert(order, 'delay30') end)
+            cancelled = task.delay(10, function() table.insert(order, 'cancelled10') end)
+            late = task.spawn(function() task.wait(60); table.insert(order, 'wait60') end)
+        "#,
+        )
+        .exec()
+        .unwrap();
+
+        let started = Instant::now();
+        let boot = step(&lua, &scheduler, started, Duration::from_millis(20));
+        assert!(boot.errors.is_empty());
+        assert_eq!(boot.sleeping, 3);
+        assert_eq!(scheduler.borrow().wake_scans, 0);
+
+        // Cancelling the earliest sleeper must advance next_wake_at to the 30s sleeper.
+        let earliest_before = scheduler.borrow().next_wake_at.unwrap();
+        lua.load("task.cancel(cancelled)").exec().unwrap();
+        let earliest_after = scheduler.borrow().next_wake_at.unwrap();
+        assert!(earliest_after > earliest_before);
+        assert_eq!(scheduler.borrow().sleeping.len(), 2);
+
+        for tick in 1..=64 {
+            let report = step(
+                &lua,
+                &scheduler,
+                started + Duration::from_millis(tick * 100),
+                Duration::from_millis(20),
+            );
+            assert!(report.errors.is_empty());
+            assert_eq!(report.resumed, 0);
+            assert_eq!(report.sleeping, 2);
+        }
+        assert_eq!(
+            scheduler.borrow().wake_scans,
+            0,
+            "idle steps before next_wake_at must skip scanning sleepers in O(1)"
+        );
+
+        let wake_30 = step(
+            &lua,
+            &scheduler,
+            started + Duration::from_secs(35),
+            Duration::from_millis(20),
+        );
+        assert!(wake_30.errors.is_empty());
+        assert_eq!(wake_30.sleeping, 1);
+        assert_eq!(scheduler.borrow().wake_scans, 1);
+        assert_eq!(
+            lua.load("table.concat(order, ',')").eval::<String>().unwrap(),
+            "delay30"
+        );
+
+        for tick in 1..=16 {
+            let report = step(
+                &lua,
+                &scheduler,
+                started + Duration::from_secs(35) + Duration::from_millis(tick * 100),
+                Duration::from_millis(20),
+            );
+            assert!(report.errors.is_empty());
+            assert_eq!(report.resumed, 0);
+        }
+        assert_eq!(
+            scheduler.borrow().wake_scans,
+            1,
+            "updated next_wake_at must skip scanning remaining 60s sleeper"
+        );
+
+        let wake_60 = step(
+            &lua,
+            &scheduler,
+            started + Duration::from_secs(65),
+            Duration::from_millis(20),
+        );
+        assert!(wake_60.errors.is_empty());
+        assert_eq!(wake_60.sleeping, 0);
+        assert_eq!(scheduler.borrow().next_wake_at, None);
+        assert_eq!(scheduler.borrow().wake_scans, 2);
+        assert_eq!(
+            lua.load("table.concat(order, ',')").eval::<String>().unwrap(),
+            "delay30,wait60"
+        );
+    }
+
+    #[test]
+    fn task_owner_arc_str_is_shared_across_empty_and_child_tasks() {
+        assert!(
+            std::mem::size_of::<TaskState>() <= 120,
+            "TaskState grew unexpectedly to {} bytes",
+            std::mem::size_of::<TaskState>()
+        );
+        let lua = Lua::new();
+        let scheduler = Rc::new(RefCell::new(Scheduler::new()));
+        install(&lua, &scheduler).unwrap();
+
+        let unowned_a = enqueue(
+            &lua,
+            lua.load("task.wait(60)").into_function().unwrap(),
+            MultiValue::new(),
+        )
+        .unwrap();
+        let unowned_b = enqueue(
+            &lua,
+            lua.load("task.wait(60)").into_function().unwrap(),
+            MultiValue::new(),
+        )
+        .unwrap();
+        let parent = enqueue_owned(
+            &lua,
+            lua.load(
+                r#"
+                child_spawn = task.spawn(function() task.wait(60) end)
+                child_delay = task.delay(60, function() end)
+                task.wait(60)
+            "#,
+            )
+            .into_function()
+            .unwrap(),
+            MultiValue::new(),
+            "script:shared-owner".into(),
+        )
+        .unwrap();
+
+        let report = step(&lua, &scheduler, Instant::now(), Duration::from_millis(20));
+        assert!(report.errors.is_empty());
+        let child_spawn: Thread = lua.globals().get("child_spawn").unwrap();
+        let child_delay: Thread = lua.globals().get("child_delay").unwrap();
+
+        let state = scheduler.borrow();
+        let empty = empty_owner();
+        assert!(Arc::ptr_eq(&state.tasks[&thread_key(&unowned_a)].owner, &empty));
+        assert!(Arc::ptr_eq(&state.tasks[&thread_key(&unowned_b)].owner, &empty));
+        let parent_owner = &state.tasks[&thread_key(&parent)].owner;
+        assert_eq!(parent_owner.as_ref(), "script:shared-owner");
+        assert!(Arc::ptr_eq(
+            parent_owner,
+            &state.tasks[&thread_key(&child_spawn)].owner
+        ));
+        assert!(Arc::ptr_eq(
+            parent_owner,
+            &state.tasks[&thread_key(&child_delay)].owner
+        ));
+    }
+
+    #[test]
+    fn completed_task_burst_shrinks_scheduler_queue_and_map_capacities() {
+        let lua = Lua::new();
+        let scheduler = Rc::new(RefCell::new(Scheduler::new()));
+        install(&lua, &scheduler).unwrap();
+
+        let quick = lua.load("return 7").into_function().unwrap();
+        let sleeper = lua.load("task.wait(0)").into_function().unwrap();
+        let mut outcome_threads = Vec::with_capacity(512);
+        let mut burst_keys = Vec::with_capacity(1536);
+
+        for _ in 0..512 {
+            let t = enqueue_with_policy(&lua, quick.clone(), MultiValue::new(), TaskPolicy::default())
+                .unwrap();
+            burst_keys.push(thread_key(&t));
+            outcome_threads.push(t);
+        }
+        for _ in 0..1024 {
+            let t = enqueue(&lua, sleeper.clone(), MultiValue::new()).unwrap();
+            burst_keys.push(thread_key(&t));
+        }
+        {
+            let state = scheduler.borrow();
+            assert!(state.tasks.capacity() >= 1536);
+            assert!(state.ready.capacity() >= 1536);
+            assert!(state.diagnostics.capacity() >= 1536);
+        }
+
+        let started = Instant::now();
+        let first = step(&lua, &scheduler, started, Duration::from_millis(250));
+        assert!(first.errors.is_empty());
+        assert_eq!(first.sleeping, 1024);
+        assert!(scheduler.borrow().sleeping.capacity() >= 1024);
+        assert!(scheduler.borrow().outcomes.capacity() >= 512);
+
+        let second = step(
+            &lua,
+            &scheduler,
+            Instant::now() + Duration::from_millis(10),
+            Duration::from_millis(250),
+        );
+        assert!(second.errors.is_empty());
+        assert_eq!(second.ready, 0);
+        assert_eq!(second.sleeping, 0);
+
+        for thread in &outcome_threads {
+            assert!(matches!(
+                take_outcome(&scheduler, thread),
+                Some(TaskOutcome::Completed(_))
+            ));
+        }
+
+        {
+            let mut state = scheduler.borrow_mut();
+            for key in burst_keys {
+                state.clear_stale_task_records(key);
+            }
+        }
+
+        let state = scheduler.borrow();
+        assert_eq!(state.tasks.len(), 0);
+        assert!(state.tasks.capacity() <= 128, "tasks cap={}", state.tasks.capacity());
+        assert!(state.ready.capacity() <= 128, "ready cap={}", state.ready.capacity());
+        assert!(
+            state.sleeping.capacity() <= 128,
+            "sleeping cap={}",
+            state.sleeping.capacity()
+        );
+        assert!(
+            state.outcomes.capacity() <= 128,
+            "outcomes cap={}",
+            state.outcomes.capacity()
+        );
+        assert!(
+            state.outcome_order.capacity() <= 128,
+            "outcome_order cap={}",
+            state.outcome_order.capacity()
+        );
+        assert!(
+            state.diagnostics.capacity() <= 128,
+            "diagnostics cap={}",
+            state.diagnostics.capacity()
+        );
+        assert!(
+            state.diagnostic_order.capacity() <= 128,
+            "diagnostic_order cap={}",
+            state.diagnostic_order.capacity()
+        );
+    }
 }
 
 #[cfg(test)]
@@ -2090,5 +2734,92 @@ mod repeated_preemption_progress_tests {
         assert!(preemptions >= 2, "wrapped loop only experienced {preemptions} preemptions");
         assert_eq!(calls.load(Ordering::Relaxed), 16);
         assert_eq!(values.front().and_then(Value::as_integer), Some(136));
+    }
+}
+
+#[cfg(test)]
+mod parallel_luau_tests {
+    use super::*;
+
+    #[test]
+    fn desynchronize_synchronize_and_isparallel_track_per_thread_state() {
+        let lua = Lua::new();
+        let scheduler = Rc::new(RefCell::new(Scheduler::new()));
+        install(&lua, &scheduler).unwrap();
+        super::super::closures::install(&lua).unwrap();
+
+        // Main / untracked coroutine and closure marker checks
+        let initial_ok: bool = lua
+            .load(
+                r#"
+                assert(isexecutorclosure(isparallel))
+                assert(not isexecutorclosure(task.desynchronize))
+                assert(not isexecutorclosure(task.synchronize))
+                assert(isparallel() == false)
+                task.desynchronize()
+                assert(isparallel() == true)
+                task.synchronize()
+                assert(isparallel() == false)
+
+                local co = coroutine.create(function()
+                    local s0 = isparallel()
+                    task.desynchronize()
+                    local s1 = isparallel()
+                    coroutine.yield(s0, s1)
+                    local s2 = isparallel()
+                    task.synchronize()
+                    return s2, isparallel()
+                end)
+                local ok1, c0, c1 = coroutine.resume(co)
+                assert(ok1 and c0 == false and c1 == true)
+                -- Main thread stays synchronized while child coroutine is desynchronized
+                assert(isparallel() == false)
+                local ok2, c2, c3 = coroutine.resume(co)
+                assert(ok2 and c2 == true and c3 == false)
+                return true
+            "#,
+            )
+            .eval()
+            .unwrap();
+        assert!(initial_ok);
+
+        // Managed task.spawn coroutines preserve parallel state across task.wait() independently
+        lua.load(
+            r#"
+            parallel_trace = {}
+            task.spawn(function()
+                table.insert(parallel_trace, "a0:" .. tostring(isparallel()))
+                task.desynchronize()
+                table.insert(parallel_trace, "a1:" .. tostring(isparallel()))
+                task.wait(0)
+                table.insert(parallel_trace, "a2:" .. tostring(isparallel()))
+                task.synchronize()
+                table.insert(parallel_trace, "a3:" .. tostring(isparallel()))
+            end)
+            task.spawn(function()
+                table.insert(parallel_trace, "b0:" .. tostring(isparallel()))
+                task.wait(0)
+                table.insert(parallel_trace, "b1:" .. tostring(isparallel()))
+            end)
+        "#,
+        )
+        .exec()
+        .unwrap();
+
+        let r1 = step(&lua, &scheduler, Instant::now(), Duration::from_millis(20));
+        assert!(r1.errors.is_empty(), "{:?}", r1.errors);
+        let r2 = step(
+            &lua,
+            &scheduler,
+            Instant::now() + Duration::from_millis(10),
+            Duration::from_millis(20),
+        );
+        assert!(r2.errors.is_empty(), "{:?}", r2.errors);
+        assert_eq!(
+            lua.load("return table.concat(parallel_trace, ',')")
+                .eval::<String>()
+                .unwrap(),
+            "a0:false,a1:true,b0:false,a2:true,a3:false,b1:false"
+        );
     }
 }

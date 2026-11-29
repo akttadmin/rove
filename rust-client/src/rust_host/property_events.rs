@@ -555,7 +555,8 @@ mod tests {
             properties.0[&0][0].value.unwrap(),
             &actions[0]["fields"]["Transparency"]
         ));
-        assert_eq!(ctx.borrow().nodes.materialized_count(), before + 1);
+        // Planning reads the old value through a temporary Node.
+        assert_eq!(ctx.borrow().nodes.materialized_count(), before);
         let alias_actions = [
             json!({"kind":"set","sequence":1,"id":"p1","fields":{"Color3uint8":{"$color3":[1,0,0]}}}),
             json!({"kind":"set","sequence":2,"id":"p1","fields":{"Color3uint8":{"$color3":[1.0,0.0,0.0]}}}),
@@ -564,7 +565,8 @@ mod tests {
         assert_eq!(aliases.0.len(), 1);
         assert_eq!(aliases.0[&0][0].key, "Color");
         assert!(aliases.0[&0][0].value.is_none());
-        assert_eq!(ctx.borrow().nodes.materialized_count(), before + 2);
+        // Only the wire-alias planning path expands its record.
+        assert_eq!(ctx.borrow().nodes.materialized_count(), before + 1);
     }
 
     #[test]

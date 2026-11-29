@@ -13,17 +13,17 @@ fn complete_engine_smoke_runs_through_the_persistent_runtime() {
         .call(json!({
             "op":"execute",
             "source":include_str!("../../examples/rust-host-smoke.luau"),
-            "timeout_ms":100,
+            "timeout_ms":500,
         }))
         .unwrap();
     successful(&response).unwrap();
     let job = response["job_id"].as_u64().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         let result = runtime.status(job).unwrap();
         if result["completed"] == true {
             successful(&result).unwrap();
-            assert_eq!(result["values"][0]["passed"], json!(12.0), "{result}");
+            assert_eq!(result["values"][0]["passed"], json!(19.0), "{result}");
             // Persistent output preserves the legacy numeric-key table shape.
             let checks = result["values"][0]["checks"].as_object().unwrap();
             let expected = [
@@ -39,6 +39,13 @@ fn complete_engine_smoke_runs_through_the_persistent_runtime() {
                 "engine types",
                 "signal tuple",
                 "typed values",
+                "pathfinding around obstacle",
+                "cframe and value types",
+                "shared table iteration",
+                "engine services",
+                "tween and sound playback",
+                "executor and crypto helpers",
+                "physics, teleport and simradius",
             ];
             assert_eq!(checks.len(), expected.len(), "{result}");
             for (index, name) in expected.into_iter().enumerate() {

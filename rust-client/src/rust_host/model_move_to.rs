@@ -30,12 +30,13 @@ struct BoxPose {
     half: [f64; 3],
 }
 
-fn box_pose(ctx: &WorldRef, id: &str, frame: Frame) -> mlua::Result<BoxPose> {
-    let size = world::get_property(ctx, id, "Size")?;
-    let size = size["$vector3"]
-        .as_array()
-        .filter(|size| size.len() == 3)
-        .ok_or_else(|| err("MoveTo requires a known part Size"))?;
+fn optional_box_pose(ctx: &WorldRef, id: &str, frame: Frame) -> mlua::Result<Option<BoxPose>> {
+    let Ok(size) = world::get_property(ctx, id, "Size") else {
+        return Ok(None);
+    };
+    let Some(size) = size["$vector3"].as_array().filter(|size| size.len() == 3) else {
+        return Ok(None);
+    };
     let mut half = [0.; 3];
     for (out, value) in half.iter_mut().zip(size) {
         let size = value
@@ -44,7 +45,7 @@ fn box_pose(ctx: &WorldRef, id: &str, frame: Frame) -> mlua::Result<BoxPose> {
             .ok_or_else(|| err("MoveTo requires a finite, non-negative part Size"))?;
         *out = size * 0.5;
     }
-    Ok(BoxPose { frame, half })
+    Ok(Some(BoxPose { frame, half }))
 }
 
 // Intersect all 15 separating-axis constraints to get the open interval of
@@ -101,11 +102,15 @@ fn lift(ctx: &WorldRef, id: &str, ids: &[String], next: &[Record]) -> mlua::Resu
     let Some(root) = containing_root(ctx, id)? else {
         return Ok(0.);
     };
-    let moving = next
-        .iter()
-        .filter(|record| record.kind == Kind::Part)
-        .map(|record| box_pose(ctx, &record.id, record.frame))
-        .collect::<mlua::Result<Vec<_>>>()?;
+    let mut moving = Vec::new();
+    for record in next.iter().filter(|record| record.kind == Kind::Part) {
+        if let Some(box_pose) = optional_box_pose(ctx, &record.id, record.frame)? {
+            moving.push(box_pose);
+        }
+    }
+    if moving.is_empty() {
+        return Ok(0.);
+    }
     let excluded: HashSet<&str> = ids.iter().map(String::as_str).collect();
     let mut intervals = Vec::new();
     let mut pairs = 0usize;
@@ -123,10 +128,10 @@ fn lift(ctx: &WorldRef, id: &str, ids: &[String], next: &[Record]) -> mlua::Resu
         if containing_root(ctx, &candidate)?.as_deref() != Some(root.as_str()) {
             continue;
         }
-        // Only received geometry can obstruct placement. Meshes use their part
-        // bounds; voxel terrain and exact mesh interiors are not handled here.
-        let Ok(obstacle) =
-            frame(ctx, &candidate, "CFrame").and_then(|f| box_pose(ctx, &candidate, f))
+        // Only received geometry with known Size can obstruct placement. Meshes
+        // use their part bounds; voxel terrain and exact mesh interiors are not handled here.
+        let Ok(Some(obstacle)) =
+            frame(ctx, &candidate, "CFrame").and_then(|f| optional_box_pose(ctx, &candidate, f))
         else {
             continue;
         };
@@ -163,11 +168,16 @@ fn move_to(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Resul
     if primary.as_ref().is_some_and(|part| !ids.contains(part)) {
         return Err(err("MoveTo requires PrimaryPart inside the model"));
     }
-    let root = primary.or_else(|| {
-        ids.iter()
-            .find(|part| world::is_a(ctx, part, "BasePart"))
-            .cloned()
-    });
+    let root = primary
+        .or_else(|| {
+            character_velocity::character_root_of_model(ctx, id)
+                .filter(|part| ids.contains(part))
+        })
+        .or_else(|| {
+            ids.iter()
+                .find(|part| world::is_a(ctx, part, "BasePart"))
+                .cloned()
+        });
     let Some(root) = root else {
         return Ok(MultiValue::new());
     };
@@ -192,7 +202,7 @@ fn move_to(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Resul
         record.frame = Frame::from_cf(&record.frame.value())?;
     }
     // Prepare before committing any pose, including queue capacity validation.
-    let intent = character_pivot_intents::prepare(lua, ctx, id, &next)?;
+    let intent = prepare_character_pivot(lua, ctx, id, &next)?;
     let changes = world::apply_pose_batch(ctx, &writes(&next), false)?;
     if let Some(intent) = intent {
         queue_intent(lua, ctx, intent)?;

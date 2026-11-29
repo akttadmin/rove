@@ -6,10 +6,10 @@
 
 use serde_json::{json, Map, Value};
 use std::io::{self, BufReader, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
+use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -234,13 +234,13 @@ impl HttpError {
     }
 }
 
-struct Request {
+struct RequestHead {
     method: String,
     target: String,
     headers: Vec<(String, String)>,
-    body: Vec<u8>,
+    content_length: usize,
 }
-impl Request {
+impl RequestHead {
     fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
@@ -255,7 +255,7 @@ impl Request {
 }
 
 fn serve(
-    mut stream: TcpStream,
+    stream: TcpStream,
     owner: Owner,
     assets: &Path,
     key: &str,
@@ -265,9 +265,12 @@ fn serve(
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
     stream.set_write_timeout(Some(Duration::from_secs(15)))?;
-    let request = match read_request(&mut stream) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut reader = BufReader::new(stream);
+    let request = match read_request_head(&mut reader, deadline) {
         Ok(r) => r,
         Err(e) => {
+            let mut stream = reader.into_inner();
             let _ = respond(
                 &mut stream,
                 e.status,
@@ -286,6 +289,7 @@ fn serve(
         .header("host")
         .is_some_and(|h| expected_hosts.iter().any(|x| x.eq_ignore_ascii_case(h)))
     {
+        let mut stream = reader.into_inner();
         return respond(
             &mut stream,
             403,
@@ -295,6 +299,7 @@ fn serve(
     }
     let (path, query) = request.path_query();
     if request.method == "GET" || request.method == "HEAD" {
+        let mut stream = reader.into_inner();
         if path == "/api/status" {
             return json_response(
                 &mut stream,
@@ -329,6 +334,7 @@ fn serve(
         );
     }
     if request.method != "POST" {
+        let mut stream = reader.into_inner();
         return respond(
             &mut stream,
             405,
@@ -340,6 +346,7 @@ fn serve(
     if request.header("origin") != Some(&format!("http://{host}"))
         || request.header("x-console-key") != Some(key)
     {
+        let mut stream = reader.into_inner();
         return respond(
             &mut stream,
             403,
@@ -356,6 +363,7 @@ fn serve(
         .trim()
         != "application/json"
     {
+        let mut stream = reader.into_inner();
         return respond(
             &mut stream,
             415,
@@ -363,7 +371,22 @@ fn serve(
             "application/json; charset=utf-8",
         );
     }
-    let data: Value = match serde_json::from_slice(&request.body) {
+    // Only allocate and read the request body after authenticating the caller.
+    let body = match read_request_body(&mut reader, &request.target, request.content_length, deadline)
+    {
+        Ok(body) => body,
+        Err(e) => {
+            let mut stream = reader.into_inner();
+            return respond(
+                &mut stream,
+                e.status,
+                json!({"ok":false,"error":e.message}),
+                "application/json; charset=utf-8",
+            );
+        }
+    };
+    let mut stream = reader.into_inner();
+    let data: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(_) => {
             return respond(
@@ -388,10 +411,11 @@ fn serve(
     }
 }
 
-fn read_request(stream: &mut TcpStream) -> Result<Request, HttpError> {
-    let mut reader = BufReader::new(stream);
+fn read_request_head(
+    reader: &mut BufReader<TcpStream>,
+    deadline: Instant,
+) -> Result<RequestHead, HttpError> {
     let mut head = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         if Instant::now() >= deadline {
             return Err(HttpError::new(408, "Request timed out"));
@@ -448,8 +472,21 @@ fn read_request(stream: &mut TcpStream) -> Result<Request, HttpError> {
         }
         headers.push((name.trim().to_owned(), value.trim().to_owned()));
     }
-    let length = length.unwrap_or(0);
-    let request_path = target.split('?').next().unwrap_or(&target);
+    Ok(RequestHead {
+        method,
+        target,
+        headers,
+        content_length: length.unwrap_or(0),
+    })
+}
+
+fn read_request_body(
+    reader: &mut BufReader<TcpStream>,
+    target: &str,
+    length: usize,
+    deadline: Instant,
+) -> Result<Vec<u8>, HttpError> {
+    let request_path = target.split('?').next().unwrap_or(target);
     let limit = match request_path {
         "/api/runtime/execute" => SCRIPT_LIMIT + 4096,
         "/api/runtime/input" => 16 * 1024,
@@ -474,12 +511,7 @@ fn read_request(stream: &mut TcpStream) -> Result<Request, HttpError> {
         }
         offset += count;
     }
-    Ok(Request {
-        method,
-        target,
-        headers,
-        body,
-    })
+    Ok(body)
 }
 
 fn route(
@@ -917,8 +949,8 @@ pub fn random_ui_key() -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::TcpStream;
-    use std::sync::mpsc;
+    use std::net::{IpAddr, Ipv4Addr, TcpStream};
+    use std::sync::mpsc::{self, Receiver};
 
     fn request(
         addr: SocketAddr,

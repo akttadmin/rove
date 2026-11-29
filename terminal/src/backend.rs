@@ -29,6 +29,8 @@ pub struct Options {
     pub memory_mib: u32,
     pub physics: bool,
     pub lightweight: bool,
+    /// A specific public server (job id) of the target place.
+    pub job_id: Option<String>,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -38,25 +40,30 @@ impl Default for Options {
             memory_mib: 32,
             physics: true,
             lightweight: false,
+            job_id: None,
         }
     }
 }
 #[derive(Clone)]
 pub enum Target {
     Game(Game),
+    /// A Roblox private-server share link (roblox.com/share?code=…&type=Server).
+    PrivateLink(String),
     Sandbox,
 }
 impl Target {
     pub fn name(&self) -> &str {
         match self {
             Self::Game(g) => &g.name,
+            Self::PrivateLink(_) => "private server",
             Self::Sandbox => "local Luau sandbox",
         }
     }
+    #[allow(dead_code)]
     pub fn place_id(&self) -> Option<u64> {
         match self {
             Self::Game(g) => Some(g.place_id),
-            Self::Sandbox => None,
+            Self::PrivateLink(_) | Self::Sandbox => None,
         }
     }
 }
@@ -81,6 +88,9 @@ impl Backend {
             Target::Game(g) => {
                 command.args(["--place-id", &g.place_id.to_string()]);
             }
+            Target::PrivateLink(link) => {
+                command.args(["--private-link", link]);
+            }
             Target::Sandbox => {
                 command.arg("--offline");
             }
@@ -93,6 +103,9 @@ impl Backend {
         }
         if options.lightweight {
             command.arg("--lightweight");
+        }
+        if let Some(job) = &options.job_id {
+            command.args(["--job-id", job]);
         }
         let mut child = command
             .stdin(Stdio::piped())
@@ -301,7 +314,8 @@ pub fn worker(target: Target, options: Options) -> Result<(), String> {
     let session = thread::spawn(move || {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match target {
             Target::Sandbox => sandbox(&options, &run_control),
-            Target::Game(game) => join(game.place_id, options, &run_control, &run_cancel),
+            Target::Game(game) => join(JoinRequest::Place(game.place_id), options, &run_control, &run_cancel),
+            Target::PrivateLink(link) => join(JoinRequest::PrivateLink(link), options, &run_control, &run_cancel),
         }))
         .unwrap_or_else(|_| Err("The client worker stopped unexpectedly".into()));
         let _ = tx.send(result);
@@ -376,8 +390,14 @@ fn sandbox(options: &Options, control: &DashboardControl) -> Result<Value, Strin
 }
 
 #[cfg(feature = "embedded-worker")]
+enum JoinRequest {
+    Place(u64),
+    PrivateLink(String),
+}
+
+#[cfg(feature = "embedded-worker")]
 fn join(
-    place_id: u64,
+    request: JoinRequest,
     options: Options,
     control: &DashboardControl,
     cancel: &CancellationToken,
@@ -396,20 +416,46 @@ fn join(
         return Ok(json!({"ok":true,"stopped_by_user":true}));
     }
     let (mut account, _) = account.into_parts();
-    let target = join_coordinator::lookup_target(&mut account, Some(place_id), None, user_id)
-        .map_err(|e| e.to_string())?;
-    let outcome = join_coordinator::request_until_ready(&mut account, &target, None, user_id, cancel, |progress| {
-        control.emit(json!({"kind":"notice","message":format!("Join attempt {} · {:?} · HTTP {}", progress.attempt, progress.state, progress.http_status)}));
+    let (target, invite) = match request {
+        JoinRequest::Place(place_id) => (
+            join_coordinator::lookup_target(&mut account, Some(place_id), options.job_id.as_deref(), user_id)
+                .map_err(|e| e.to_string())?,
+            None,
+        ),
+        JoinRequest::PrivateLink(link) => {
+            let (target, invite) = join_coordinator::resolve_private_share_link(&mut account, &link)
+                .map_err(|e| e.to_string())?;
+            (target, Some(invite))
+        }
+    };
+    let outcome = join_coordinator::request_until_ready(&mut account, &target, invite.as_ref(), user_id, cancel, |progress| {
+        let message = match progress.status {
+            Some(22) => format!("Queued for a slot in this server · check {}", progress.attempt),
+            Some(13) => format!("Roblox is rate limiting joins; retrying · attempt {}", progress.attempt),
+            Some(0 | 1) => format!("Waiting for Roblox to pick a server · attempt {}", progress.attempt),
+            _ => format!("Join attempt {} · {:?} · HTTP {}", progress.attempt, progress.state, progress.http_status),
+        };
+        control.emit(json!({"kind":"notice","message":message}));
     }).map_err(|e| e.to_string())?;
     match outcome {
         JoinOutcome::Ready { allocation, .. } => {
             if cancel.is_cancelled() { return Ok(json!({"ok":true,"stopped_by_user":true})); }
-            control.update(json!({"phase":"connecting"}));
+            // Which server this session was actually given (for "same server" launches).
+            control.emit(json!({"kind":"joined","place_id":allocation.place_id,"job_id":allocation.game_id,
+                "user_id":allocation.user_id,"user_name":allocation.user_name,"display_name":allocation.display_name,
+                "private":invite.is_some()}));
+            control.update(json!({"phase":"connecting","place_id":allocation.place_id,"job_id":allocation.game_id}));
             let config = RuntimeConfig::interactive(options.memory_mib, control.clone())?.with_animation_backend(Arc::new(headless_luau::animation_assets::AnimationAssetBackend::authenticated(headless_luau::engine_services::local_text::default_content_root(), account)));
             let report = headless_luau::live_session::run_with_options(&allocation, options.seconds, Some(config), options.physics)?;
             let mut public = json!({});
             for key in ["ok", "stage", "error", "transport_error", "stopped_by_user", "connected_seconds", "elapsed_seconds", "close_kind", "close_code", "application_close", "receive_failure", "player_spawned", "application_messages_received", "application_ping_requests_received", "application_ping_replies_sent", "peak_kernel_resident_bytes", "owned_part_physics", "physics_contact_packets_sent", "character_physics", "remote_client_replies_sent", "remote_server_calls_sent", "remote_server_results_received", "remote_server_errors_received", "remote_rpc_pending", "remote_rpc_pending_details", "remote_receive_error", "engine_error", "streaming_ready_sent", "instance_state_replication", "unknown_datagrams", "fragmented_datagrams", "unhandled_game_packets", "unreliable_packets_received", "quic_datagram_frames_received", "unreliable_channels_received", "unreliable_channel_mappings", "world_stage_timings", "attribute_receipts", "archivable_receipts", "time_sync", "remote_client_callback_successes", "remote_client_callback_errors", "last_client_callback_error"] {
                 if let Some(value) = report.get(key) { public[key] = value.clone(); }
+            }
+            // Why the Luau engine stopped, when it did: the session's own error
+            // only says that updates could no longer be delivered to it.
+            let engine = &report["engine_runtime"];
+            if let Some(error) = engine["error"].as_str().or(engine["ingest_error"].as_str()) {
+                public["engine_runtime_error"] = json!(error.chars().take(600).collect::<String>());
             }
             public["script_catalog"] = report["engine_runtime"]["script_catalog"].clone();
             public["delivery_stage_timings"] = report["engine_runtime"]["delivery_stage_timings"].clone();
@@ -422,7 +468,13 @@ fn join(
         }
         JoinOutcome::Cancelled { .. } => Ok(json!({"ok":true,"stopped_by_user":true})),
         JoinOutcome::Challenge { http_status, .. } => Err(format!("Roblox requires an account check (HTTP {http_status}); complete it in Roblox before retrying")),
-        JoinOutcome::Rejected { http_status, status, .. } => Err(format!("Roblox rejected this join (HTTP {http_status}, status {status:?})")),
+        JoinOutcome::Rejected { http_status, status, message, .. } => Err(match (message, status) {
+            (Some(message), _) => format!("Roblox rejected this join: {message}"),
+            (None, Some(6)) => "That server is full".into(),
+            (None, Some(status)) => format!("Roblox rejected this join (status {status})"),
+            (None, None) => format!("Roblox rejected this join (HTTP {http_status})"),
+        }),
+        JoinOutcome::PendingExhausted { status: 22, .. } => Err("Still queued for that server after 3 minutes; try another server".into()),
         JoinOutcome::PendingExhausted { .. } => Err("Roblox kept the join pending; try again shortly".into()),
     }
 }

@@ -49,6 +49,7 @@ impl Mode {
             _ => Err("Images must be auto, blocks, off, kitty, iterm2, or sixel".into()),
         }
     }
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             Self::Kitty | Self::Iterm2 | Self::Sixel => "pixel images",

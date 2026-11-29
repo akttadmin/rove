@@ -70,6 +70,8 @@ struct InputState {
     /// Mirrors VirtualUser:CaptureController so subsequent synthetic mouse
     /// input is attributed to a captured controller.
     controller_captured: bool,
+    /// Tracks whether this runtime's window surface currently holds focus.
+    window_focused: bool,
 }
 
 #[derive(Clone)]
@@ -588,8 +590,9 @@ fn action_with_origin(
             } else {
                 input_type.to_owned()
             };
-            let continuous = matches!(input_type.as_str(), "MouseMovement" | "MouseWheel");
-            if state_name == "Begin"
+            let continuous = matches!(input_type.as_str(), "MouseMovement" | "MouseWheel" | "Focus");
+            if !continuous
+                && state_name == "Begin"
                 && !s.contacts.contains_key(&identity)
                 && s.contacts.len() >= MAX_HELD
             {
@@ -597,7 +600,7 @@ fn action_with_origin(
                     "pressed input limit exceeded".into(),
                 ));
             }
-            if state_name == "Begin" && s.contacts.contains_key(&identity) {
+            if !continuous && state_name == "Begin" && s.contacts.contains_key(&identity) {
                 return Err(mlua::Error::RuntimeError("input is already pressed".into()));
             }
             if !continuous && state_name != "Begin" && !s.contacts.contains_key(&identity) {
@@ -664,6 +667,9 @@ fn action_with_origin(
             ctx.borrow_mut().nodes.insert(id.clone(), node);
             if continuous {
                 s.continuous.insert(input_type.clone(), id.clone());
+                if input_type == "Focus" {
+                    s.window_focused = state_name == "Begin";
+                }
             } else if state_name == "End" || state_name == "Cancel" {
                 s.contacts.remove(&identity);
             } else {
@@ -1029,7 +1035,7 @@ fn write_text_submit_input(ctx: &WorldRef) -> mlua::Result<String> {
         "Position":{"$vector3":[0,0,0]},"Delta":{"$vector3":[0,0,0]}});
     let mut world = ctx.borrow_mut();
     if let Some(node) = world.nodes.get_mut(ID) {
-        node.properties = props.as_object().cloned().unwrap_or_default();
+        node.properties = props.as_object().cloned().unwrap_or_default().into();
     } else {
         world.nodes.insert(
             ID.into(),
@@ -1045,7 +1051,7 @@ fn write_text_submit_input(ctx: &WorldRef) -> mlua::Result<String> {
                 collection_tags_known: true,
                 projected: None,
                 data: crate::rust_host::world::NodeData {
-                    properties: props.as_object().cloned().unwrap_or_default(),
+                    properties: props.as_object().cloned().unwrap_or_default().into(),
                     local_overrides: Default::default(),
                     attributes: Default::default(),
                     revisions: Default::default(),
@@ -1266,7 +1272,7 @@ fn write_pointer_input(ctx: &WorldRef, state: &str, x: f64, y: f64) -> mlua::Res
         "Position":{"$vector3":[x,y,0]},"Delta":{"$vector3":[0,0,0]}
     });
     if let Some(node) = world.nodes.get_mut(ID) {
-        node.properties = props.as_object().cloned().unwrap_or_default();
+        node.properties = props.as_object().cloned().unwrap_or_default().into();
     } else {
         let node = Node {
             id: ID.into(),
@@ -1280,7 +1286,7 @@ fn write_pointer_input(ctx: &WorldRef, state: &str, x: f64, y: f64) -> mlua::Res
             collection_tags_known: true,
             projected: None,
             data: crate::rust_host::world::NodeData {
-                properties: props.as_object().cloned().unwrap_or_default(),
+                properties: props.as_object().cloned().unwrap_or_default().into(),
                 local_overrides: Default::default(),
                 attributes: Default::default(),
                 revisions: Default::default(),
@@ -1467,7 +1473,7 @@ fn context_action_method(
             "live ContextActionService receiver required".into(),
         ));
     }
-    let mut args: Vec<Value> = args.into_iter().collect();
+    let args: Vec<Value> = args.into_iter().collect();
     // UnbindAllActions and GetAllBoundActionInfo take no name argument.
     let named = !matches!(method, "UnbindAllActions" | "GetAllBoundActionInfo");
     let name = if named {
@@ -2209,7 +2215,7 @@ fn refresh_mouse_pick(lua: &Lua, ctx: &WorldRef) {
     let pick = super::geometry::pick_ray(ctx, &workspace, origin, direction, 5_000., &exclude)
         .ok()
         .flatten();
-    let mut s = match state(lua) {
+    let s = match state(lua) {
         Ok(s) => s,
         Err(_) => return,
     };
@@ -2384,6 +2390,7 @@ fn surface_normal_name(normal: [f64; 3]) -> &'static str {
     } else if normal[2] > 0. { "Back" } else { "Front" }
 }
 
+#[allow(dead_code)]
 fn read_vector2(value: &Value, name: &str) -> mlua::Result<[f64; 2]> {
     let Value::UserData(data) = value else {
         return Err(mlua::Error::RuntimeError(format!("{name} must be a Vector2")));
@@ -2772,7 +2779,7 @@ fn player_mode_method(
                 "matching movement-mode EnumItem required".into(),
             ));
         }
-        let mut state = state(lua)?;
+        let state = state(lua)?;
         let mut state = state.borrow_mut();
         let modes = state
             .player_modes
@@ -2801,7 +2808,7 @@ fn player_mode_method(
             MultiValue::new(),
         )?;
     } else if operation == 1 {
-        let mut state = state(lua)?;
+        let state = state(lua)?;
         let mut state = state.borrow_mut();
         let modes = state
             .player_modes
@@ -2815,7 +2822,7 @@ fn player_mode_method(
         modes.values[kind].clear();
     } else {
         let values = {
-            let mut state = state(lua)?;
+            let state = state(lua)?;
             let mut state = state.borrow_mut();
             let modes =
                 state
@@ -3562,7 +3569,15 @@ fn mouse_property(lua: &Lua, c: &WorldRef, i: &str, k: &str) -> mlua::Result<Opt
 }
 
 pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
-    let mut initial = InputState::default();
+    let mut initial = InputState {
+        window_focused: ctx
+            .borrow()
+            .snapshot
+            .get("window_focused")
+            .and_then(Json::as_bool)
+            .unwrap_or(true),
+        ..InputState::default()
+    };
     // This runtime has no implicit device probe. Treat capabilities absent
     // from the trusted host snapshot as unavailable, matching the host's
     // original_input_devices fallback instead of falling through to missing
@@ -3729,16 +3744,279 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     world::register_setter(ctx, "MouseBehavior", set_mouse_behavior);
     world::register_setter(ctx, "MouseIconEnabled", set_mouse_icon_enabled);
     world::register_setter(ctx, "MouseDeltaSensitivity", set_mouse_sensitivity);
-    world::register_keyed_getter(ctx, "KeyCode", input_getter);
+    world::register_class_keyed_getter(ctx, "InputObject", "KeyCode", input_getter);
     world::register_setter(ctx, "KeyCode", input_set_key);
-    world::register_keyed_getter(ctx, "UserInputType", input_getter);
+    world::register_class_keyed_getter(ctx, "InputObject", "UserInputType", input_getter);
     world::register_setter(ctx, "UserInputType", input_set_type);
-    world::register_keyed_getter(ctx, "UserInputState", input_getter);
+    world::register_class_keyed_getter(ctx, "InputObject", "UserInputState", input_getter);
     world::register_setter(ctx, "UserInputState", input_set_state);
-    world::register_keyed_getter(ctx, "Position", input_getter);
+    world::register_class_keyed_getter(ctx, "InputObject", "Position", input_getter);
     world::register_setter(ctx, "Position", input_set_position);
-    world::register_keyed_getter(ctx, "Delta", input_getter);
+    world::register_class_keyed_getter(ctx, "InputObject", "Delta", input_getter);
     world::register_setter(ctx, "Delta", input_set_delta);
+    install_executor_input(lua, ctx)?;
+    Ok(())
+}
+
+fn resolve_virtual_key_name(lua: &Lua, value: Value) -> mlua::Result<String> {
+    match value {
+        Value::UserData(_) => {
+            let encoded = super::values::to_json(lua, &value)?;
+            let kind = encoded
+                .get("$enum")
+                .and_then(|v| v.get("type"))
+                .and_then(Json::as_str);
+            let name = encoded
+                .get("$enum")
+                .and_then(|v| v.get("name"))
+                .and_then(Json::as_str);
+            if kind == Some("KeyCode") {
+                if let Some(name) = name.filter(|v| *v != "None" && *v != "Unknown") {
+                    return Ok(name.to_owned());
+                }
+            }
+            Err(mlua::Error::RuntimeError(
+                "expected a valid KeyCode EnumItem or virtual key code".into(),
+            ))
+        }
+        Value::String(s) => {
+            let name = s.to_str()?.to_owned();
+            if name.is_empty() || name == "None" || name == "Unknown" {
+                return Err(mlua::Error::RuntimeError("invalid KeyCode name".into()));
+            }
+            super::enums::enum_item(lua, "KeyCode", &name)?;
+            Ok(name)
+        }
+        Value::Integer(n) => virtual_key_code_name(lua, n),
+        Value::Number(n) if n.is_finite() && n.fract() == 0.0 => virtual_key_code_name(lua, n as i64),
+        _ => Err(mlua::Error::RuntimeError(
+            "expected a KeyCode EnumItem, key name, or integer virtual key code".into(),
+        )),
+    }
+}
+
+fn virtual_key_code_name(lua: &Lua, code: i64) -> mlua::Result<String> {
+    const DIGITS: [&str; 10] = [
+        "Zero", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine",
+    ];
+    const NUMPAD: [&str; 10] = [
+        "KeypadZero",
+        "KeypadOne",
+        "KeypadTwo",
+        "KeypadThree",
+        "KeypadFour",
+        "KeypadFive",
+        "KeypadSix",
+        "KeypadSeven",
+        "KeypadEight",
+        "KeypadNine",
+    ];
+    let mapped: Option<String> = match code {
+        0x08 => Some("Backspace".into()),
+        0x09 => Some("Tab".into()),
+        0x0C => Some("Clear".into()),
+        0x0D => Some("Return".into()),
+        0x10 | 0xA0 | 304 => Some("LeftShift".into()),
+        0xA1 | 303 => Some("RightShift".into()),
+        0x11 | 0xA2 | 306 => Some("LeftControl".into()),
+        0xA3 | 305 => Some("RightControl".into()),
+        0x12 | 0xA4 | 308 => Some("LeftAlt".into()),
+        0xA5 | 307 => Some("RightAlt".into()),
+        0x13 => Some("Pause".into()),
+        0x14 | 301 => Some("CapsLock".into()),
+        0x1B => Some("Escape".into()),
+        0x20 => Some("Space".into()),
+        0x21 | 280 => Some("PageUp".into()),
+        0x22 | 281 => Some("PageDown".into()),
+        0x23 | 279 => Some("End".into()),
+        0x24 | 278 => Some("Home".into()),
+        0x25 | 276 => Some("Left".into()),
+        0x26 | 273 => Some("Up".into()),
+        0x27 | 275 => Some("Right".into()),
+        0x28 | 274 => Some("Down".into()),
+        0x2D | 277 => Some("Insert".into()),
+        0x2E | 127 => Some("Delete".into()),
+        0x30..=0x39 => Some(DIGITS[(code - 0x30) as usize].into()),
+        0x41..=0x5A => Some(((b'A' + (code - 0x41) as u8) as char).to_string()),
+        97..=122 => Some(((b'A' + (code - 97) as u8) as char).to_string()),
+        0x60..=0x69 => Some(NUMPAD[(code - 0x60) as usize].into()),
+        256..=265 => Some(NUMPAD[(code - 256) as usize].into()),
+        0x70..=0x7E => Some(format!("F{}", code - 0x70 + 1)),
+        282..=296 => Some(format!("F{}", code - 282 + 1)),
+        0x90 | 300 => Some("NumLock".into()),
+        0x91 | 302 => Some("ScrollLock".into()),
+        0xBA | 59 => Some("Semicolon".into()),
+        0xBB | 61 => Some("Equals".into()),
+        0xBC | 44 => Some("Comma".into()),
+        0xBD => Some("Minus".into()),
+        0xBE => Some("Period".into()),
+        0xBF | 47 => Some("Slash".into()),
+        0xC0 => Some("Backquote".into()),
+        0xDB | 91 => Some("LeftBracket".into()),
+        0xDC | 92 => Some("BackSlash".into()),
+        0xDD | 93 => Some("RightBracket".into()),
+        0xDE => Some("Quote".into()),
+        _ => None,
+    };
+    let name = mapped.ok_or_else(|| {
+        mlua::Error::RuntimeError(format!("unsupported virtual key code: {code}"))
+    })?;
+    super::enums::enum_item(lua, "KeyCode", &name)?;
+    Ok(name)
+}
+
+fn executor_mouse_button(lua: &Lua, ctx: &WorldRef, button: i64, down: bool) -> mlua::Result<()> {
+    let input_type = format!("MouseButton{}", button + 1);
+    let (held, stored) = {
+        let s = state(lua)?;
+        let s = s.borrow();
+        (s.contacts.contains_key(&input_type), s.mouse)
+    };
+    if down == held {
+        return Ok(());
+    }
+    vu_mouse(lua, ctx, button, down, [stored[0] as f64, stored[1] as f64])
+}
+
+fn executor_mouse_move(lua: &Lua, ctx: &WorldRef, x: f64, y: f64, relative: bool) -> mlua::Result<()> {
+    if !x.is_finite() || !y.is_finite() {
+        return Err(mlua::Error::RuntimeError(
+            "mouse coordinates must be finite numbers".into(),
+        ));
+    }
+    let stored = state(lua)?.borrow().mouse;
+    let (px, py, dx, dy) = if relative {
+        (stored[0] as f64 + x, stored[1] as f64 + y, x, y)
+    } else {
+        (x, y, x - stored[0] as f64, y - stored[1] as f64)
+    };
+    if px.abs() > 1_000_000.0 || py.abs() > 1_000_000.0 || dx.abs() > 1_000_000.0 || dy.abs() > 1_000_000.0 {
+        return Err(mlua::Error::RuntimeError(
+            "mouse coordinates exceed runtime bounds".into(),
+        ));
+    }
+    state(lua)?.borrow_mut().mouse = [px as f32, py as f32];
+    refresh_mouse_pick(lua, ctx);
+    let payload = json!({"events":[{
+        "phase":"change",
+        "input_type":"MouseMovement",
+        "position":[px, py, 0.0],
+        "delta":[dx, dy, 0.0],
+        "mouse_location":[px, py],
+    }]});
+    virtual_action(lua, ctx, &payload)
+}
+
+fn install_executor_input(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+    let globals = lua.globals();
+
+    let is_active = lua.create_function(|lua, ()| Ok(state(lua)?.borrow().window_focused))?;
+    super::closures::mark_executor_closure(lua, &is_active)?;
+    globals.set("isrbxactive", is_active.clone())?;
+    globals.set("isgameactive", is_active.clone())?;
+    globals.set("iswindowactive", is_active)?;
+
+    for (name, button, mode) in [
+        ("mouse1press", 0i64, 0u8),
+        ("mouse1release", 0, 1),
+        ("mouse1click", 0, 2),
+        ("mouse2press", 1, 0),
+        ("mouse2release", 1, 1),
+        ("mouse2click", 1, 2),
+    ] {
+        let weak = Rc::downgrade(ctx);
+        let func = lua.create_function(move |lua, ()| {
+            let ctx = weak
+                .upgrade()
+                .ok_or_else(|| mlua::Error::RuntimeError("world has been released".into()))?;
+            match mode {
+                0 => executor_mouse_button(lua, &ctx, button, true)?,
+                1 => executor_mouse_button(lua, &ctx, button, false)?,
+                _ => {
+                    executor_mouse_button(lua, &ctx, button, true)?;
+                    executor_mouse_button(lua, &ctx, button, false)?;
+                    if button == 0 {
+                        fire_prompt_under_cursor(lua, &ctx)?;
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        super::closures::mark_executor_closure(lua, &func)?;
+        globals.set(name, func)?;
+    }
+
+    for (name, relative) in [("mousemoveabs", false), ("mousemoverel", true)] {
+        let weak = Rc::downgrade(ctx);
+        let func = lua.create_function(move |lua, (x, y): (f64, f64)| {
+            let ctx = weak
+                .upgrade()
+                .ok_or_else(|| mlua::Error::RuntimeError("world has been released".into()))?;
+            executor_mouse_move(lua, &ctx, x, y, relative)
+        })?;
+        super::closures::mark_executor_closure(lua, &func)?;
+        globals.set(name, func)?;
+    }
+
+    {
+        let weak = Rc::downgrade(ctx);
+        let scroll = lua.create_function(move |lua, px: f64| {
+            if !px.is_finite() {
+                return Err(mlua::Error::RuntimeError(
+                    "mousescroll delta must be a finite number".into(),
+                ));
+            }
+            if px == 0.0 {
+                return Ok(());
+            }
+            let ctx = weak
+                .upgrade()
+                .ok_or_else(|| mlua::Error::RuntimeError("world has been released".into()))?;
+            let stored = state(lua)?.borrow().mouse;
+            let step = if px > 0.0 { 1.0 } else { -1.0 };
+            let payload = json!({"events":[{
+                "phase":"change",
+                "input_type":"MouseWheel",
+                "position":[stored[0] as f64, stored[1] as f64, step],
+                "delta":[0.0, 0.0, step],
+                "mouse_location":[stored[0] as f64, stored[1] as f64],
+            }]});
+            virtual_action(lua, &ctx, &payload)
+        })?;
+        super::closures::mark_executor_closure(lua, &scroll)?;
+        globals.set("mousescroll", scroll)?;
+    }
+
+    for (name, down) in [("keypress", true), ("keyrelease", false)] {
+        let weak = Rc::downgrade(ctx);
+        let func = lua.create_function(move |lua, key: Value| {
+            let ctx = weak
+                .upgrade()
+                .ok_or_else(|| mlua::Error::RuntimeError("world has been released".into()))?;
+            let key_name = resolve_virtual_key_name(lua, key)?;
+            let identity = format!("key:{key_name}");
+            let held = state(lua)?.borrow().contacts.contains_key(&identity);
+            if down == held {
+                return Ok(());
+            }
+            let payload = json!({"events":[{
+                "phase": if down { "begin" } else { "end" },
+                "input_type": "Keyboard",
+                "key_code": key_name,
+            }]});
+            virtual_action(lua, &ctx, &payload)
+        })?;
+        super::closures::mark_executor_closure(lua, &func)?;
+        globals.set(name, func)?;
+    }
+
+    let is_key_down = lua.create_function(|lua, key: Value| {
+        let key_name = resolve_virtual_key_name(lua, key)?;
+        let identity = format!("key:{key_name}");
+        Ok(state(lua)?.borrow().contacts.contains_key(&identity))
+    })?;
+    super::closures::mark_executor_closure(lua, &is_key_down)?;
+    globals.set("iskeydown", is_key_down)?;
     Ok(())
 }
 

@@ -12,23 +12,31 @@ fn error(message: impl Into<String>) -> mlua::Error {
     mlua::Error::RuntimeError(message.into())
 }
 
-fn signature(ctx: &WorldRef, class: &str, event: &str) -> mlua::Result<Vec<Json>> {
-    let world = ctx.borrow();
-    let mut current = class.to_owned();
+fn validate_signature_slice<'a>(
+    snapshot: &'a Json,
+    class: &str,
+    event: &str,
+) -> mlua::Result<&'a [Json]> {
+    let mut current = class;
     let mut seen = HashSet::new();
-    while seen.insert(current.clone()) {
-        if let Some(types) = world.snapshot["class_event_signatures"][&current][event].as_array() {
+    while seen.insert(current) {
+        if let Some(types) = snapshot["class_event_signatures"][current][event].as_array() {
             if types.len() > 256 || types.iter().any(|v| !v.as_u64().is_some_and(|n| n <= 255)) {
                 return Err(error("invalid received signal signature"));
             }
-            return Ok(types.clone());
+            return Ok(types.as_slice());
         }
-        let Some(parent) = world.snapshot["class_parents"][&current].as_str() else {
+        let Some(parent) = snapshot["class_parents"][current].as_str() else {
             break;
         };
-        current = parent.to_owned();
+        current = parent;
     }
     Err(error("signal has no received replication signature"))
+}
+
+fn signature(ctx: &WorldRef, class: &str, event: &str) -> mlua::Result<Vec<Json>> {
+    let world = ctx.borrow();
+    validate_signature_slice(&world.snapshot, class, event).map(<[Json]>::to_vec)
 }
 
 fn valid(value: &Json, kind: u64) -> bool {
@@ -87,12 +95,15 @@ fn valid(value: &Json, kind: u64) -> bool {
 
 fn signal_class(ctx: &WorldRef, id: &str) -> mlua::Result<(String, bool)> {
     let world = ctx.borrow();
-    let node = world
+    if !world.nodes.is_live(id) {
+        return Err(error("live signal Instance required"));
+    }
+    let class = world
         .nodes
-        .get(id)
-        .filter(|node| !node.destroyed)
+        .class_name(id)
         .ok_or_else(|| error("live signal Instance required"))?;
-    Ok((node.class_name.clone(), node.server_owned))
+    let server_owned = world.nodes.server_owned(id).unwrap_or(false);
+    Ok((class.to_owned(), server_owned))
 }
 
 fn diagnostic_token(value: &str, max_chars: usize) -> String {
@@ -110,11 +121,11 @@ fn local_signal_details(lua: &Lua, ctx: &WorldRef, id: &str, class: &str) -> Str
         .map(|origin_id| {
             let origin_token = diagnostic_token(&origin_id, 96);
             let world = ctx.borrow();
-            match world.nodes.get(&origin_id) {
-                Some(node) => format!(
+            match world.nodes.class_name(&origin_id) {
+                Some(class_name) => format!(
                     "{origin_token}:{}:server_owned={}",
-                    diagnostic_token(&node.class_name, 48),
-                    node.server_owned
+                    diagnostic_token(class_name, 48),
+                    world.nodes.server_owned(&origin_id).unwrap_or(false)
                 ),
                 None => origin_token,
             }
@@ -126,7 +137,7 @@ fn local_signal_details(lua: &Lua, ctx: &WorldRef, id: &str, class: &str) -> Str
 }
 
 fn queue(ctx: &WorldRef, row: Json) -> mlua::Result<()> {
-    let size = row.to_string().len();
+    let size = remotes::json_encoded_len(&row);
     let mut world = ctx.borrow_mut();
     let events = world
         .effects
@@ -136,7 +147,10 @@ fn queue(ctx: &WorldRef, row: Json) -> mlua::Result<()> {
         .as_array()
         .ok_or_else(|| error("signal replication queue is invalid"))?;
     let count = rows.len();
-    let bytes = rows.iter().map(|row| row.to_string().len()).sum::<usize>();
+    let bytes = rows
+        .iter()
+        .map(remotes::json_encoded_len)
+        .fold(0usize, usize::saturating_add);
     if count >= MAX_ROWS || size > MAX_ROW_BYTES || bytes.saturating_add(size) > MAX_QUEUE_BYTES {
         return Err(error("signal replication queue limit exceeded"));
     }
@@ -151,86 +165,111 @@ fn queue(ctx: &WorldRef, row: Json) -> mlua::Result<()> {
 }
 
 pub(super) fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
+    let globals = lua.globals();
     let weak = Rc::downgrade(ctx);
-    lua.globals().set(
-        "replicatesignal",
-        lua.create_function(move |lua, mut args: MultiValue| {
-            let ctx = weak
-                .upgrade()
-                .ok_or_else(|| error("signal world has been released"))?;
-            let signal = args.pop_front().unwrap_or(Value::Nil);
-            let (id, event) = signals::replicated_key(lua, &ctx, &signal)?;
-            let (class, received) = signal_class(&ctx, &id)?;
-            if !received {
-                return Err(error(local_signal_details(lua, &ctx, &id, &class)));
-            }
-            if ctx.borrow().snapshot["persistent"] != true {
-                return Err(error("persistent client session required"));
-            }
-            let types = signature(&ctx, &class, &event)?;
-            if types.len() != args.len() {
-                return Err(error(
-                    "signal argument count does not match received signature",
-                ));
-            }
-            // Match the pinned VM's native Int32 conversion, including its
-            // fractional/overflow behavior, instead of Rust's saturating cast.
-            let values: Vec<Value> = args.into_iter().collect();
-            let mut serialized = MultiValue::new();
-            for (value, kind) in values.into_iter().zip(types.iter()) {
-                if kind.as_u64() == Some(10) {
-                    if !matches!(&value, Value::Integer(_) | Value::Number(_))
-                        || matches!(&value, Value::Number(n) if !n.is_finite())
-                    {
-                        return Err(error("signal Int32 argument must be a finite number"));
-                    }
-                    let integer: i32 = unsafe {
-                        lua.exec_raw((value,), |state| {
-                            let top = mlua::ffi::lua_gettop(state);
-                            let integer =
-                                mlua::ffi::lua_tointegerx_(state, top, std::ptr::null_mut());
-                            mlua::ffi::lua_settop(state, top - 1);
-                            mlua::ffi::lua_pushnumber(state, integer as f64);
-                        })?
-                    };
-                    serialized.push_back(Value::Integer(integer as i64));
-                } else {
-                    serialized.push_back(value);
+    let replicate = lua.create_function(move |lua, mut args: MultiValue| {
+        let ctx = weak
+            .upgrade()
+            .ok_or_else(|| error("signal world has been released"))?;
+        let signal = args.pop_front().unwrap_or(Value::Nil);
+        let (id, event) = signals::replicated_key(lua, &ctx, &signal)?;
+        if signals::is_instance_closed(lua, &ctx, &id) {
+            return Err(error("live signal Instance required"));
+        }
+        let (class, received) = signal_class(&ctx, &id)?;
+        if !received {
+            return Err(error(local_signal_details(lua, &ctx, &id, &class)));
+        }
+        if ctx.borrow().snapshot["persistent"] != true {
+            return Err(error("persistent client session required"));
+        }
+        let types = signature(&ctx, &class, &event)?;
+        if types.len() != args.len() {
+            return Err(error(
+                "signal argument count does not match received signature",
+            ));
+        }
+        // Match the pinned VM's native Int32 conversion, including its
+        // fractional/overflow behavior, instead of Rust's saturating cast.
+        let values: Vec<Value> = args.into_iter().collect();
+        let mut serialized = MultiValue::new();
+        for (value, kind) in values.into_iter().zip(types.iter()) {
+            if kind.as_u64() == Some(10) {
+                if !matches!(&value, Value::Integer(_) | Value::Number(_))
+                    || matches!(&value, Value::Number(n) if !n.is_finite())
+                {
+                    return Err(error("signal Int32 argument must be a finite number"));
                 }
+                let integer: i32 = unsafe {
+                    lua.exec_raw((value,), |state| {
+                        let top = mlua::ffi::lua_gettop(state);
+                        let integer =
+                            mlua::ffi::lua_tointegerx_(state, top, std::ptr::null_mut());
+                        mlua::ffi::lua_settop(state, top - 1);
+                        mlua::ffi::lua_pushnumber(state, integer as f64);
+                    })?
+                };
+                serialized.push_back(Value::Integer(integer as i64));
+            } else {
+                serialized.push_back(value);
             }
-            let mut encoded = remotes::encode_args(lua, &ctx, &serialized)?;
-            for (value, kind) in encoded.iter_mut().zip(types.iter()) {
-                if kind.as_u64() == Some(10) {
-                    // Luau numbers are encoded by the shared remote serializer
-                    // as JSON doubles. The reflected wire format uses Int32,
-                    // so canonicalize exact in-range values to JSON integers.
-                    let integer = value
-                        .as_i64()
-                        .or_else(|| {
-                            value
-                                .as_f64()
-                                .filter(|n| {
-                                    n.is_finite()
-                                        && n.fract() == 0.0
-                                        && *n >= i32::MIN as f64
-                                        && *n <= i32::MAX as f64
-                                })
-                                .map(|n| n as i64)
-                        })
-                        .filter(|n| i32::try_from(*n).is_ok())
-                        .ok_or_else(|| error("signal Int32 argument must be an exact integer"))?;
-                    *value = Json::Number(Number::from(integer));
-                }
-                if !valid(value, kind.as_u64().unwrap_or(u64::MAX)) {
-                    return Err(error("signal argument does not match received signature"));
-                }
+        }
+        let mut encoded = remotes::encode_args(lua, &ctx, &serialized)?;
+        for (value, kind) in encoded.iter_mut().zip(types.iter()) {
+            if kind.as_u64() == Some(10) {
+                // Luau numbers are encoded by the shared remote serializer
+                // as JSON doubles. The reflected wire format uses Int32,
+                // so canonicalize exact in-range values to JSON integers.
+                let integer = value
+                    .as_i64()
+                    .or_else(|| {
+                        value
+                            .as_f64()
+                            .filter(|n| {
+                                n.is_finite()
+                                    && n.fract() == 0.0
+                                    && *n >= i32::MIN as f64
+                                    && *n <= i32::MAX as f64
+                            })
+                            .map(|n| n as i64)
+                    })
+                    .filter(|n| i32::try_from(*n).is_ok())
+                    .ok_or_else(|| error("signal Int32 argument must be an exact integer"))?;
+                *value = Json::Number(Number::from(integer));
             }
-            queue(
-                &ctx,
-                json!({"node":id,"event":event,"argument_types":types,"arguments":encoded}),
-            )
-        })?,
-    )?;
+            if !valid(value, kind.as_u64().unwrap_or(u64::MAX)) {
+                return Err(error("signal argument does not match received signature"));
+            }
+        }
+        queue(
+            &ctx,
+            json!({"node":&*id,"event":&*event,"argument_types":types,"arguments":encoded}),
+        )
+    })?;
+    super::closures::mark_executor_closure(lua, &replicate)?;
+    globals.set("replicatesignal", replicate)?;
+
+    let can_weak = Rc::downgrade(ctx);
+    let can_replicate = lua.create_function(move |lua, mut args: MultiValue| {
+        let ctx = can_weak
+            .upgrade()
+            .ok_or_else(|| error("signal world has been released"))?;
+        let signal = args.pop_front().unwrap_or(Value::Nil);
+        let (id, event) = signals::replicated_key(lua, &ctx, &signal)?;
+        if signals::is_instance_closed(lua, &ctx, &id) {
+            return Ok(false);
+        }
+        let world = ctx.borrow();
+        if !world.nodes.is_live(&id) || world.nodes.server_owned(&id) != Some(true) {
+            return Ok(false);
+        }
+        let Some(class) = world.nodes.class_name(&id) else {
+            return Ok(false);
+        };
+        Ok(validate_signature_slice(&world.snapshot, class, &event).is_ok())
+    })?;
+    super::closures::mark_executor_closure(lua, &can_replicate)?;
+    globals.set("cansignalreplicate", can_replicate)?;
     Ok(())
 }
 
@@ -325,5 +364,66 @@ mod tests {
                 == false
         );
         assert!(ctx.borrow().effects.get("remote_server_events").is_none());
+    }
+
+    #[test]
+    fn cansignalreplicate_validates_world_ownership_signatures_and_lifecycle() {
+        let too_many_args: Vec<u64> = vec![10; 257];
+        let snapshot = json!({
+            "version": 1,
+            "sequence": 0,
+            "persistent": false,
+            "class_parents": {"TextButton": "GuiButton"},
+            "class_events": {
+                "GuiButton": ["Activated"],
+                "TextButton": ["MouseWheelForward", "InvalidKind", "TooManyArgs"]
+            },
+            "class_event_signatures": {
+                "GuiButton": {"Activated": []},
+                "TextButton": {
+                    "MouseWheelForward": [10, 10],
+                    "InvalidKind": [300],
+                    "TooManyArgs": too_many_args
+                }
+            },
+            "nodes": [
+                {"id": "game", "class_name": "DataModel", "name": "game", "server_owned": true},
+                {"id": "btn", "class_name": "TextButton", "name": "Button", "parent": "game", "server_owned": true, "properties": {}},
+                {"id": "local", "class_name": "TextButton", "name": "Local", "parent": "game", "server_owned": false, "properties": {}}
+            ]
+        });
+        let (lua, ctx) = setup(snapshot.clone());
+        let other_ctx = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
+        let foreign_sig = signals::signal(&lua, &other_ctx, "btn", "MouseWheelForward").unwrap();
+        assert!(!lua
+            .globals()
+            .get::<mlua::Function>("cansignalreplicate")
+            .unwrap()
+            .call::<bool>(foreign_sig)
+            .is_ok());
+
+        lua.load(
+            r#"
+            assert(cansignalreplicate(game.Button.MouseWheelForward) == true)
+            assert(cansignalreplicate(game.Button.Activated) == true)
+            assert(cansignalreplicate(game.Button.MouseButton1Click) == false)
+            assert(cansignalreplicate(game.Button.InvalidKind) == false)
+            assert(cansignalreplicate(game.Button.TooManyArgs) == false)
+            assert(cansignalreplicate(game.Local.MouseWheelForward) == false)
+            assert(cansignalreplicate(game.Local.Activated) == false)
+            "#,
+        )
+        .exec()
+        .unwrap();
+
+        signals::cleanup_instance(&lua, &ctx, "btn").unwrap();
+        assert!(!lua
+            .load("return cansignalreplicate(game.Button.MouseWheelForward)")
+            .eval::<bool>()
+            .unwrap());
+        assert!(!lua
+            .load("return pcall(replicatesignal, game.Button.MouseWheelForward, 1, 2)")
+            .eval::<bool>()
+            .unwrap());
     }
 }

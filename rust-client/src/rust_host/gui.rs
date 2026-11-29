@@ -6,7 +6,12 @@
 
 use super::world::{self, WorldRef};
 use serde_json::{json, Value as Json};
-use std::collections::{HashMap, HashSet};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+    rc::{Rc, Weak},
+    sync::Arc,
+};
 
 #[cfg(test)]
 #[path = "gui_tests.rs"]
@@ -73,6 +78,712 @@ fn udim2(v: &Json) -> Option<([f64; 2], [f64; 2])> {
 fn vector2(v: &Json) -> Option<[f64; 2]> {
     let a = v.get("$vector2")?.as_array()?;
     (a.len() == 2).then(|| [number(&a[0], f64::NAN), number(&a[1], f64::NAN)])
+}
+fn number_or_inf(v: &Json) -> Option<f64> {
+    if let Some(n) = v.as_f64().filter(|n| n.is_finite()) {
+        return Some(n);
+    }
+    match v.get("$number").and_then(Json::as_str) {
+        Some("inf") => Some(f64::INFINITY),
+        Some("-inf") => Some(f64::NEG_INFINITY),
+        _ => None,
+    }
+}
+fn vector2_or_inf(v: &Json) -> Option<[f64; 2]> {
+    let a = v.get("$vector2")?.as_array()?;
+    if a.len() != 2 {
+        return None;
+    }
+    Some([number_or_inf(&a[0])?, number_or_inf(&a[1])?])
+}
+#[derive(Clone, Copy)]
+struct DisplayInfo {
+    size: Option<[f64; 2]>,
+    device_insets: [f64; 4],
+    core_insets: [f64; 4],
+    topbar_insets: Option<[f64; 4]>,
+}
+
+impl DisplayInfo {
+    fn parse_insets(v: Option<&Json>) -> Option<[f64; 4]> {
+        let a = v?.as_array().filter(|a| a.len() == 4)?;
+        Some([
+            number(&a[0], 0.),
+            number(&a[1], 0.),
+            number(&a[2], 0.),
+            number(&a[3], 0.),
+        ])
+    }
+
+    fn from_json(display: &Json) -> Self {
+        let size = display
+            .get("size")
+            .and_then(Json::as_array)
+            .filter(|a| a.len() == 2)
+            .map(|a| [number(&a[0], 0.), number(&a[1], 0.)]);
+        Self {
+            size,
+            device_insets: Self::parse_insets(display.get("device_insets")).unwrap_or([0.; 4]),
+            core_insets: Self::parse_insets(display.get("core_insets")).unwrap_or([0.; 4]),
+            topbar_insets: Self::parse_insets(display.get("topbar_insets")),
+        }
+    }
+
+    fn from_world(world: &world::World) -> Self {
+        match world.snapshot.get("display") {
+            Some(value) => Self::from_json(value),
+            None => Self {
+                size: Some([1920.0, 1080.0]),
+                device_insets: [0.; 4],
+                core_insets: [0.; 4],
+                topbar_insets: None,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct GuiObjectLayoutProps {
+    size: Option<([f64; 2], [f64; 2])>,
+    position: Option<([f64; 2], [f64; 2])>,
+    anchor: [f64; 2],
+    rotation: f64,
+    size_constraint: i64,
+    automatic_size: i64,
+    visible: bool,
+    z_index: i64,
+    clips_descendants: bool,
+    layout_order: f64,
+}
+
+#[derive(Clone, Copy)]
+struct UiSizeConstraintMod {
+    raw_min: [f64; 2],
+    raw_max: [f64; 2],
+}
+
+impl UiSizeConstraintMod {
+    fn bounds_at_scale(self, scale: f64) -> ([f64; 2], [f64; 2]) {
+        let scale = scale.max(0.0);
+        let scale_min = |v: f64| -> f64 {
+            if v.is_finite() {
+                v.max(0.0) * scale
+            } else if v > 0.0 {
+                f64::INFINITY
+            } else {
+                0.0
+            }
+        };
+        let min = [scale_min(self.raw_min[0]), scale_min(self.raw_min[1])];
+        let scale_max = |v: f64, lo: f64| -> f64 {
+            let scaled = if v.is_infinite() && v > 0.0 {
+                f64::INFINITY
+            } else if v.is_finite() {
+                v.max(0.0) * scale
+            } else {
+                0.0
+            };
+            scaled.max(lo)
+        };
+        let max = [scale_max(self.raw_max[0], min[0]), scale_max(self.raw_max[1], min[1])];
+        (min, max)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct UiAspectRatioMod {
+    ratio: f64,
+    aspect_type: i64,
+    dominant_axis: i64,
+}
+
+fn apply_aspect_ratio_mod(
+    aspect: UiAspectRatioMod,
+    w: &mut f64,
+    h: &mut f64,
+    allow_scale_with_parent: bool,
+) -> Result<(), String> {
+    if !aspect.ratio.is_finite() || aspect.ratio <= 0. {
+        return Err("AspectRatio must be greater than zero".into());
+    }
+    if allow_scale_with_parent && aspect.aspect_type == 1 {
+        if aspect.dominant_axis == 0 {
+            if *w <= 0. {
+                *w = 0.;
+                *h = 0.;
+            } else {
+                *h = *w / aspect.ratio;
+            }
+        } else if *h <= 0. {
+            *w = 0.;
+            *h = 0.;
+        } else {
+            *w = *h * aspect.ratio;
+        }
+        return Ok(());
+    }
+    if *w <= 0. || *h <= 0. {
+        *w = 0.;
+        *h = 0.;
+    } else if *w / *h > aspect.ratio {
+        *w = *h * aspect.ratio;
+    } else {
+        *h = *w / aspect.ratio;
+    }
+    Ok(())
+}
+
+struct NodeModifiers {
+    gui_children_range: (u32, u32),
+    ui_scale: f64,
+    size_constraint: Option<UiSizeConstraintMod>,
+    aspect_constraint: Option<UiAspectRatioMod>,
+    text_size_constraint: Option<Arc<str>>,
+    padding: Option<Arc<str>>,
+    list_layout: Option<Arc<str>>,
+    grid_layout: Option<Arc<str>>,
+    page_layout: Option<Arc<str>>,
+    table_layout: Option<Arc<str>>,
+    flex_item: Option<Arc<str>>,
+    unsupported_constraint: Option<Box<str>>,
+}
+
+impl Default for NodeModifiers {
+    fn default() -> Self {
+        Self {
+            gui_children_range: (0, 0),
+            ui_scale: 1.0,
+            size_constraint: None,
+            aspect_constraint: None,
+            text_size_constraint: None,
+            padding: None,
+            list_layout: None,
+            grid_layout: None,
+            page_layout: None,
+            table_layout: None,
+            flex_item: None,
+            unsupported_constraint: None,
+        }
+    }
+}
+
+struct SolvedListEntry {
+    parent_id: Arc<str>,
+    area_bits: [u64; 5],
+    items: Vec<(Arc<str>, [f64; 4])>,
+}
+
+struct SolvedPageEntry {
+    parent_id: Arc<str>,
+    area_bits: [u64; 5],
+    items: Vec<(Arc<str>, [f64; 4])>,
+}
+
+struct SolvedTableEntry {
+    parent_id: Arc<str>,
+    area_bits: [u64; 5],
+    major_items: Vec<(Arc<str>, [f64; 4])>,
+    cell_items: Vec<(Arc<str>, [f64; 4])>,
+}
+
+struct SolvedGridEntry {
+    parent_id: Arc<str>,
+    area_bits: [u64; 5],
+    cw: f64,
+    ch: f64,
+    px: f64,
+    py: f64,
+    start_x: f64,
+    start_y: f64,
+    columns: usize,
+    rows: usize,
+    direction: i64,
+    corner: i64,
+    items: Vec<(Arc<str>, usize, usize, usize, usize)>,
+}
+
+#[derive(Clone)]
+struct GuiHit {
+    display_order: i64,
+    screen_order: usize,
+    z_behavior: i64,
+    global_z: i64,
+    dfs_order: usize,
+    path_range: (u32, u32),
+    id: Arc<str>,
+}
+
+#[derive(Default)]
+struct LayoutScratch {
+    boxes: HashMap<Arc<str>, Box2>,
+    auto_boxes_pool: Vec<HashMap<Arc<str>, Box2>>,
+    visiting: Vec<Arc<str>>,
+    props: HashMap<Arc<str>, GuiObjectLayoutProps>,
+    modifiers: HashMap<Arc<str>, NodeModifiers>,
+    gui_children_arena: Vec<Arc<str>>,
+    solved_lists: Vec<SolvedListEntry>,
+    solved_grids: Vec<SolvedGridEntry>,
+    solved_pages: Vec<SolvedPageEntry>,
+    solved_tables: Vec<SolvedTableEntry>,
+    grid_occupancy: Vec<bool>,
+    hits: Vec<GuiHit>,
+    hit_paths: Vec<(i64, usize)>,
+    sibling_path: Vec<(i64, usize)>,
+}
+
+impl LayoutScratch {
+    fn reset_for_pass(&mut self) {
+        const CAP: usize = 256;
+        self.boxes.clear();
+        if self.boxes.capacity() > CAP * 2 {
+            self.boxes.shrink_to(CAP);
+        }
+        for map in &mut self.auto_boxes_pool {
+            map.clear();
+            if map.capacity() > CAP {
+                map.shrink_to(64);
+            }
+        }
+        if self.auto_boxes_pool.len() > 4 {
+            self.auto_boxes_pool.truncate(4);
+        }
+        self.visiting.clear();
+        if self.visiting.capacity() > MAX_DEPTH * 2 {
+            self.visiting.shrink_to(MAX_DEPTH);
+        }
+        self.props.clear();
+        if self.props.capacity() > CAP * 2 {
+            self.props.shrink_to(CAP);
+        }
+        self.modifiers.clear();
+        if self.modifiers.capacity() > CAP * 2 {
+            self.modifiers.shrink_to(CAP);
+        }
+        self.gui_children_arena.clear();
+        if self.gui_children_arena.capacity() > CAP * 4 {
+            self.gui_children_arena.shrink_to(CAP);
+        }
+        self.solved_lists.clear();
+        if self.solved_lists.capacity() > 32 {
+            self.solved_lists.shrink_to(8);
+        }
+        self.solved_grids.clear();
+        if self.solved_grids.capacity() > 32 {
+            self.solved_grids.shrink_to(8);
+        }
+        self.solved_pages.clear();
+        if self.solved_pages.capacity() > 32 {
+            self.solved_pages.shrink_to(8);
+        }
+        self.solved_tables.clear();
+        if self.solved_tables.capacity() > 32 {
+            self.solved_tables.shrink_to(8);
+        }
+        self.grid_occupancy.clear();
+        if self.grid_occupancy.capacity() > 4096 {
+            self.grid_occupancy.shrink_to(512);
+        }
+        self.hits.clear();
+        if self.hits.capacity() > CAP * 2 {
+            self.hits.shrink_to(CAP);
+        }
+        self.hit_paths.clear();
+        if self.hit_paths.capacity() > CAP * 4 {
+            self.hit_paths.shrink_to(CAP);
+        }
+        self.sibling_path.clear();
+        if self.sibling_path.capacity() > MAX_DEPTH * 2 {
+            self.sibling_path.shrink_to(MAX_DEPTH);
+        }
+    }
+}
+
+thread_local! {
+    static LAYOUT_SCRATCH: RefCell<LayoutScratch> = RefCell::new(LayoutScratch::default());
+}
+
+fn with_layout_scratch<R>(f: impl FnOnce(&mut LayoutScratch) -> R) -> R {
+    LAYOUT_SCRATCH.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut scratch) => {
+            scratch.reset_for_pass();
+            let out = f(&mut scratch);
+            scratch.reset_for_pass();
+            out
+        }
+        Err(_) => {
+            let mut fallback = LayoutScratch::default();
+            f(&mut fallback)
+        }
+    })
+}
+
+fn node_prop_in_node<T>(
+    world: &world::World,
+    id: &str,
+    node: &world::Node,
+    key: &str,
+    parse: impl FnOnce(&Json) -> Option<T>,
+) -> Option<T> {
+    if let Some(v) = node.local_overrides.get(key) {
+        return parse(v);
+    }
+    if let Some(projected) = &node.projected {
+        if let Ok(Some(v)) = projected.property(key) {
+            return parse(&v);
+        }
+        if node.received_creation_complete {
+            return world::get_property_from_world(world, id, key)
+                .ok()
+                .and_then(|v| parse(&v));
+        }
+        return None;
+    }
+    node.properties.get(key).and_then(parse)
+}
+
+fn read_prop_parsed<T>(
+    world: &world::World,
+    id: &str,
+    key: &str,
+    parse: impl FnOnce(&Json) -> Option<T>,
+) -> Option<T> {
+    if !world.nodes.is_materialized(id) {
+        if let Some(projected) = world.nodes.projected(id) {
+            if let Ok(Some(v)) = projected.property(key) {
+                return parse(&v);
+            }
+            if projected.raw().record_field("received_creation_complete") == Some(Json::Bool(true)) {
+                return world::get_property_from_world(world, id, key)
+                    .ok()
+                    .and_then(|v| parse(&v));
+            }
+            return None;
+        }
+    }
+    world
+        .nodes
+        .with_node(id, |node| node_prop_in_node(world, id, node, key, parse))
+        .flatten()
+}
+
+fn read_f64(ctx: &WorldRef, id: &str, key: &str, default: f64) -> f64 {
+    let world = ctx.borrow();
+    read_prop_parsed(&world, id, key, |v| v.as_f64().filter(|n| n.is_finite())).unwrap_or(default)
+}
+
+fn read_bool(ctx: &WorldRef, id: &str, key: &str, default: bool) -> bool {
+    let world = ctx.borrow();
+    read_prop_parsed(&world, id, key, Json::as_bool).unwrap_or(default)
+}
+
+fn read_enum(ctx: &WorldRef, id: &str, key: &str, default: i64) -> i64 {
+    let world = ctx.borrow();
+    read_prop_parsed(&world, id, key, enum_value).unwrap_or(default)
+}
+
+fn read_udim(ctx: &WorldRef, id: &str, key: &str, extent: f64, scale: f64) -> Option<f64> {
+    let world = ctx.borrow();
+    read_prop_parsed(&world, id, key, |v| udim(v, extent, scale))
+}
+
+fn read_vec2(ctx: &WorldRef, id: &str, key: &str) -> Option<[f64; 2]> {
+    let world = ctx.borrow();
+    read_prop_parsed(&world, id, key, vector2)
+}
+
+fn read_gui_object_props(world: &world::World, id: &str) -> GuiObjectLayoutProps {
+    if !world.nodes.is_materialized(id) {
+        if let Some(projected) = world.nodes.projected(id) {
+            let raw = projected.raw();
+            let complete = raw.record_field("received_creation_complete") == Some(Json::Bool(true));
+            let get_udim2_gui = |key: &str| -> Option<([f64; 2], [f64; 2])> {
+                if raw.has_property(key) {
+                    return projected.property(key).ok().flatten().and_then(|v| udim2(&v));
+                }
+                Some(([0., 0.], [0., 0.]))
+            };
+            let get_f64 = |key: &str, default: f64| -> f64 {
+                if raw.has_property(key) {
+                    return raw.property_f64(key).filter(|n| n.is_finite()).unwrap_or(default);
+                }
+                if complete {
+                    return world::get_property_from_world(world, id, key)
+                        .ok()
+                        .and_then(|v| v.as_f64().filter(|n| n.is_finite()))
+                        .unwrap_or(default);
+                }
+                default
+            };
+            let get_bool = |key: &str, default: bool| -> bool {
+                if raw.has_property(key) {
+                    return raw.property_bool(key).unwrap_or(default);
+                }
+                if complete {
+                    return world::get_property_from_world(world, id, key)
+                        .ok()
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(default);
+                }
+                default
+            };
+            let get_enum = |key: &str, default: i64| -> i64 {
+                if raw.has_property(key) {
+                    return raw
+                        .property_i64(key)
+                        .or_else(|| projected.property(key).ok().flatten().and_then(|v| enum_value(&v)))
+                        .unwrap_or(default);
+                }
+                if complete {
+                    return world::get_property_from_world(world, id, key)
+                        .ok()
+                        .and_then(|v| enum_value(&v))
+                        .unwrap_or(default);
+                }
+                default
+            };
+            let anchor = if raw.has_property("AnchorPoint") {
+                raw.property_vec2("AnchorPoint")
+                    .filter(|v| v.iter().all(|n| n.is_finite()))
+                    .unwrap_or([0.; 2])
+            } else {
+                [0.; 2]
+            };
+            return GuiObjectLayoutProps {
+                size: get_udim2_gui("Size"),
+                position: get_udim2_gui("Position"),
+                anchor,
+                rotation: get_f64("Rotation", 0.),
+                size_constraint: get_enum("SizeConstraint", 0),
+                automatic_size: get_enum("AutomaticSize", 0),
+                visible: get_bool("Visible", true),
+                z_index: get_f64("ZIndex", 1.).floor() as i64,
+                clips_descendants: get_bool("ClipsDescendants", false),
+                layout_order: get_f64("LayoutOrder", 0.),
+            };
+        }
+    }
+    world
+        .nodes
+        .with_node(id, |node| {
+            let get_udim2_gui = |key: &str| -> Option<([f64; 2], [f64; 2])> {
+                if let Some(v) = node.local_overrides.get(key) {
+                    return udim2(v);
+                }
+                if let Some(projected) = &node.projected {
+                    if projected.raw().has_property(key) {
+                        return projected.property(key).ok().flatten().and_then(|v| udim2(&v));
+                    }
+                    return Some(([0., 0.], [0., 0.]));
+                }
+                match node.properties.get(key) {
+                    Some(v) => udim2(v),
+                    None => Some(([0., 0.], [0., 0.])),
+                }
+            };
+            GuiObjectLayoutProps {
+                size: get_udim2_gui("Size"),
+                position: get_udim2_gui("Position"),
+                anchor: node_prop_in_node(world, id, node, "AnchorPoint", vector2)
+                    .unwrap_or([0.; 2]),
+                rotation: node_prop_in_node(world, id, node, "Rotation", |v| {
+                    v.as_f64().filter(|n| n.is_finite())
+                })
+                .unwrap_or(0.),
+                size_constraint: node_prop_in_node(world, id, node, "SizeConstraint", enum_value)
+                    .unwrap_or(0),
+                automatic_size: node_prop_in_node(world, id, node, "AutomaticSize", enum_value)
+                    .unwrap_or(0),
+                visible: node_prop_in_node(world, id, node, "Visible", Json::as_bool)
+                    .unwrap_or(true),
+                z_index: node_prop_in_node(world, id, node, "ZIndex", |v| {
+                    v.as_f64().filter(|n| n.is_finite())
+                })
+                .unwrap_or(1.)
+                .floor() as i64,
+                clips_descendants: node_prop_in_node(
+                    world,
+                    id,
+                    node,
+                    "ClipsDescendants",
+                    Json::as_bool,
+                )
+                .unwrap_or(false),
+                layout_order: node_prop_in_node(world, id, node, "LayoutOrder", |v| {
+                    v.as_f64().filter(|n| n.is_finite())
+                })
+                .unwrap_or(0.),
+            }
+        })
+        .unwrap_or(GuiObjectLayoutProps {
+            size: None,
+            position: None,
+            anchor: [0.; 2],
+            rotation: 0.,
+            size_constraint: 0,
+            automatic_size: 0,
+            visible: true,
+            z_index: 1,
+            clips_descendants: false,
+            layout_order: 0.,
+        })
+}
+
+fn read_ui_scale_value(world: &world::World, id: &str) -> f64 {
+    if !world.nodes.is_materialized(id) {
+        if let Some(projected) = world.nodes.projected(id) {
+            let raw = projected.raw();
+            if raw.has_property("Scale") {
+                return raw.property_f64("Scale").unwrap_or_else(|| {
+                    projected
+                        .property("Scale")
+                        .ok()
+                        .flatten()
+                        .and_then(|v| number_or_inf(&v))
+                        .unwrap_or(f64::NAN)
+                });
+            }
+            if raw.record_field("received_creation_complete") == Some(Json::Bool(true)) {
+                return world::get_property_from_world(world, id, "Scale")
+                    .ok()
+                    .and_then(|v| number_or_inf(&v))
+                    .unwrap_or(1.0);
+            }
+            return 1.0;
+        }
+    }
+    world
+        .nodes
+        .with_node(id, |node| {
+            node_prop_in_node(world, id, node, "Scale", |v| {
+                number_or_inf(v).or(Some(f64::NAN))
+            })
+        })
+        .flatten()
+        .unwrap_or(1.0)
+}
+
+fn read_ui_size_constraint_mod(world: &world::World, id: &str) -> UiSizeConstraintMod {
+    if !world.nodes.is_materialized(id) {
+        if let Some(projected) = world.nodes.projected(id) {
+            let raw = projected.raw();
+            let complete = raw.record_field("received_creation_complete") == Some(Json::Bool(true));
+            let get_vec2 = |key: &str, default: [f64; 2]| -> [f64; 2] {
+                if raw.has_property(key) {
+                    return raw
+                        .property_vec2(key)
+                        .or_else(|| {
+                            projected
+                                .property(key)
+                                .ok()
+                                .flatten()
+                                .and_then(|v| vector2_or_inf(&v))
+                        })
+                        .unwrap_or(default);
+                }
+                if complete {
+                    return world::get_property_from_world(world, id, key)
+                        .ok()
+                        .and_then(|v| vector2_or_inf(&v))
+                        .unwrap_or(default);
+                }
+                default
+            };
+            return UiSizeConstraintMod {
+                raw_min: get_vec2("MinSize", [0.0, 0.0]),
+                raw_max: get_vec2("MaxSize", [f64::INFINITY, f64::INFINITY]),
+            };
+        }
+    }
+    world
+        .nodes
+        .with_node(id, |node| UiSizeConstraintMod {
+            raw_min: node_prop_in_node(world, id, node, "MinSize", vector2_or_inf)
+                .unwrap_or([0.0, 0.0]),
+            raw_max: node_prop_in_node(world, id, node, "MaxSize", vector2_or_inf)
+                .unwrap_or([f64::INFINITY, f64::INFINITY]),
+        })
+        .unwrap_or(UiSizeConstraintMod {
+            raw_min: [0.0, 0.0],
+            raw_max: [f64::INFINITY, f64::INFINITY],
+        })
+}
+
+fn read_ui_aspect_ratio_mod(world: &world::World, id: &str) -> UiAspectRatioMod {
+    if !world.nodes.is_materialized(id) {
+        if let Some(projected) = world.nodes.projected(id) {
+            let raw = projected.raw();
+            let complete = raw.record_field("received_creation_complete") == Some(Json::Bool(true));
+            let ratio = if raw.has_property("AspectRatio") {
+                raw.property_f64("AspectRatio").unwrap_or_else(|| {
+                    projected
+                        .property("AspectRatio")
+                        .ok()
+                        .flatten()
+                        .and_then(|v| number_or_inf(&v))
+                        .unwrap_or(f64::NAN)
+                })
+            } else if complete {
+                world::get_property_from_world(world, id, "AspectRatio")
+                    .ok()
+                    .and_then(|v| number_or_inf(&v))
+                    .unwrap_or(1.0)
+            } else {
+                1.0
+            };
+            let get_enum = |key: &str, default: i64| -> i64 {
+                if raw.has_property(key) {
+                    return raw
+                        .property_i64(key)
+                        .or_else(|| {
+                            projected
+                                .property(key)
+                                .ok()
+                                .flatten()
+                                .and_then(|v| enum_value(&v))
+                        })
+                        .unwrap_or(default);
+                }
+                if complete {
+                    return world::get_property_from_world(world, id, key)
+                        .ok()
+                        .and_then(|v| enum_value(&v))
+                        .unwrap_or(default);
+                }
+                default
+            };
+            return UiAspectRatioMod {
+                ratio,
+                aspect_type: get_enum("AspectType", 0),
+                dominant_axis: get_enum("DominantAxis", 0),
+            };
+        }
+    }
+    world
+        .nodes
+        .with_node(id, |node| UiAspectRatioMod {
+            ratio: node_prop_in_node(world, id, node, "AspectRatio", |v| {
+                number_or_inf(v).or(Some(f64::NAN))
+            })
+            .unwrap_or(1.0),
+            aspect_type: node_prop_in_node(world, id, node, "AspectType", enum_value).unwrap_or(0),
+            dominant_axis: node_prop_in_node(world, id, node, "DominantAxis", enum_value)
+                .unwrap_or(0),
+        })
+        .unwrap_or(UiAspectRatioMod {
+            ratio: 1.0,
+            aspect_type: 0,
+            dominant_axis: 0,
+        })
+}
+fn text_size_constraint_bounds(ctx: &WorldRef, id: &str, scaled: bool) -> (f64, f64) {
+    let (mut minimum, mut maximum) = (1.0_f64, if scaled { 100.0_f64 } else { 1000.0_f64 });
+    if let Some(constraint) = component(ctx, id, "UITextSizeConstraint") {
+        minimum = read_f64(ctx, &constraint, "MinTextSize", 1.0).clamp(1.0, 1000.0);
+        maximum = read_f64(ctx, &constraint, "MaxTextSize", 100.0)
+            .clamp(1.0, 1000.0)
+            .max(minimum);
+    }
+    (minimum, maximum)
 }
 fn enum_value(v: &Json) -> Option<i64> {
     v.as_i64()
@@ -416,7 +1127,7 @@ fn increment(frame: &mut Json, key: &str) {
     frame[key] = json!(value + 1);
 }
 fn parent(ctx: &WorldRef, id: &str) -> Option<String> {
-    ctx.borrow().nodes.get(id).and_then(|n| n.parent.clone())
+    ctx.borrow().nodes.parent(id).flatten()
 }
 fn local_player(ctx: &WorldRef) -> Option<String> {
     ctx.borrow()
@@ -433,16 +1144,237 @@ fn class(ctx: &WorldRef, id: &str) -> String {
         .map(str::to_owned)
         .unwrap_or_default()
 }
+fn class_is(ctx: &WorldRef, id: &str, expected: &str) -> bool {
+    ctx.borrow().nodes.class_name(id) == Some(expected)
+}
+fn header_name_string(ctx: &WorldRef, id: &str) -> String {
+    ctx.borrow()
+        .nodes
+        .header_name(id)
+        .map(std::borrow::Cow::into_owned)
+        .unwrap_or_default()
+}
+fn fast_is_gui_object(ctx: &WorldRef, id: &str) -> bool {
+    let known = ctx.borrow().nodes.class_name(id).map(|cls| match cls {
+        "Frame" | "ScrollingFrame" | "TextLabel" | "TextButton" | "TextBox" | "ImageLabel"
+        | "ImageButton" | "ViewportFrame" | "CanvasGroup" | "VideoFrame" | "GuiObject"
+        | "GuiButton" => Some(true),
+        "UIListLayout" | "UIGridLayout" | "UIPageLayout" | "UITableLayout" | "UIPadding"
+        | "UIScale" | "UICorner" | "UIStroke" | "UISizeConstraint"
+        | "UIAspectRatioConstraint" | "UITextSizeConstraint" | "UIFlexItem" | "ScreenGui"
+        | "PlayerGui" | "CoreGui" | "Folder" | "Part" | "Model" => Some(false),
+        _ => None,
+    });
+    match known.flatten() {
+        Some(v) => v,
+        None => world::is_a(ctx, id, "GuiObject"),
+    }
+}
+fn shared_id_for(ctx: &WorldRef, id: &str) -> Arc<str> {
+    ctx.borrow()
+        .nodes
+        .shared_id(id)
+        .unwrap_or_else(|| Arc::from(id))
+}
+fn ensure_gui_props(
+    ctx: &WorldRef,
+    id: &str,
+    shared_id: &Arc<str>,
+    scratch: &mut LayoutScratch,
+) -> GuiObjectLayoutProps {
+    if let Some(p) = scratch.props.get(shared_id.as_ref()) {
+        return *p;
+    }
+    let p = {
+        let world = ctx.borrow();
+        read_gui_object_props(&world, id)
+    };
+    scratch.props.insert(Arc::clone(shared_id), p);
+    p
+}
+fn apply_scale_factor(acc: &mut f64, factor: f64) {
+    if !factor.is_finite() || factor < 0.0 || !acc.is_finite() || *acc < 0.0 {
+        *acc = f64::NAN;
+    } else {
+        *acc *= factor;
+    }
+}
+fn ensure_modifiers(ctx: &WorldRef, id: &str, shared_id: &Arc<str>, scratch: &mut LayoutScratch) {
+    if scratch.modifiers.contains_key(shared_id.as_ref()) {
+        return;
+    }
+    let raw_children = {
+        let world = ctx.borrow();
+        world.live_children(id)
+    };
+    let mut mods = NodeModifiers::default();
+    let start = scratch.gui_children_arena.len() as u32;
+    for child in raw_children {
+        if world::is_synthetic_attribute_holder_id(&child) {
+            continue;
+        }
+        let child_shared = shared_id_for(ctx, &child);
+        let child_cls_opt = {
+            let world = ctx.borrow();
+            world.nodes.class_name(&child).map(|s| match s {
+                "UIScale" => 1u8,
+                "UISizeConstraint" => 2,
+                "UIAspectRatioConstraint" => 3,
+                "UITextSizeConstraint" => 4,
+                "UIPadding" => 5,
+                "UIListLayout" => 6,
+                "UIGridLayout" => 7,
+                "UIFlexItem" => 8,
+                "Frame" | "ScrollingFrame" | "TextLabel" | "TextButton" | "TextBox"
+                | "ImageLabel" | "ImageButton" | "ViewportFrame" | "CanvasGroup"
+                | "VideoFrame" => 9,
+                "UICorner" | "UIStroke" | "UIGradient" => 10,
+                "UIPageLayout" => 11,
+                "UITableLayout" => 12,
+                _ => 0,
+            })
+        };
+        match child_cls_opt {
+            Some(1) => {
+                let s = {
+                    let world = ctx.borrow();
+                    read_ui_scale_value(&world, &child)
+                };
+                apply_scale_factor(&mut mods.ui_scale, s);
+            }
+            Some(2) => {
+                if mods.size_constraint.is_none() {
+                    let sc = {
+                        let world = ctx.borrow();
+                        read_ui_size_constraint_mod(&world, &child)
+                    };
+                    mods.size_constraint = Some(sc);
+                }
+            }
+            Some(3) => {
+                if mods.aspect_constraint.is_none() {
+                    let ar = {
+                        let world = ctx.borrow();
+                        read_ui_aspect_ratio_mod(&world, &child)
+                    };
+                    mods.aspect_constraint = Some(ar);
+                }
+            }
+            Some(4) => {
+                if mods.text_size_constraint.is_none() {
+                    mods.text_size_constraint = Some(child_shared);
+                }
+            }
+            Some(5) => {
+                if mods.padding.is_none() {
+                    mods.padding = Some(child_shared);
+                }
+            }
+            Some(6) => {
+                if mods.list_layout.is_none() {
+                    mods.list_layout = Some(child_shared);
+                }
+            }
+            Some(7) => {
+                if mods.grid_layout.is_none() {
+                    mods.grid_layout = Some(child_shared);
+                }
+            }
+            Some(8) => {
+                if mods.flex_item.is_none() {
+                    mods.flex_item = Some(child_shared);
+                }
+            }
+            Some(9) => {
+                scratch.gui_children_arena.push(child_shared);
+            }
+            Some(10) => {}
+            Some(11) => {
+                if mods.page_layout.is_none() {
+                    mods.page_layout = Some(child_shared);
+                }
+            }
+            Some(12) => {
+                if mods.table_layout.is_none() {
+                    mods.table_layout = Some(child_shared);
+                }
+            }
+            _ => {
+                if fast_is_gui_object(ctx, &child) {
+                    scratch.gui_children_arena.push(child_shared.clone());
+                }
+                if world::is_a(ctx, &child, "UIScale") {
+                    let s = {
+                        let world = ctx.borrow();
+                        read_ui_scale_value(&world, &child)
+                    };
+                    apply_scale_factor(&mut mods.ui_scale, s);
+                }
+                if mods.size_constraint.is_none() && world::is_a(ctx, &child, "UISizeConstraint") {
+                    let sc = {
+                        let world = ctx.borrow();
+                        read_ui_size_constraint_mod(&world, &child)
+                    };
+                    mods.size_constraint = Some(sc);
+                }
+                if mods.aspect_constraint.is_none()
+                    && world::is_a(ctx, &child, "UIAspectRatioConstraint")
+                {
+                    let ar = {
+                        let world = ctx.borrow();
+                        read_ui_aspect_ratio_mod(&world, &child)
+                    };
+                    mods.aspect_constraint = Some(ar);
+                }
+                if mods.text_size_constraint.is_none()
+                    && world::is_a(ctx, &child, "UITextSizeConstraint")
+                {
+                    mods.text_size_constraint = Some(child_shared.clone());
+                }
+                if mods.padding.is_none() && world::is_a(ctx, &child, "UIPadding") {
+                    mods.padding = Some(child_shared.clone());
+                }
+                if mods.grid_layout.is_none() && world::is_a(ctx, &child, "UIGridLayout") {
+                    mods.grid_layout = Some(child_shared.clone());
+                }
+                if mods.list_layout.is_none() && world::is_a(ctx, &child, "UIListLayout") {
+                    mods.list_layout = Some(child_shared.clone());
+                }
+                if mods.page_layout.is_none() && world::is_a(ctx, &child, "UIPageLayout") {
+                    mods.page_layout = Some(child_shared.clone());
+                }
+                if mods.table_layout.is_none() && world::is_a(ctx, &child, "UITableLayout") {
+                    mods.table_layout = Some(child_shared.clone());
+                }
+                if mods.flex_item.is_none() && world::is_a(ctx, &child, "UIFlexItem") {
+                    mods.flex_item = Some(child_shared.clone());
+                }
+                if mods.unsupported_constraint.is_none() && world::is_a(ctx, &child, "UIConstraint")
+                {
+                    let c = class(ctx, &child);
+                    if !matches!(
+                        c.as_str(),
+                        "UISizeConstraint" | "UIAspectRatioConstraint" | "UITextSizeConstraint"
+                    ) {
+                        mods.unsupported_constraint = Some(c.into_boxed_str());
+                    }
+                }
+            }
+        }
+    }
+    let end = scratch.gui_children_arena.len() as u32;
+    mods.gui_children_range = (start, end);
+    scratch.modifiers.insert(Arc::clone(shared_id), mods);
+}
 fn component(ctx: &WorldRef, id: &str, wanted: &str) -> Option<String> {
     world::children(ctx, id)
         .into_iter()
         .find(|child| world::is_a(ctx, child, wanted))
 }
-fn read_udim2(ctx: &WorldRef, id: &str, key: &str) -> Option<([f64; 2], [f64; 2])> {
-    udim2(&prop(ctx, id, key, Json::Null))
-}
 fn text_measure(ctx: &WorldRef, id: &str, width: f64) -> Result<[f64; 2], String> {
-    text_measure_at_size(ctx, id, width, None)
+    let (minimum, maximum) = text_size_constraint_bounds(ctx, id, false);
+    let size = number(&prop(ctx, id, "TextSize", json!(14)), 14.).clamp(minimum, maximum);
+    text_measure_at_size(ctx, id, width, Some(size))
 }
 
 fn text_measure_at_size(
@@ -477,21 +1409,18 @@ fn text_measure_at_size(
 }
 
 fn is_text_object(ctx: &WorldRef, id: &str) -> bool {
-    matches!(
-        class(ctx, id).as_str(),
-        "TextLabel" | "TextButton" | "TextBox"
-    )
+    ctx.borrow()
+        .nodes
+        .class_name(id)
+        .is_some_and(|cls| matches!(cls, "TextLabel" | "TextButton" | "TextBox"))
 }
 
 fn measured_text_box(ctx: &WorldRef, id: &str) -> Result<([f64; 2], [f64; 2]), String> {
-    let area = box_for(
-        ctx,
-        id,
-        &display(ctx),
-        &mut HashMap::new(),
-        &mut HashSet::new(),
-        0,
-    )?;
+    let disp = {
+        let world = ctx.borrow();
+        DisplayInfo::from_world(&world)
+    };
+    let area = with_layout_scratch(|scratch| box_for_scratch(ctx, id, disp, scratch, None, 0))?;
     let scale = area.scale.max(f64::MIN_POSITIVE);
     let mut available = [area.w.max(0.0), area.h.max(0.0)];
     if let Some(padding) = component(ctx, id, "UIPadding") {
@@ -501,29 +1430,19 @@ fn measured_text_box(ctx: &WorldRef, id: &str) -> Result<([f64; 2], [f64; 2]), S
         ] {
             let extent = available[axis];
             for name in names {
-                available[axis] -= udim(
-                    &prop(ctx, &padding, name, json!({"$udim":[0,0]})),
-                    extent,
-                    scale,
-                )
-                .unwrap_or(0.0);
+                available[axis] -= read_udim(ctx, &padding, name, extent, scale).unwrap_or(0.0);
             }
             available[axis] = available[axis].max(0.0);
         }
     }
-    let scaled = flag(&prop(ctx, id, "TextScaled", json!(false)), false);
-    let wrapped = scaled || flag(&prop(ctx, id, "TextWrapped", json!(false)), false);
+    let scaled = read_bool(ctx, id, "TextScaled", false);
+    let wrapped = scaled || read_bool(ctx, id, "TextWrapped", false);
     let width = if wrapped {
         (available[0] / scale).clamp(1.0, 32768.0)
     } else {
         0.0
     };
-    let (mut minimum, mut maximum) = (1.0_f64, if scaled { 100.0_f64 } else { 1000.0_f64 });
-    if let Some(constraint) = component(ctx, id, "UITextSizeConstraint") {
-        minimum = number(&prop(ctx, &constraint, "MinTextSize", json!(1)), 1.0).clamp(1.0, 1000.0);
-        maximum = number(&prop(ctx, &constraint, "MaxTextSize", json!(100)), 100.0)
-            .clamp(minimum, 1000.0);
-    }
+    let (minimum, maximum) = text_size_constraint_bounds(ctx, id, scaled);
     let mut measured = if scaled {
         let mut low = minimum.ceil() as u32;
         let mut high = maximum.floor().max(f64::from(low)) as u32;
@@ -540,7 +1459,7 @@ fn measured_text_box(ctx: &WorldRef, id: &str) -> Result<([f64; 2], [f64; 2]), S
         }
         best
     } else {
-        let size = number(&prop(ctx, id, "TextSize", json!(14)), 14.).clamp(minimum, maximum);
+        let size = read_f64(ctx, id, "TextSize", 14.).clamp(minimum, maximum);
         text_measure_at_size(ctx, id, width, Some(size))?
     };
     measured[0] *= area.scale;
@@ -578,222 +1497,239 @@ fn readonly_text_metric(
     Ok(false)
 }
 
+#[cfg(test)]
 fn box_for(
     ctx: &WorldRef,
     id: &str,
     display: &Json,
     cache: &mut HashMap<String, Box2>,
-    visiting: &mut HashSet<String>,
+    _visiting: &mut HashSet<String>,
     depth: usize,
 ) -> Result<Box2, String> {
     if let Some(b) = cache.get(id) {
         return Ok(*b);
     }
-    if depth > MAX_DEPTH || !visiting.insert(id.into()) {
+    let disp = DisplayInfo::from_json(display);
+    let b = with_layout_scratch(|scratch| {
+        for (k, v) in cache.iter() {
+            scratch.boxes.insert(shared_id_for(ctx, k), *v);
+        }
+        box_for_scratch(ctx, id, disp, scratch, None, depth)
+    })?;
+    cache.insert(id.into(), b);
+    Ok(b)
+}
+
+fn box_for_scratch(
+    ctx: &WorldRef,
+    id: &str,
+    display: DisplayInfo,
+    scratch: &mut LayoutScratch,
+    override_boxes: Option<&mut HashMap<Arc<str>, Box2>>,
+    depth: usize,
+) -> Result<Box2, String> {
+    if let Some(ref map) = override_boxes {
+        if let Some(b) = map.get(id) {
+            return Ok(*b);
+        }
+    } else if let Some(b) = scratch.boxes.get(id) {
+        return Ok(*b);
+    }
+    if depth > MAX_DEPTH || scratch.visiting.iter().any(|v| v.as_ref() == id) {
         return Err("GUI ancestry cycle or depth limit".into());
     }
-    let cls = class(ctx, id);
+    let shared_id = shared_id_for(ctx, id);
+    scratch.visiting.push(Arc::clone(&shared_id));
+    let mut override_boxes = override_boxes;
+    let result = compute_box_uncached(
+        ctx,
+        id,
+        &shared_id,
+        display,
+        scratch,
+        override_boxes.as_deref_mut(),
+        depth,
+    );
+    scratch.visiting.pop();
+    let b = result?;
+    if let Some(map) = override_boxes {
+        map.insert(shared_id, b);
+    } else {
+        scratch.boxes.insert(shared_id, b);
+    }
+    Ok(b)
+}
+
+fn compute_box_uncached(
+    ctx: &WorldRef,
+    id: &str,
+    shared_id: &Arc<str>,
+    display: DisplayInfo,
+    scratch: &mut LayoutScratch,
+    mut override_boxes: Option<&mut HashMap<Arc<str>, Box2>>,
+    depth: usize,
+) -> Result<Box2, String> {
+    let is_screen_gui = class_is(ctx, id, "ScreenGui");
     let mut b = Box2::default();
-    if cls == "ScreenGui" {
-        let p = parent(ctx, id);
-        let attached = p.as_ref().is_some_and(|p| {
-            class(ctx, p) == "CoreGui"
-                || (class(ctx, p) == "PlayerGui" && parent(ctx, p) == local_player(ctx))
-        });
-        let size = display
-            .get("size")
-            .and_then(Json::as_array)
-            .filter(|a| a.len() == 2);
+    if is_screen_gui {
+        let attached = {
+            let world = ctx.borrow();
+            let p = world.nodes.parent(id).flatten();
+            let lp = world.snapshot.get("local_player").and_then(Json::as_str);
+            p.as_deref().is_some_and(|p| {
+                let p_cls = world.nodes.class_name(p);
+                p_cls == Some("CoreGui")
+                    || (p_cls == Some("PlayerGui")
+                        && world.nodes.parent(p).flatten().as_deref() == lp)
+            })
+        };
         if attached {
-            if let Some(size) = size {
-                let w = number(&size[0], 0.);
-                let h = number(&size[1], 0.);
-                let explicit_mode = prop(ctx, id, "ScreenInsets", Json::Null);
-                let mode = enum_value(&explicit_mode).unwrap_or_else(|| {
-                    if flag(&prop(ctx, id, "IgnoreGuiInset", Json::Null), false) {
-                        1
-                    } else {
-                        2
-                    }
-                });
-                let inset_key = match mode {
-                    0 => None,
-                    1 => Some("device_insets"),
-                    2 => Some("core_insets"),
-                    3 => Some("topbar_insets"),
+            ensure_modifiers(ctx, id, shared_id, scratch);
+            let screen_scale = scratch
+                .modifiers
+                .get(shared_id.as_ref())
+                .map_or(1.0, |m| m.ui_scale);
+            if screen_scale < 0. || !screen_scale.is_finite() {
+                return Err("invalid UIScale".into());
+            }
+            if let Some([w, h]) = display.size {
+                let mode = {
+                    let world = ctx.borrow();
+                    read_prop_parsed(&world, id, "ScreenInsets", enum_value).unwrap_or_else(|| {
+                        if read_prop_parsed(&world, id, "IgnoreGuiInset", Json::as_bool)
+                            .unwrap_or(false)
+                        {
+                            1
+                        } else {
+                            2
+                        }
+                    })
+                };
+                let m = match mode {
+                    0 => [0.; 4],
+                    1 => display.device_insets,
+                    2 => display.core_insets,
+                    3 => display
+                        .topbar_insets
+                        .ok_or_else(|| String::from("TopbarSafeInsets requires host topbar area"))?,
                     _ => return Err("unknown ScreenInsets value".into()),
                 };
-                if mode == 3 && display.get("topbar_insets").is_none() {
-                    return Err("TopbarSafeInsets requires host topbar area".into());
-                }
-                let margins = inset_key
-                    .and_then(|key| display.get(key))
-                    .and_then(Json::as_array)
-                    .filter(|a| a.len() == 4);
-                let m = margins
-                    .map(|a| {
-                        [
-                            number(&a[0], 0.),
-                            number(&a[1], 0.),
-                            number(&a[2], 0.),
-                            number(&a[3], 0.),
-                        ]
-                    })
-                    .unwrap_or([0.; 4]);
-                let core = display
-                    .get("core_insets")
-                    .and_then(Json::as_array)
-                    .filter(|a| a.len() == 4);
-                let c = core
-                    .map(|a| {
-                        [
-                            number(&a[0], 0.),
-                            number(&a[1], 0.),
-                            number(&a[2], 0.),
-                            number(&a[3], 0.),
-                        ]
-                    })
-                    .unwrap_or([0.; 4]);
+                let c = display.core_insets;
                 b = Box2 {
                     x: m[0] - c[0],
                     y: m[1] - c[1],
                     w: (w - m[0] - m[2]).max(0.),
                     h: (h - m[1] - m[3]).max(0.),
-                    scale: 1.,
+                    scale: screen_scale,
                     attached: w > 0. && h > 0.,
                     ..Box2::default()
                 };
             }
         }
-    } else if world::is_a(ctx, id, "GuiObject") {
+    } else if fast_is_gui_object(ctx, id) {
         let p = parent(ctx, id).ok_or("GUI object has no parent")?;
-        let mut pb = box_for(ctx, &p, display, cache, visiting, depth + 1)?;
+        let mut pb = box_for_scratch(
+            ctx,
+            &p,
+            display,
+            scratch,
+            override_boxes.as_deref_mut(),
+            depth + 1,
+        )?;
         if !pb.attached {
-            visiting.remove(id);
-            cache.insert(id.into(), b);
             return Ok(b);
         }
-        if world::is_a(ctx, &p, "GuiObject") {
-            if component(ctx, &p, "UIGridLayout").is_some()
-                && component(ctx, &p, "UIListLayout").is_some()
-            {
+        let parent_is_gui = fast_is_gui_object(ctx, &p);
+        let p_shared = shared_id_for(ctx, &p);
+        ensure_modifiers(ctx, &p, &p_shared, scratch);
+        ensure_modifiers(ctx, id, shared_id, scratch);
+        let (p_has_grid, p_has_list, p_has_page, p_has_table, p_padding) = {
+            let p_mods = scratch.modifiers.get(p_shared.as_ref()).unwrap();
+            (
+                p_mods.grid_layout.clone(),
+                p_mods.list_layout.clone(),
+                p_mods.page_layout.clone(),
+                p_mods.table_layout.clone(),
+                p_mods.padding.clone(),
+            )
+        };
+        let layout_count = u8::from(p_has_grid.is_some())
+            + u8::from(p_has_list.is_some())
+            + u8::from(p_has_page.is_some())
+            + u8::from(p_has_table.is_some());
+        if parent_is_gui {
+            if layout_count > 1 {
                 return Err("multiple content layouts are unsupported".into());
             }
-            for child in world::children(ctx, id) {
-                let child_class = class(ctx, &child);
-                if world::is_a(ctx, &child, "UIConstraint")
-                    && !matches!(
-                        child_class.as_str(),
-                        "UISizeConstraint" | "UIAspectRatioConstraint" | "UITextSizeConstraint"
-                    )
-                {
-                    return Err(format!("unsupported GUI size constraint {child_class}"));
-                }
-            }
-            if class(ctx, &p) == "ScrollingFrame"
-                && flag(&prop(ctx, &p, "ScrollingEnabled", json!(true)), true)
+            if let Some(ref unsupported) = scratch
+                .modifiers
+                .get(shared_id.as_ref())
+                .unwrap()
+                .unsupported_constraint
             {
+                return Err(format!("unsupported GUI size constraint {unsupported}"));
+            }
+            if class_is(ctx, &p, "ScrollingFrame") && read_bool(ctx, &p, "ScrollingEnabled", true) {
                 let scale = pb.scale;
-                let extent = scroll_canvas_extent(ctx, &p, pb);
-                if let Some(offset) =
-                    vector2(&prop(ctx, &p, "CanvasPosition", json!({"$vector2":[0,0]})))
-                {
+                let extent = scroll_canvas_extent_scratch(ctx, &p, &p_shared, pb, scratch);
+                if let Some(offset) = read_vec2(ctx, &p, "CanvasPosition") {
                     pb.x -= (offset[0] * scale).clamp(0., (extent[0] - pb.w).max(0.));
                     pb.y -= (offset[1] * scale).clamp(0., (extent[1] - pb.h).max(0.));
                 }
             }
-            if let Some(layout) = component(ctx, &p, "UIPadding") {
-                let l = udim(
-                    &prop(ctx, &layout, "PaddingLeft", json!({"$udim":[0,0]})),
-                    pb.w,
-                    pb.scale,
-                )
-                .unwrap_or(0.);
-                let r = udim(
-                    &prop(ctx, &layout, "PaddingRight", json!({"$udim":[0,0]})),
-                    pb.w,
-                    pb.scale,
-                )
-                .unwrap_or(0.);
-                let t = udim(
-                    &prop(ctx, &layout, "PaddingTop", json!({"$udim":[0,0]})),
-                    pb.h,
-                    pb.scale,
-                )
-                .unwrap_or(0.);
-                let bot = udim(
-                    &prop(ctx, &layout, "PaddingBottom", json!({"$udim":[0,0]})),
-                    pb.h,
-                    pb.scale,
-                )
-                .unwrap_or(0.);
+            if let Some(ref layout) = p_padding {
+                let l = read_udim(ctx, layout, "PaddingLeft", pb.w, pb.scale).unwrap_or(0.);
+                let r = read_udim(ctx, layout, "PaddingRight", pb.w, pb.scale).unwrap_or(0.);
+                let t = read_udim(ctx, layout, "PaddingTop", pb.h, pb.scale).unwrap_or(0.);
+                let bot = read_udim(ctx, layout, "PaddingBottom", pb.h, pb.scale).unwrap_or(0.);
                 pb.x += l;
                 pb.y += t;
                 pb.w = (pb.w - l - r).max(0.);
                 pb.h = (pb.h - t - bot).max(0.);
             }
+        } else if layout_count > 1 {
+            return Err("multiple content layouts are unsupported".into());
         }
         if pb.rotation != 0. {
             return Err("rotated GUI ancestors are unsupported".into());
         }
-        let (sx, sy) =
-            read_udim2(ctx, id, "Size").ok_or_else(|| format!("GUI Size unavailable for {cls}"))?;
-        let (px, py) = read_udim2(ctx, id, "Position")
-            .ok_or_else(|| format!("GUI Position unavailable for {cls}"))?;
-        let anchor =
-            vector2(&prop(ctx, id, "AnchorPoint", json!({"$vector2":[0,0]}))).unwrap_or([0.; 2]);
-        let own_scale = component(ctx, id, "UIScale")
-            .map(|x| number(&prop(ctx, &x, "Scale", json!(1)), 1.))
-            .unwrap_or(1.);
+        let own_props = ensure_gui_props(ctx, id, shared_id, scratch);
+        let (sx, sy) = own_props
+            .size
+            .ok_or_else(|| format!("GUI Size unavailable for {}", class(ctx, id)))?;
+        let (px, py) = own_props
+            .position
+            .ok_or_else(|| format!("GUI Position unavailable for {}", class(ctx, id)))?;
+        let anchor = own_props.anchor;
+        let (own_scale, own_size_constraint, own_aspect) = {
+            let mods = scratch.modifiers.get(shared_id.as_ref()).unwrap();
+            (mods.ui_scale, mods.size_constraint, mods.aspect_constraint)
+        };
         if own_scale < 0. || !own_scale.is_finite() {
             return Err("invalid UIScale".into());
         }
-        let constraint = enum_value(&prop(
-            ctx,
-            id,
-            "SizeConstraint",
-            json!({"$enum":{"value":0}}),
-        ))
-        .unwrap_or(0);
+        let constraint = own_props.size_constraint;
         b.w = (sx[0] * (if constraint == 2 { pb.h } else { pb.w }) + sx[1] * pb.scale).max(0.)
             * own_scale;
         b.h = (sy[0] * (if constraint == 1 { pb.w } else { pb.h }) + sy[1] * pb.scale).max(0.)
             * own_scale;
         b.scale = pb.scale * own_scale;
         b.attached = true;
-        if component(ctx, id, "UISizeConstraint").is_some()
-            && component(ctx, id, "UIAspectRatioConstraint").is_some()
-        {
-            return Err("combined size and aspect constraints are unsupported".into());
+        if let Some(sc) = own_size_constraint {
+            let (min, max) = sc.bounds_at_scale(b.scale);
+            b.w = b.w.clamp(min[0], max[0]);
+            b.h = b.h.clamp(min[1], max[1]);
         }
-        if let Some(bounds) = component(ctx, id, "UISizeConstraint") {
-            let min = vector2(&prop(ctx, &bounds, "MinSize", json!({"$vector2":[0,0]})))
-                .unwrap_or([0.; 2]);
-            let max = vector2(&prop(
-                ctx,
-                &bounds,
-                "MaxSize",
-                json!({"$vector2":[{"$number":"inf"},{"$number":"inf"}]}),
-            ))
-            .unwrap_or([f64::INFINITY; 2]);
-            b.w = b.w.max(min[0] * b.scale).min(max[0] * b.scale);
-            b.h = b.h.max(min[1] * b.scale).min(max[1] * b.scale);
-        }
-        let automatic = enum_value(&prop(
-            ctx,
-            id,
-            "AutomaticSize",
-            json!({"$enum":{"value":0}}),
-        ))
-        .unwrap_or(0);
-        let in_grid = component(ctx, &p, "UIGridLayout").is_some();
+        let automatic = own_props.automatic_size;
+        let in_grid = p_has_grid.is_some();
         if automatic != 0 && !in_grid {
-            if cls == "ScrollingFrame" {
+            if class_is(ctx, id, "ScrollingFrame") {
                 return Err("ScrollingFrame automatic sizing uses AutomaticCanvasSize".into());
             }
             b = automatic_size(
                 ctx,
                 id,
+                shared_id,
                 display,
                 pb,
                 (px, py),
@@ -801,277 +1737,302 @@ fn box_for(
                 own_scale,
                 automatic,
                 b,
+                scratch,
             )?;
         }
-        if let Some(aspect) = component(ctx, id, "UIAspectRatioConstraint") {
-            let ratio = number(&prop(ctx, &aspect, "AspectRatio", json!(1)), 1.);
-            if ratio <= 0. {
-                return Err("AspectRatio must be greater than zero".into());
-            }
-            if enum_value(&prop(
-                ctx,
-                &aspect,
-                "AspectType",
-                json!({"$enum":{"value":0}}),
-            ))
-            .unwrap_or(0)
-                == 1
-            {
-                if enum_value(&prop(
-                    ctx,
-                    &aspect,
-                    "DominantAxis",
-                    json!({"$enum":{"value":0}}),
-                ))
-                .unwrap_or(0)
-                    == 0
-                {
-                    b.w = b.w.min(pb.w * own_scale);
-                    b.h = pb.h * own_scale;
-                } else {
-                    b.w = pb.w * own_scale;
-                    b.h = b.h.min(pb.h * own_scale)
-                }
-            }
-            if b.w == 0. || b.h == 0. {
-                b.w = 0.;
-                b.h = 0.
-            } else if b.w / b.h > ratio {
-                b.w = b.h * ratio
-            } else {
-                b.h = b.w / ratio
-            }
+        if let Some(aspect) = own_aspect {
+            apply_aspect_ratio_mod(aspect, &mut b.w, &mut b.h, true)?;
         }
         b.x = pb.x + px[0] * pb.w + px[1] * pb.scale - anchor[0] * b.w;
         b.y = pb.y + py[0] * pb.h + py[1] * pb.scale - anchor[1] * b.h;
-        b.rotation = number(&prop(ctx, id, "Rotation", json!(0)), 0.);
-        if component(ctx, &p, "UIGridLayout").is_some() {
-            apply_grid_layout(ctx, &p, id, pb, &mut b)?
-        } else {
-            apply_list_layout(ctx, &p, id, pb, &mut b)?
+        b.rotation = own_props.rotation;
+        if let Some(ref grid_id) = p_has_grid {
+            apply_grid_layout(
+                ctx,
+                &p_shared,
+                grid_id,
+                id,
+                own_size_constraint,
+                own_aspect,
+                pb,
+                &mut b,
+                scratch,
+            )?
+        } else if let Some(ref list_id) = p_has_list {
+            apply_list_layout(ctx, &p_shared, list_id, id, pb, &mut b, scratch)?
+        } else if let Some(ref page_id) = p_has_page {
+            apply_page_layout(ctx, &p_shared, page_id, id, display, pb, &mut b, scratch)?
+        } else if let Some(ref table_id) = p_has_table {
+            apply_table_layout(ctx, &p_shared, table_id, id, pb, &mut b, scratch)?
+        } else if parent_is_gui && layout_count == 0 {
+            if let Some(gp) = parent(ctx, &p) {
+                let gp_shared = shared_id_for(ctx, &gp);
+                ensure_modifiers(ctx, &gp, &gp_shared, scratch);
+                let gp_table = scratch
+                    .modifiers
+                    .get(gp_shared.as_ref())
+                    .and_then(|m| m.table_layout.clone());
+                if let Some(table_id) = gp_table {
+                    let gp_box = box_for_scratch(
+                        ctx,
+                        &gp,
+                        display,
+                        scratch,
+                        override_boxes.as_deref_mut(),
+                        depth + 2,
+                    )?;
+                    if gp_box.attached {
+                        let gp_area = padded_container_area(ctx, &gp, &gp_shared, gp_box, scratch);
+                        apply_table_cell_layout(
+                            ctx, &gp_shared, &table_id, id, gp_area, &mut b, scratch,
+                        )?;
+                    }
+                }
+            }
         }
     }
-    visiting.remove(id);
-    cache.insert(id.into(), b);
     Ok(b)
 }
 
+fn padded_container_area(
+    ctx: &WorldRef,
+    container_id: &str,
+    container_shared: &Arc<str>,
+    mut area: Box2,
+    scratch: &mut LayoutScratch,
+) -> Box2 {
+    if !fast_is_gui_object(ctx, container_id) {
+        return area;
+    }
+    ensure_modifiers(ctx, container_id, container_shared, scratch);
+    let pad_id = scratch
+        .modifiers
+        .get(container_shared.as_ref())
+        .and_then(|m| m.padding.clone());
+    if class_is(ctx, container_id, "ScrollingFrame")
+        && read_bool(ctx, container_id, "ScrollingEnabled", true)
+    {
+        let scale = area.scale;
+        let extent =
+            scroll_canvas_extent_scratch(ctx, container_id, container_shared, area, scratch);
+        if let Some(offset) = read_vec2(ctx, container_id, "CanvasPosition") {
+            area.x -= (offset[0] * scale).clamp(0., (extent[0] - area.w).max(0.));
+            area.y -= (offset[1] * scale).clamp(0., (extent[1] - area.h).max(0.));
+        }
+    }
+    if let Some(ref layout) = pad_id {
+        let l = read_udim(ctx, layout, "PaddingLeft", area.w, area.scale).unwrap_or(0.);
+        let r = read_udim(ctx, layout, "PaddingRight", area.w, area.scale).unwrap_or(0.);
+        let t = read_udim(ctx, layout, "PaddingTop", area.h, area.scale).unwrap_or(0.);
+        let bot = read_udim(ctx, layout, "PaddingBottom", area.h, area.scale).unwrap_or(0.);
+        area.x += l;
+        area.y += t;
+        area.w = (area.w - l - r).max(0.);
+        area.h = (area.h - t - bot).max(0.);
+    }
+    area
+}
+
+#[allow(clippy::too_many_arguments)]
 fn automatic_size(
     ctx: &WorldRef,
     id: &str,
-    display: &Json,
+    shared_id: &Arc<str>,
+    display: DisplayInfo,
     parent: Box2,
     position: ([f64; 2], [f64; 2]),
     anchor: [f64; 2],
     own_scale: f64,
     automatic: i64,
     base: Box2,
+    scratch: &mut LayoutScratch,
 ) -> Result<Box2, String> {
-    let cls = class(ctx, id);
-    let text_node = matches!(cls.as_str(), "TextLabel" | "TextButton" | "TextBox");
-    if text_node && flag(&prop(ctx, id, "TextScaled", json!(false)), false) {
+    let text_node = is_text_object(ctx, id);
+    if text_node && read_bool(ctx, id, "TextScaled", false) {
         return Err("TextScaled with AutomaticSize is unsupported".into());
     }
-    let mut candidate = base;
-    let mut work = 0usize;
-    for _ in 0..64 {
-        candidate.x = parent.x + position.0[0] * parent.w + position.0[1] * parent.scale
-            - anchor[0] * candidate.w;
-        candidate.y = parent.y + position.1[0] * parent.h + position.1[1] * parent.scale
-            - anchor[1] * candidate.h;
-        let mut local = HashMap::new();
-        local.insert(id.to_owned(), candidate);
-        let mut area = candidate;
-        let mut padding = [0.; 4];
-        if let Some(component) = component(ctx, id, "UIPadding") {
-            padding[0] = udim(
-                &prop(ctx, &component, "PaddingLeft", json!({"$udim":[0,0]})),
-                area.w,
-                area.scale,
-            )
-            .unwrap_or(0.);
-            padding[1] = udim(
-                &prop(ctx, &component, "PaddingRight", json!({"$udim":[0,0]})),
-                area.w,
-                area.scale,
-            )
-            .unwrap_or(0.);
-            padding[2] = udim(
-                &prop(ctx, &component, "PaddingTop", json!({"$udim":[0,0]})),
-                area.h,
-                area.scale,
-            )
-            .unwrap_or(0.);
-            padding[3] = udim(
-                &prop(ctx, &component, "PaddingBottom", json!({"$udim":[0,0]})),
-                area.h,
-                area.scale,
-            )
-            .unwrap_or(0.);
-            area.x += padding[0];
-            area.y += padding[2];
-            area.w = (area.w - padding[0] - padding[1]).max(0.);
-            area.h = (area.h - padding[2] - padding[3]).max(0.);
-        }
-        let mut extent = [0.0f64; 2];
-        let children = world::children(ctx, id);
-        work = work.saturating_add(children.len().max(1));
-        if work > 1_000_000 {
-            return Err("automatic GUI measurement work limit exceeded".into());
-        }
-        for child in children {
-            if !world::is_a(ctx, &child, "GuiObject")
-                || !flag(&prop(ctx, &child, "Visible", json!(true)), true)
-            {
-                continue;
+    ensure_modifiers(ctx, id, shared_id, scratch);
+    let (own_padding_id, own_size_constraint, children_range) = {
+        let mods = scratch.modifiers.get(shared_id.as_ref()).unwrap();
+        (mods.padding.clone(), mods.size_constraint, mods.gui_children_range)
+    };
+    let size_bounds = own_size_constraint.map(|sc| sc.bounds_at_scale(base.scale));
+    let mut local = scratch.auto_boxes_pool.pop().unwrap_or_default();
+    let result = (|| -> Result<Box2, String> {
+        let mut candidate = base;
+        let mut work = 0usize;
+        let children_len = (children_range.1 - children_range.0) as usize;
+        for _ in 0..64 {
+            candidate.x = parent.x + position.0[0] * parent.w + position.0[1] * parent.scale
+                - anchor[0] * candidate.w;
+            candidate.y = parent.y + position.1[0] * parent.h + position.1[1] * parent.scale
+                - anchor[1] * candidate.h;
+            local.clear();
+            local.insert(Arc::clone(shared_id), candidate);
+            let mut area = candidate;
+            let mut padding = [0.; 4];
+            if let Some(ref component) = own_padding_id {
+                padding[0] = read_udim(ctx, component, "PaddingLeft", area.w, area.scale)
+                    .unwrap_or(0.);
+                padding[1] = read_udim(ctx, component, "PaddingRight", area.w, area.scale)
+                    .unwrap_or(0.);
+                padding[2] =
+                    read_udim(ctx, component, "PaddingTop", area.h, area.scale).unwrap_or(0.);
+                padding[3] = read_udim(ctx, component, "PaddingBottom", area.h, area.scale)
+                    .unwrap_or(0.);
+                area.x += padding[0];
+                area.y += padding[2];
+                area.w = (area.w - padding[0] - padding[1]).max(0.);
+                area.h = (area.h - padding[2] - padding[3]).max(0.);
             }
-            let b = box_for(ctx, &child, display, &mut local, &mut HashSet::new(), 0)?;
-            if b.rotation != 0. {
-                return Err("automatic sizing with rotated content is unsupported".into());
+            let mut extent = [0.0f64; 2];
+            work = work.saturating_add(children_len.max(1));
+            if work > 1_000_000 {
+                return Err("automatic GUI measurement work limit exceeded".into());
             }
-            extent[0] = extent[0].max(b.x - area.x + b.w);
-            extent[1] = extent[1].max(b.y - area.y + b.h);
-        }
-        let mut next = base;
-        if automatic & 1 != 0 {
-            next.w = next.w.max(extent[0] + padding[0] + padding[1]);
-        }
-        if automatic & 2 != 0 {
-            next.h = next.h.max(extent[1] + padding[2] + padding[3]);
-        }
-        if text_node {
+            for idx in children_range.0..children_range.1 {
+                let child = Arc::clone(&scratch.gui_children_arena[idx as usize]);
+                let child_props = ensure_gui_props(ctx, &child, &child, scratch);
+                if !child_props.visible {
+                    continue;
+                }
+                let b = box_for_scratch(ctx, &child, display, scratch, Some(&mut local), 0)?;
+                if b.rotation != 0. {
+                    return Err("automatic sizing with rotated content is unsupported".into());
+                }
+                extent[0] = extent[0].max(b.x - area.x + b.w);
+                extent[1] = extent[1].max(b.y - area.y + b.h);
+            }
+            let mut next = base;
             if automatic & 1 != 0 {
-                let measured = text_measure(ctx, id, 0.)?;
-                next.w = next
-                    .w
-                    .max(measured[0] * base.scale + padding[0] + padding[1]);
+                next.w = next.w.max(extent[0] + padding[0] + padding[1]);
             }
             if automatic & 2 != 0 {
-                let width = if flag(&prop(ctx, id, "TextWrapped", json!(false)), false) {
-                    (next.w - padding[0] - padding[1]).max(0.) / base.scale.max(f64::MIN_POSITIVE)
-                } else {
-                    0.
-                };
-                let measured = text_measure(ctx, id, width)?;
-                next.h = next
-                    .h
-                    .max(measured[1] * base.scale + padding[2] + padding[3]);
+                next.h = next.h.max(extent[1] + padding[2] + padding[3]);
             }
+            if text_node {
+                if automatic & 1 != 0 {
+                    let measured = text_measure(ctx, id, 0.)?;
+                    next.w = next
+                        .w
+                        .max(measured[0] * base.scale + padding[0] + padding[1]);
+                }
+                if let Some((min, max)) = size_bounds {
+                    next.w = next.w.clamp(min[0], max[0]);
+                    next.h = next.h.clamp(min[1], max[1]);
+                }
+                if automatic & 2 != 0 {
+                    let width = if read_bool(ctx, id, "TextWrapped", false) {
+                        (next.w - padding[0] - padding[1]).max(0.)
+                            / base.scale.max(f64::MIN_POSITIVE)
+                    } else {
+                        0.
+                    };
+                    let measured = text_measure(ctx, id, width)?;
+                    next.h = next
+                        .h
+                        .max(measured[1] * base.scale + padding[2] + padding[3]);
+                }
+            }
+            if let Some((min, max)) = size_bounds {
+                next.w = next.w.clamp(min[0], max[0]);
+                next.h = next.h.clamp(min[1], max[1]);
+            }
+            if (next.w - candidate.w).abs() <= 1e-5 && (next.h - candidate.h).abs() <= 1e-5 {
+                next.x = parent.x + position.0[0] * parent.w + position.0[1] * parent.scale
+                    - anchor[0] * next.w;
+                next.y = parent.y + position.1[0] * parent.h + position.1[1] * parent.scale
+                    - anchor[1] * next.h;
+                return Ok(next);
+            }
+            candidate = next;
         }
-        if let Some(bounds) = component(ctx, id, "UISizeConstraint") {
-            let min = vector2(&prop(ctx, &bounds, "MinSize", json!({"$vector2":[0,0]})))
-                .unwrap_or([0.; 2]);
-            let max = vector2(&prop(
-                ctx,
-                &bounds,
-                "MaxSize",
-                json!({"$vector2":[{"$number":"inf"},{"$number":"inf"}]}),
-            ))
-            .unwrap_or([f64::INFINITY; 2]);
-            next.w = next.w.max(min[0] * base.scale).min(max[0] * base.scale);
-            next.h = next.h.max(min[1] * base.scale).min(max[1] * base.scale);
-        }
-        if (next.w - candidate.w).abs() <= 1e-5 && (next.h - candidate.h).abs() <= 1e-5 {
-            next.x = parent.x + position.0[0] * parent.w + position.0[1] * parent.scale
-                - anchor[0] * next.w;
-            next.y = parent.y + position.1[0] * parent.h + position.1[1] * parent.scale
-                - anchor[1] * next.h;
-            return Ok(next);
-        }
-        candidate = next;
-    }
-    let _ = own_scale;
-    Err("automatic GUI sizing did not converge".into())
+        let _ = own_scale;
+        Err("automatic GUI sizing did not converge".into())
+    })();
+    local.clear();
+    scratch.auto_boxes_pool.push(local);
+    result
+}
+
+fn area_key_bits(area: Box2) -> [u64; 5] {
+    [
+        area.x.to_bits(),
+        area.y.to_bits(),
+        area.w.to_bits(),
+        area.h.to_bits(),
+        area.scale.to_bits(),
+    ]
 }
 
 fn apply_list_layout(
     ctx: &WorldRef,
-    parent_id: &str,
+    parent_shared: &Arc<str>,
+    layout: &str,
     id: &str,
     area: Box2,
     b: &mut Box2,
+    scratch: &mut LayoutScratch,
 ) -> Result<(), String> {
-    let Some(layout) = world::children(ctx, parent_id)
-        .into_iter()
-        .find(|child| class(ctx, child) == "UIListLayout")
-    else {
+    let area_bits = area_key_bits(area);
+    if let Some(solved) = scratch
+        .solved_lists
+        .iter()
+        .find(|entry| entry.parent_id.as_ref() == parent_shared.as_ref() && entry.area_bits == area_bits)
+    {
+        if let Some((_, rect)) = solved.items.iter().find(|(item_id, _)| item_id.as_ref() == id) {
+            b.x = rect[0];
+            b.y = rect[1];
+            b.w = rect[2];
+            b.h = rect[3];
+        }
         return Ok(());
-    };
-    let direction = enum_value(&prop(
-        ctx,
-        &layout,
-        "FillDirection",
-        json!({"$enum":{"value":1}}),
-    ))
-    .unwrap_or(1);
+    }
+    let direction = read_enum(ctx, layout, "FillDirection", 1);
     if direction != 0 && direction != 1 {
         return Err("invalid UIListLayout.FillDirection".into());
     }
-    let sort = enum_value(&prop(
-        ctx,
-        &layout,
-        "SortOrder",
-        json!({"$enum":{"value":0}}),
-    ))
-    .unwrap_or(0);
+    let sort = read_enum(ctx, layout, "SortOrder", 0);
     if sort == 1 {
         return Err("UIListLayout custom sorting is unavailable".into());
     }
-    let wraps = flag(&prop(ctx, &layout, "Wraps", json!(false)), false);
-    let horizontal = enum_value(&prop(
+    let wraps = read_bool(ctx, layout, "Wraps", false);
+    let horizontal = read_enum(ctx, layout, "HorizontalAlignment", 1);
+    let vertical = read_enum(ctx, layout, "VerticalAlignment", 1);
+    let pad = read_udim(
         ctx,
-        &layout,
-        "HorizontalAlignment",
-        json!({"$enum":{"value":1}}),
-    ))
-    .unwrap_or(1);
-    let vertical = enum_value(&prop(
-        ctx,
-        &layout,
-        "VerticalAlignment",
-        json!({"$enum":{"value":1}}),
-    ))
-    .unwrap_or(1);
-    let pad = udim(
-        &prop(ctx, &layout, "Padding", json!({"$udim":[0,0]})),
+        layout,
+        "Padding",
         if direction == 0 { area.w } else { area.h },
         area.scale,
     )
     .unwrap_or(0.);
-    let main_flex = enum_value(&prop(
+    let main_flex = read_enum(
         ctx,
-        &layout,
+        layout,
         if direction == 0 {
             "HorizontalFlex"
         } else {
             "VerticalFlex"
         },
-        json!({"$enum":{"value":0}}),
-    ))
-    .unwrap_or(0);
+        0,
+    );
     if !(0..=4).contains(&main_flex) {
         return Err("invalid UIListLayout flex mode".into());
     }
-    let cross_flex_mode = enum_value(&prop(
+    let cross_flex_mode = read_enum(
         ctx,
-        &layout,
+        layout,
         if direction == 0 {
             "VerticalFlex"
         } else {
             "HorizontalFlex"
         },
-        json!({"$enum":{"value":0}}),
-    ))
-    .unwrap_or(0);
-    let line_alignment = enum_value(&prop(
-        ctx,
-        &layout,
-        "ItemLineAlignment",
-        json!({"$enum":{"value":0}}),
-    ))
-    .unwrap_or(0);
+        0,
+    );
+    let line_alignment = read_enum(ctx, layout, "ItemLineAlignment", 0);
     struct Item {
-        id: String,
+        id: Arc<str>,
         w: f64,
         h: f64,
         name: String,
@@ -1083,50 +2044,54 @@ fn apply_list_layout(
         shrink: f64,
         alignment: i64,
     }
-    let mut items = Vec::new();
-    for child in world::children(ctx, parent_id) {
-        if !world::is_a(ctx, &child, "GuiObject")
-            || !flag(&prop(ctx, &child, "Visible", json!(true)), true)
-        {
+    ensure_modifiers(ctx, parent_shared, parent_shared, scratch);
+    let children_range = scratch
+        .modifiers
+        .get(parent_shared.as_ref())
+        .unwrap()
+        .gui_children_range;
+    let mut items = Vec::with_capacity((children_range.1 - children_range.0) as usize);
+    for idx in children_range.0..children_range.1 {
+        let child = Arc::clone(&scratch.gui_children_arena[idx as usize]);
+        let child_props = ensure_gui_props(ctx, &child, &child, scratch);
+        if !child_props.visible {
             continue;
         }
-        let (sx, sy) = read_udim2(ctx, &child, "Size")
+        let (sx, sy) = child_props
+            .size
             .ok_or_else(|| format!("UI list child {child} has no Size"))?;
-        let scale = area.scale
-            * component(ctx, &child, "UIScale")
-                .map(|id| number(&prop(ctx, &id, "Scale", json!(1)), 1.))
-                .unwrap_or(1.);
-        let constraint = enum_value(&prop(
-            ctx,
-            &child,
-            "SizeConstraint",
-            json!({"$enum":{"value":0}}),
-        ))
-        .unwrap_or(0);
+        ensure_modifiers(ctx, &child, &child, scratch);
+        let (own_scale, child_sc, child_flex_id, child_aspect) = {
+            let m = scratch.modifiers.get(child.as_ref()).unwrap();
+            (
+                m.ui_scale,
+                m.size_constraint,
+                m.flex_item.clone(),
+                m.aspect_constraint,
+            )
+        };
+        if own_scale < 0. || !own_scale.is_finite() {
+            return Err("invalid UIScale".into());
+        }
+        let scale = area.scale * own_scale;
+        let constraint = child_props.size_constraint;
         let mut w = (sx[0] * (if constraint == 2 { area.h } else { area.w }) + sx[1] * area.scale)
             .max(0.)
-            * scale
-            / area.scale.max(f64::MIN_POSITIVE);
+            * own_scale;
         let mut h = (sy[0] * (if constraint == 1 { area.w } else { area.h }) + sy[1] * area.scale)
             .max(0.)
-            * scale
-            / area.scale.max(f64::MIN_POSITIVE);
+            * own_scale;
         let mut min = [0., 0.];
         let mut max = [f64::INFINITY; 2];
-        if let Some(bounds) = component(ctx, &child, "UISizeConstraint") {
-            let bound_min = vector2(&prop(ctx, &bounds, "MinSize", json!({"$vector2":[0,0]})))
-                .unwrap_or([0.; 2]);
-            let bound_max = vector2(&prop(
-                ctx,
-                &bounds,
-                "MaxSize",
-                json!({"$vector2":[{"$number":"inf"},{"$number":"inf"}]}),
-            ))
-            .unwrap_or([f64::INFINITY; 2]);
-            min = [bound_min[0] * scale, bound_min[1] * scale];
-            max = [bound_max[0] * scale, bound_max[1] * scale];
-            w = w.max(min[0]).min(max[0]);
-            h = h.max(min[1]).min(max[1]);
+        if let Some(sc) = child_sc {
+            let (bound_min, bound_max) = sc.bounds_at_scale(scale);
+            min = bound_min;
+            max = bound_max;
+            w = w.clamp(min[0], max[0]);
+            h = h.clamp(min[1], max[1]);
+        }
+        if let Some(aspect) = child_aspect {
+            apply_aspect_ratio_mod(aspect, &mut w, &mut h, true)?;
         }
         let mut grow = if main_flex == 1 { 1. } else { 0. };
         let mut shrink = 0.;
@@ -1134,12 +2099,10 @@ fn apply_list_layout(
         if alignment == 0 && cross_flex_mode != 0 {
             alignment = 4
         }
-        if let Some(flex) = component(ctx, &child, "UIFlexItem") {
+        if let Some(ref flex) = child_flex_id {
             grow = 0.;
             shrink = 0.;
-            match enum_value(&prop(ctx, &flex, "FlexMode", json!({"$enum":{"value":0}})))
-                .unwrap_or(0)
-            {
+            match read_enum(ctx, flex, "FlexMode", 0) {
                 0 => {}
                 1 => grow = 1.,
                 2 => shrink = 1.,
@@ -1148,18 +2111,12 @@ fn apply_list_layout(
                     shrink = 1.
                 }
                 4 => {
-                    grow = number(&prop(ctx, &flex, "GrowRatio", json!(0)), 0.);
-                    shrink = number(&prop(ctx, &flex, "ShrinkRatio", json!(0)), 0.)
+                    grow = read_f64(ctx, flex, "GrowRatio", 0.);
+                    shrink = read_f64(ctx, flex, "ShrinkRatio", 0.)
                 }
                 _ => return Err("invalid UIFlexItem.FlexMode".into()),
             }
-            let own_alignment = enum_value(&prop(
-                ctx,
-                &flex,
-                "ItemLineAlignment",
-                json!({"$enum":{"value":0}}),
-            ))
-            .unwrap_or(0);
+            let own_alignment = read_enum(ctx, flex, "ItemLineAlignment", 0);
             if own_alignment != 0 {
                 alignment = own_alignment;
             }
@@ -1167,19 +2124,17 @@ fn apply_list_layout(
         if grow < 0. || shrink < 0. || !grow.is_finite() || !shrink.is_finite() {
             return Err("UIFlexItem ratios must be finite and nonnegative".into());
         }
-        if component(ctx, &child, "UIAspectRatioConstraint").is_some() {
+        if child_aspect.is_some() {
             min = [w, h];
             max = [w, h];
         }
-        let anchor = vector2(&prop(ctx, &child, "AnchorPoint", json!({"$vector2":[0,0]})))
-            .unwrap_or([0.; 2]);
-        let name = ctx
-            .borrow()
-            .nodes
-            .get(&child)
-            .map(|n| n.name.clone())
-            .unwrap_or_default();
-        let order = number(&prop(ctx, &child, "LayoutOrder", json!(0)), 0.);
+        let anchor = child_props.anchor;
+        let name = if sort == 0 {
+            header_name_string(ctx, &child)
+        } else {
+            String::new()
+        };
+        let order = child_props.layout_order;
         items.push(Item {
             id: child,
             w,
@@ -1290,12 +2245,13 @@ fn apply_list_layout(
             }
             total += consumed;
             delta -= consumed;
+            let _ = total;
             if consumed.abs() < 1e-9 {
                 break;
             }
         }
     }
-    let line_cross: Vec<f64> = lines
+    let mut line_cross: Vec<f64> = lines
         .iter()
         .map(|line| {
             line.iter()
@@ -1311,7 +2267,6 @@ fn apply_list_layout(
         .collect();
     let cross_available = if direction == 0 { area.h } else { area.w };
     let cross_flex = cross_flex_mode;
-    let mut line_cross = line_cross;
     if cross_flex == 1 && !line_cross.is_empty() {
         let count = line_cross.len();
         let free = cross_available - line_cross.iter().sum::<f64>() - pad * (count - 1) as f64;
@@ -1357,6 +2312,7 @@ fn apply_list_layout(
         _ => cross - total_cross,
     } + cross_edge;
     let mut cross_offset = group_cross;
+    let mut solved_items = Vec::with_capacity(items.len());
     for (line_idx, line) in lines.iter().enumerate() {
         let item_sum = line
             .iter()
@@ -1421,48 +2377,127 @@ fn apply_list_layout(
                 4 => 0.,
                 _ => 0.,
             };
-            if item.id == id {
-                // Flex distribution changes the item's size on either axis.
-                // Preserve both results before applying the axis-specific
-                // offset; otherwise main-axis growth is silently discarded.
+            let (ix, iy) = if direction == 0 {
+                (
+                    area.x + cursor - item.anchor[0] * item_w,
+                    area.y + cross_offset + cross_item - item.anchor[1] * item_h,
+                )
+            } else {
+                (
+                    area.x + cross_offset + cross_item - item.anchor[0] * item_w,
+                    area.y + cursor - item.anchor[1] * item_h,
+                )
+            };
+            if item.id.as_ref() == id {
                 b.w = item_w;
                 b.h = item_h;
-                if direction == 0 {
-                    b.x = area.x + cursor - item.anchor[0] * b.w;
-                    b.y = area.y + cross_offset + cross_item - item.anchor[1] * b.h;
-                } else {
-                    b.y = area.y + cursor - item.anchor[1] * b.h;
-                    b.x = area.x + cross_offset + cross_item - item.anchor[0] * b.w;
-                }
+                b.x = ix;
+                b.y = iy;
             }
+            solved_items.push((Arc::clone(&item.id), [ix, iy, item_w, item_h]));
             cursor += size + flow_gap;
         }
         cross_offset += line_cross[line_idx] + cross_gap;
     }
+    if scratch.solved_lists.len() < 32 {
+        scratch.solved_lists.push(SolvedListEntry {
+            parent_id: Arc::clone(parent_shared),
+            area_bits,
+            items: solved_items,
+        });
+    }
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_grid_layout(
     ctx: &WorldRef,
-    parent_id: &str,
+    parent_shared: &Arc<str>,
+    layout: &str,
     id: &str,
+    own_sc: Option<UiSizeConstraintMod>,
+    own_aspect: Option<UiAspectRatioMod>,
     area: Box2,
     b: &mut Box2,
+    scratch: &mut LayoutScratch,
 ) -> Result<(), String> {
-    let layout = component(ctx, parent_id, "UIGridLayout").ok_or("grid layout missing")?;
-    let (cell_x, cell_y) = udim2(&prop(
-        ctx,
-        &layout,
-        "CellSize",
-        json!({"$udim2":[{"$udim":[0,100]},{"$udim":[0,100]}]}),
-    ))
+    let area_bits = area_key_bits(area);
+    let apply_to_item = |entry: &SolvedGridEntry, b: &mut Box2| -> Result<(), String> {
+        if let Some((_, main, cross, span_x, span_y)) = entry
+            .items
+            .iter()
+            .find(|(item_id, ..)| item_id.as_ref() == id)
+        {
+            let (mut x, mut y) = (
+                if entry.direction == 0 { *main } else { *cross },
+                if entry.direction == 0 { *cross } else { *main },
+            );
+            let (sx_cells, sy_cells) = if entry.direction == 0 {
+                (*span_x, *span_y)
+            } else {
+                (*span_y, *span_x)
+            };
+            if entry.corner & 1 != 0 {
+                x = entry.columns.saturating_sub(x + sx_cells)
+            }
+            if entry.corner & 2 != 0 {
+                y = entry.rows.saturating_sub(y + sy_cells)
+            }
+            let own = b.scale / area.scale.max(f64::MIN_POSITIVE);
+            b.w = entry.cw * own;
+            b.h = entry.ch * own;
+            if let Some(sc) = own_sc {
+                let (min, max) = sc.bounds_at_scale(b.scale);
+                b.w = b.w.clamp(min[0], max[0]);
+                b.h = b.h.clamp(min[1], max[1]);
+            }
+            if let Some(aspect) = own_aspect {
+                apply_aspect_ratio_mod(aspect, &mut b.w, &mut b.h, false)?;
+            }
+            b.x = entry.start_x + x as f64 * (entry.cw + entry.px);
+            b.y = entry.start_y + y as f64 * (entry.ch + entry.py);
+            b.rotation = 0.;
+        }
+        Ok(())
+    };
+    if let Some(existing) = scratch
+        .solved_grids
+        .iter()
+        .find(|entry| entry.parent_id.as_ref() == parent_shared.as_ref() && entry.area_bits == area_bits)
+    {
+        return apply_to_item(existing, b);
+    }
+    let (cell_x, cell_y) = {
+        let world = ctx.borrow();
+        if world.nodes.contains_key(layout) {
+            match read_prop_parsed(&world, layout, "CellSize", udim2) {
+                Some(v) => Some(v),
+                None => {
+                    if read_prop_parsed(&world, layout, "CellSize", |_| Some(())).is_some() {
+                        None
+                    } else {
+                        Some(([0., 100.], [0., 100.]))
+                    }
+                }
+            }
+        } else {
+            None
+        }
+    }
     .ok_or("invalid grid CellSize")?;
-    let (pad_x, pad_y) = udim2(&prop(
-        ctx,
-        &layout,
-        "CellPadding",
-        json!({"$udim2":[{"$udim":[0,5]},{"$udim":[0,5]}]}),
-    ))
+    let (pad_x, pad_y) = {
+        let world = ctx.borrow();
+        match read_prop_parsed(&world, layout, "CellPadding", udim2) {
+            Some(v) => Some(v),
+            None => {
+                if read_prop_parsed(&world, layout, "CellPadding", |_| Some(())).is_some() {
+                    None
+                } else {
+                    Some(([0., 5.], [0., 5.]))
+                }
+            }
+        }
+    }
     .ok_or("invalid grid CellPadding")?;
     let cw = (cell_x[0] * area.w + cell_x[1] * area.scale).max(0.);
     let ch = (cell_y[0] * area.h + cell_y[1] * area.scale).max(0.);
@@ -1471,55 +2506,52 @@ fn apply_grid_layout(
     if ![cw, ch, px, py].iter().all(|v| v.is_finite()) {
         return Err("nonfinite grid geometry".into());
     }
-    let direction = enum_value(&prop(
-        ctx,
-        &layout,
-        "FillDirection",
-        json!({"$enum":{"value":0}}),
-    ))
-    .unwrap_or(0);
+    let direction = read_enum(ctx, layout, "FillDirection", 0);
     if direction != 0 && direction != 1 {
         return Err("invalid grid FillDirection".into());
     }
-    let corner = enum_value(&prop(
-        ctx,
-        &layout,
-        "StartCorner",
-        json!({"$enum":{"value":0}}),
-    ))
-    .unwrap_or(0);
-    let sort = enum_value(&prop(
-        ctx,
-        &layout,
-        "SortOrder",
-        json!({"$enum":{"value":2}}),
-    ))
-    .unwrap_or(2);
+    let corner = read_enum(ctx, layout, "StartCorner", 0);
+    let sort = read_enum(ctx, layout, "SortOrder", 2);
     if sort == 1 {
         return Err("UIGridLayout custom sorting is unavailable".into());
     }
-    let limit = number(&prop(ctx, &layout, "FillDirectionMaxCells", json!(0)), 0.);
+    let limit = read_f64(ctx, layout, "FillDirectionMaxCells", 0.);
     if !limit.is_finite() || limit < 0. || limit.fract() != 0. || limit > 1_000_000. {
         return Err("invalid FillDirectionMaxCells".into());
     }
     struct Item {
-        id: String,
+        id: Arc<str>,
         name: String,
         order: f64,
         span_x: usize,
         span_y: usize,
+        coord: (usize, usize),
     }
-    let mut items = Vec::new();
-    for child in world::children(ctx, parent_id) {
-        if !world::is_a(ctx, &child, "GuiObject")
-            || !flag(&prop(ctx, &child, "Visible", json!(true)), true)
-        {
+    ensure_modifiers(ctx, parent_shared, parent_shared, scratch);
+    let children_range = scratch
+        .modifiers
+        .get(parent_shared.as_ref())
+        .unwrap()
+        .gui_children_range;
+    let mut items = Vec::with_capacity((children_range.1 - children_range.0) as usize);
+    for idx in children_range.0..children_range.1 {
+        let child = Arc::clone(&scratch.gui_children_arena[idx as usize]);
+        let child_props = ensure_gui_props(ctx, &child, &child, scratch);
+        if !child_props.visible {
             continue;
         }
+        ensure_modifiers(ctx, &child, &child, scratch);
+        let (own_scale, child_sc) = {
+            let m = scratch.modifiers.get(child.as_ref()).unwrap();
+            (m.ui_scale, m.size_constraint)
+        };
+        if own_scale < 0. || !own_scale.is_finite() {
+            return Err("invalid UIScale".into());
+        }
         let (mut sx, mut sy) = (1usize, 1usize);
-        if let Some(bounds) = component(ctx, &child, "UISizeConstraint") {
-            let min = vector2(&prop(ctx, &bounds, "MinSize", json!({"$vector2":[0,0]})))
-                .unwrap_or([0.; 2]);
+        let child_scale = area.scale * own_scale;
+        if let Some(sc) = child_sc {
+            let (min, _) = sc.bounds_at_scale(child_scale);
             let span = |required: f64, size: f64, gap: f64| -> Result<usize, String> {
                 if required <= size {
                     return Ok(1);
@@ -1533,22 +2565,22 @@ fn apply_grid_layout(
                 }
                 Ok(cells.max(1.) as usize)
             };
-            sx = span(min[0] * area.scale, cw, px)?;
-            sy = span(min[1] * area.scale, ch, py)?;
+            sx = span(min[0], cw, px)?;
+            sy = span(min[1], ch, py)?;
         }
-        let name = ctx
-            .borrow()
-            .nodes
-            .get(&child)
-            .map(|n| n.name.clone())
-            .unwrap_or_default();
-        let order = number(&prop(ctx, &child, "LayoutOrder", json!(0)), 0.);
+        let name = if sort == 0 {
+            header_name_string(ctx, &child)
+        } else {
+            String::new()
+        };
+        let order = child_props.layout_order;
         items.push(Item {
             id: child,
             name,
             order,
             span_x: sx,
             span_y: sy,
+            coord: (0, 0),
         });
     }
     items.sort_by(|a, b| match sort {
@@ -1578,10 +2610,12 @@ fn apply_grid_layout(
     if limit > 0. {
         capacity = capacity.min(limit as usize)
     }
-    let mut grid: Vec<Vec<bool>> = Vec::new();
-    let mut coords = HashMap::<String, (usize, usize)>::new();
+    scratch.grid_occupancy.clear();
+    let mut grid_rows = 0usize;
     let mut count = 0usize;
-    for item in &items {
+    let mut used_main = 0usize;
+    let mut used_cross = 0usize;
+    for item in &mut items {
         let (sm, sc) = if direction == 0 {
             (item.span_x, item.span_y)
         } else {
@@ -1600,13 +2634,12 @@ fn apply_grid_layout(
                 }
                 let mut free = true;
                 for y in cross..cross + sc {
+                    if y >= grid_rows {
+                        break;
+                    }
+                    let row_base = y * capacity;
                     for x in main..main + sm {
-                        if grid
-                            .get(y)
-                            .and_then(|row| row.get(x))
-                            .copied()
-                            .unwrap_or(false)
-                        {
+                        if scratch.grid_occupancy[row_base + x] {
                             free = false;
                             break;
                         }
@@ -1622,32 +2655,24 @@ fn apply_grid_layout(
             }
         }
         let (main, cross) = found.ok_or("grid cell count exceeds layout limit")?;
+        let needed_rows = cross + sc;
+        count = count.max(needed_rows.saturating_mul(capacity));
+        if count > 2_000_000 {
+            return Err("grid cell budget exceeded".into());
+        }
+        if needed_rows > grid_rows {
+            scratch.grid_occupancy.resize(needed_rows * capacity, false);
+            grid_rows = needed_rows;
+        }
         for y in cross..cross + sc {
-            while grid.len() <= y {
-                grid.push(vec![false; capacity])
-            }
+            let row_base = y * capacity;
             for x in main..main + sm {
-                grid[y][x] = true
+                scratch.grid_occupancy[row_base + x] = true;
             }
         }
-        count = count.max((cross + sc).saturating_mul(capacity));
-        coords.insert(item.id.clone(), (main, cross));
-    }
-    if count > 2_000_000 {
-        return Err("grid cell budget exceeded".into());
-    }
-    let mut used_main = 0usize;
-    let mut used_cross = 0usize;
-    for item in &items {
-        if let Some((m, c)) = coords.get(&item.id) {
-            let (sm, sc) = if direction == 0 {
-                (item.span_x, item.span_y)
-            } else {
-                (item.span_y, item.span_x)
-            };
-            used_main = used_main.max(m + sm);
-            used_cross = used_cross.max(c + sc)
-        }
+        item.coord = (main, cross);
+        used_main = used_main.max(main + sm);
+        used_cross = used_cross.max(cross + sc);
     }
     let columns = if direction == 0 {
         used_main
@@ -1669,20 +2694,8 @@ fn apply_grid_layout(
     } else {
         (rows as f64 - 1.) * (ch + py) + ch
     };
-    let h_align = enum_value(&prop(
-        ctx,
-        &layout,
-        "HorizontalAlignment",
-        json!({"$enum":{"value":1}}),
-    ))
-    .unwrap_or(1);
-    let v_align = enum_value(&prop(
-        ctx,
-        &layout,
-        "VerticalAlignment",
-        json!({"$enum":{"value":1}}),
-    ))
-    .unwrap_or(1);
+    let h_align = read_enum(ctx, layout, "HorizontalAlignment", 1);
+    let v_align = read_enum(ctx, layout, "VerticalAlignment", 1);
     let align = |mode: i64, free: f64| {
         if mode == 0 {
             free * 0.5
@@ -1694,96 +2707,668 @@ fn apply_grid_layout(
     };
     let start_x = area.x + align(h_align, area.w - width);
     let start_y = area.y + align(v_align, area.h - height);
-    if let Some(item) = items.iter().find(|item| item.id == id) {
-        let (main, cross) = *coords.get(id).ok_or("missing grid coordinate")?;
-        let (mut x, mut y) = (
-            if direction == 0 { main } else { cross },
-            if direction == 0 { cross } else { main },
-        );
-        let (span_x, span_y) = if direction == 0 {
-            (item.span_x, item.span_y)
+    let entry = SolvedGridEntry {
+        parent_id: Arc::clone(parent_shared),
+        area_bits,
+        cw,
+        ch,
+        px,
+        py,
+        start_x,
+        start_y,
+        columns,
+        rows,
+        direction,
+        corner,
+        items: items
+            .into_iter()
+            .map(|item| (item.id, item.coord.0, item.coord.1, item.span_x, item.span_y))
+            .collect(),
+    };
+    apply_to_item(&entry, b)?;
+    if scratch.solved_grids.len() < 32 {
+        scratch.solved_grids.push(entry);
+    }
+    Ok(())
+}
+
+fn resolve_gui_child_size_for_layout(
+    ctx: &WorldRef,
+    child: &Arc<str>,
+    display: DisplayInfo,
+    area: Box2,
+    scratch: &mut LayoutScratch,
+) -> Result<(f64, f64), String> {
+    let child_props = ensure_gui_props(ctx, child, child, scratch);
+    let (sx, sy) = child_props
+        .size
+        .ok_or_else(|| format!("GUI Size unavailable for {}", class(ctx, child)))?;
+    let (px, py) = child_props
+        .position
+        .ok_or_else(|| format!("GUI Position unavailable for {}", class(ctx, child)))?;
+    ensure_modifiers(ctx, child, child, scratch);
+    let (own_scale, own_sc, own_aspect) = {
+        let m = scratch.modifiers.get(child.as_ref()).unwrap();
+        (m.ui_scale, m.size_constraint, m.aspect_constraint)
+    };
+    if own_scale < 0. || !own_scale.is_finite() {
+        return Err("invalid UIScale".into());
+    }
+    let constraint = child_props.size_constraint;
+    let mut b = Box2 {
+        w: (sx[0] * (if constraint == 2 { area.h } else { area.w }) + sx[1] * area.scale)
+            .max(0.)
+            * own_scale,
+        h: (sy[0] * (if constraint == 1 { area.w } else { area.h }) + sy[1] * area.scale)
+            .max(0.)
+            * own_scale,
+        scale: area.scale * own_scale,
+        attached: true,
+        ..Box2::default()
+    };
+    if let Some(sc) = own_sc {
+        let (min, max) = sc.bounds_at_scale(b.scale);
+        b.w = b.w.clamp(min[0], max[0]);
+        b.h = b.h.clamp(min[1], max[1]);
+    }
+    if child_props.automatic_size != 0 {
+        if class_is(ctx, child, "ScrollingFrame") {
+            return Err("ScrollingFrame automatic sizing uses AutomaticCanvasSize".into());
+        }
+        b = automatic_size(
+            ctx,
+            child,
+            child,
+            display,
+            area,
+            (px, py),
+            child_props.anchor,
+            own_scale,
+            child_props.automatic_size,
+            b,
+            scratch,
+        )?;
+    }
+    if let Some(aspect) = own_aspect {
+        apply_aspect_ratio_mod(aspect, &mut b.w, &mut b.h, true)?;
+    }
+    Ok((b.w, b.h))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_page_layout(
+    ctx: &WorldRef,
+    parent_shared: &Arc<str>,
+    layout: &str,
+    id: &str,
+    display: DisplayInfo,
+    area: Box2,
+    b: &mut Box2,
+    scratch: &mut LayoutScratch,
+) -> Result<(), String> {
+    let area_bits = area_key_bits(area);
+    if let Some(solved) = scratch
+        .solved_pages
+        .iter()
+        .find(|entry| entry.parent_id.as_ref() == parent_shared.as_ref() && entry.area_bits == area_bits)
+    {
+        if let Some((_, rect)) = solved.items.iter().find(|(item_id, _)| item_id.as_ref() == id) {
+            b.x = rect[0];
+            b.y = rect[1];
+            b.w = rect[2];
+            b.h = rect[3];
+            b.rotation = 0.;
+        }
+        return Ok(());
+    }
+    let direction = read_enum(ctx, layout, "FillDirection", 0);
+    if direction != 0 && direction != 1 {
+        return Err("invalid UIPageLayout.FillDirection".into());
+    }
+    let sort = read_enum(ctx, layout, "SortOrder", 0);
+    if sort == 1 {
+        return Err("UIPageLayout custom sorting is unavailable".into());
+    }
+    let h_align = read_enum(ctx, layout, "HorizontalAlignment", 1);
+    let v_align = read_enum(ctx, layout, "VerticalAlignment", 1);
+    let pad = read_udim(
+        ctx,
+        layout,
+        "Padding",
+        if direction == 0 { area.w } else { area.h },
+        area.scale,
+    )
+    .unwrap_or(0.);
+
+    struct PageItem {
+        id: Arc<str>,
+        w: f64,
+        h: f64,
+        name: String,
+        order: f64,
+    }
+
+    ensure_modifiers(ctx, parent_shared, parent_shared, scratch);
+    let children_range = scratch
+        .modifiers
+        .get(parent_shared.as_ref())
+        .unwrap()
+        .gui_children_range;
+    let mut items = Vec::with_capacity((children_range.1 - children_range.0) as usize);
+    for idx in children_range.0..children_range.1 {
+        let child = Arc::clone(&scratch.gui_children_arena[idx as usize]);
+        let child_props = ensure_gui_props(ctx, &child, &child, scratch);
+        if !child_props.visible {
+            continue;
+        }
+        let (w, h) = resolve_gui_child_size_for_layout(ctx, &child, display, area, scratch)?;
+        let name = if sort == 0 {
+            header_name_string(ctx, &child)
         } else {
-            (item.span_y, item.span_x)
+            String::new()
         };
-        if corner & 1 != 0 {
-            x = columns.saturating_sub(x + span_x)
-        }
-        if corner & 2 != 0 {
-            y = rows.saturating_sub(y + span_y)
-        }
-        let own = b.scale / area.scale.max(f64::MIN_POSITIVE);
-        b.w = cw * own;
-        b.h = ch * own;
-        if let Some(bounds) = component(ctx, id, "UISizeConstraint") {
-            let min = vector2(&prop(ctx, &bounds, "MinSize", json!({"$vector2":[0,0]})))
-                .unwrap_or([0.; 2]);
-            let max = vector2(&prop(
-                ctx,
-                &bounds,
-                "MaxSize",
-                json!({"$vector2":[{"$number":"inf"},{"$number":"inf"}]}),
-            ))
-            .unwrap_or([f64::INFINITY; 2]);
-            b.w = b.w.max(min[0] * b.scale).min(max[0] * b.scale);
-            b.h = b.h.max(min[1] * b.scale).min(max[1] * b.scale);
-        }
-        if let Some(aspect) = component(ctx, id, "UIAspectRatioConstraint") {
-            let ratio = number(&prop(ctx, &aspect, "AspectRatio", json!(1)), 1.);
-            if ratio <= 0. {
-                return Err("AspectRatio must be greater than zero".into());
-            }
-            if b.w == 0. || b.h == 0. {
-                b.w = 0.;
-                b.h = 0.
-            } else if b.w / b.h > ratio {
-                b.w = b.h * ratio
+        items.push(PageItem {
+            id: child,
+            w,
+            h,
+            name,
+            order: child_props.layout_order,
+        });
+    }
+    items.sort_by(|a, b| match sort {
+        0 => a.name.cmp(&b.name),
+        2 => a
+            .order
+            .partial_cmp(&b.order)
+            .unwrap_or(std::cmp::Ordering::Equal),
+        _ => std::cmp::Ordering::Equal,
+    });
+
+    let mut solved_items = Vec::with_capacity(items.len());
+    if !items.is_empty() {
+        let active_idx = {
+            let world = ctx.borrow();
+            if !world.nodes.is_materialized(layout) {
+                0
             } else {
-                b.h = b.w / ratio
+                let saved_id = read_prop_parsed(&world, layout, "__rove_current_page", |v| {
+                    v.as_str().map(str::to_owned)
+                });
+                if let Some(ref sid) = saved_id {
+                    if let Some(pos) = items.iter().position(|it| it.id.as_ref() == sid.as_str()) {
+                        pos
+                    } else {
+                        let saved_idx = read_prop_parsed(
+                            &world,
+                            layout,
+                            "__rove_current_page_index",
+                            Json::as_u64,
+                        )
+                        .unwrap_or(0) as usize;
+                        saved_idx.min(items.len() - 1)
+                    }
+                } else {
+                    0
+                }
+            }
+        };
+
+        let mut rel = Vec::with_capacity(items.len());
+        let mut cursor = 0.0;
+        for i in 0..items.len() {
+            if i > 0 {
+                let prev_main = if direction == 0 {
+                    items[i - 1].w
+                } else {
+                    items[i - 1].h
+                };
+                cursor += prev_main + pad;
+            }
+            rel.push(cursor);
+        }
+
+        let align_offset = |mode: i64, free: f64| match mode {
+            0 => free * 0.5,
+            2 => free,
+            _ => 0.0,
+        };
+        let main_align = if direction == 0 { h_align } else { v_align };
+        let cross_align = if direction == 0 { v_align } else { h_align };
+        let area_main = if direction == 0 { area.w } else { area.h };
+        let area_cross = if direction == 0 { area.h } else { area.w };
+        let active_main = if direction == 0 {
+            items[active_idx].w
+        } else {
+            items[active_idx].h
+        };
+        let active_origin = align_offset(main_align, area_main - active_main);
+        let active_rel = rel[active_idx];
+
+        for (i, item) in items.iter().enumerate() {
+            let main_pos = active_origin + (rel[i] - active_rel);
+            let cross_size = if direction == 0 { item.h } else { item.w };
+            let cross_pos = align_offset(cross_align, area_cross - cross_size);
+            let (ix, iy) = if direction == 0 {
+                (area.x + main_pos, area.y + cross_pos)
+            } else {
+                (area.x + cross_pos, area.y + main_pos)
+            };
+            if item.id.as_ref() == id {
+                b.x = ix;
+                b.y = iy;
+                b.w = item.w;
+                b.h = item.h;
+                b.rotation = 0.;
+            }
+            solved_items.push((Arc::clone(&item.id), [ix, iy, item.w, item.h]));
+        }
+    }
+
+    if scratch.solved_pages.len() < 32 {
+        scratch.solved_pages.push(SolvedPageEntry {
+            parent_id: Arc::clone(parent_shared),
+            area_bits,
+            items: solved_items,
+        });
+    }
+    Ok(())
+}
+
+fn solve_table_entry<'a>(
+    ctx: &WorldRef,
+    parent_shared: &Arc<str>,
+    layout: &str,
+    area: Box2,
+    scratch: &'a mut LayoutScratch,
+) -> Result<&'a SolvedTableEntry, String> {
+    let area_bits = area_key_bits(area);
+    if let Some(pos) = scratch
+        .solved_tables
+        .iter()
+        .position(|e| e.parent_id.as_ref() == parent_shared.as_ref() && e.area_bits == area_bits)
+    {
+        return Ok(&scratch.solved_tables[pos]);
+    }
+    let major_axis = read_enum(ctx, layout, "MajorAxis", 0);
+    if major_axis != 0 && major_axis != 1 {
+        return Err("invalid UITableLayout.MajorAxis".into());
+    }
+    let direction = read_enum(ctx, layout, "FillDirection", 1);
+    if direction != 0 && direction != 1 {
+        return Err("invalid UITableLayout.FillDirection".into());
+    }
+    let sort = read_enum(ctx, layout, "SortOrder", 0);
+    if sort == 1 {
+        return Err("UITableLayout custom sorting is unavailable".into());
+    }
+    let fill_cols = read_bool(ctx, layout, "FillEmptySpaceColumns", false);
+    let fill_rows = read_bool(ctx, layout, "FillEmptySpaceRows", false);
+    let h_align = read_enum(ctx, layout, "HorizontalAlignment", 1);
+    let v_align = read_enum(ctx, layout, "VerticalAlignment", 1);
+    let (pad_x_udim, pad_y_udim) = {
+        let world = ctx.borrow();
+        read_prop_parsed(&world, layout, "Padding", udim2).unwrap_or(([0., 0.], [0., 0.]))
+    };
+    let pad_x = pad_x_udim[0] * area.w + pad_x_udim[1] * area.scale;
+    let pad_y = pad_y_udim[0] * area.h + pad_y_udim[1] * area.scale;
+
+    struct CellSpec {
+        id: Arc<str>,
+        w: f64,
+        h: f64,
+        min: [f64; 2],
+        max: [f64; 2],
+        name: String,
+        order: f64,
+    }
+    struct MajorSpec {
+        id: Arc<str>,
+        authored_w: f64,
+        authored_h: f64,
+        name: String,
+        order: f64,
+        cells: Vec<CellSpec>,
+    }
+
+    ensure_modifiers(ctx, parent_shared, parent_shared, scratch);
+    let major_range = scratch
+        .modifiers
+        .get(parent_shared.as_ref())
+        .unwrap()
+        .gui_children_range;
+    let major_ids: Vec<Arc<str>> = (major_range.0..major_range.1)
+        .map(|i| Arc::clone(&scratch.gui_children_arena[i as usize]))
+        .collect();
+
+    let mut majors = Vec::with_capacity(major_ids.len());
+    for major_id in major_ids {
+        let major_props = ensure_gui_props(ctx, &major_id, &major_id, scratch);
+        if !major_props.visible {
+            continue;
+        }
+        let (msx, msy) = major_props.size.unwrap_or(([0., 0.], [0., 0.]));
+        ensure_modifiers(ctx, &major_id, &major_id, scratch);
+        let (major_own_scale, cell_range) = {
+            let m = scratch.modifiers.get(major_id.as_ref()).unwrap();
+            (m.ui_scale, m.gui_children_range)
+        };
+        if major_own_scale < 0. || !major_own_scale.is_finite() {
+            return Err("invalid UIScale".into());
+        }
+        let major_scale = area.scale * major_own_scale;
+        let mc = major_props.size_constraint;
+        let authored_w =
+            (msx[0] * (if mc == 2 { area.h } else { area.w }) + msx[1] * area.scale).max(0.)
+                * major_own_scale;
+        let authored_h =
+            (msy[0] * (if mc == 1 { area.w } else { area.h }) + msy[1] * area.scale).max(0.)
+                * major_own_scale;
+
+        let cell_ids: Vec<Arc<str>> = (cell_range.0..cell_range.1)
+            .map(|i| Arc::clone(&scratch.gui_children_arena[i as usize]))
+            .collect();
+        let mut cells = Vec::with_capacity(cell_ids.len());
+        for cell_id in cell_ids {
+            let cell_props = ensure_gui_props(ctx, &cell_id, &cell_id, scratch);
+            if !cell_props.visible {
+                continue;
+            }
+            let (csx, csy) = cell_props.size.unwrap_or(([0., 0.], [0., 0.]));
+            ensure_modifiers(ctx, &cell_id, &cell_id, scratch);
+            let (cell_own_scale, cell_sc, cell_aspect) = {
+                let cm = scratch.modifiers.get(cell_id.as_ref()).unwrap();
+                (cm.ui_scale, cm.size_constraint, cm.aspect_constraint)
+            };
+            if cell_own_scale < 0. || !cell_own_scale.is_finite() {
+                return Err("invalid UIScale".into());
+            }
+            let cell_scale = major_scale * cell_own_scale;
+            let cc = cell_props.size_constraint;
+            let mut cw =
+                (csx[0] * (if cc == 2 { area.h } else { area.w }) + csx[1] * major_scale).max(0.)
+                    * cell_own_scale;
+            let mut ch =
+                (csy[0] * (if cc == 1 { area.w } else { area.h }) + csy[1] * major_scale).max(0.)
+                    * cell_own_scale;
+            let mut min = [0., 0.];
+            let mut max = [f64::INFINITY; 2];
+            if let Some(sc) = cell_sc {
+                let (bmin, bmax) = sc.bounds_at_scale(cell_scale);
+                min = bmin;
+                max = bmax;
+                cw = cw.clamp(min[0], max[0]);
+                ch = ch.clamp(min[1], max[1]);
+            }
+            if let Some(aspect) = cell_aspect {
+                apply_aspect_ratio_mod(aspect, &mut cw, &mut ch, true)?;
+                min = [cw, ch];
+                max = [cw, ch];
+            }
+            let name = if sort == 0 {
+                header_name_string(ctx, &cell_id)
+            } else {
+                String::new()
+            };
+            cells.push(CellSpec {
+                id: cell_id,
+                w: cw,
+                h: ch,
+                min,
+                max,
+                name,
+                order: cell_props.layout_order,
+            });
+        }
+        cells.sort_by(|a, b| match sort {
+            0 => a.name.cmp(&b.name),
+            2 => a
+                .order
+                .partial_cmp(&b.order)
+                .unwrap_or(std::cmp::Ordering::Equal),
+            _ => std::cmp::Ordering::Equal,
+        });
+        let name = if sort == 0 {
+            header_name_string(ctx, &major_id)
+        } else {
+            String::new()
+        };
+        majors.push(MajorSpec {
+            id: major_id,
+            authored_w,
+            authored_h,
+            name,
+            order: major_props.layout_order,
+            cells,
+        });
+    }
+    majors.sort_by(|a, b| match sort {
+        0 => a.name.cmp(&b.name),
+        2 => a
+            .order
+            .partial_cmp(&b.order)
+            .unwrap_or(std::cmp::Ordering::Equal),
+        _ => std::cmp::Ordering::Equal,
+    });
+
+    let (num_rows, num_cols) = if major_axis == 0 {
+        (
+            majors.len(),
+            majors.iter().map(|m| m.cells.len()).max().unwrap_or(0),
+        )
+    } else {
+        (
+            majors.iter().map(|m| m.cells.len()).max().unwrap_or(0),
+            majors.len(),
+        )
+    };
+
+    let mut col_widths = vec![0.0f64; num_cols];
+    let mut row_heights = vec![0.0f64; num_rows];
+    if major_axis == 0 {
+        for (r, row) in majors.iter().enumerate() {
+            if row.cells.is_empty() {
+                row_heights[r] = row.authored_h;
+            }
+            for (c, cell) in row.cells.iter().enumerate() {
+                col_widths[c] = col_widths[c].max(cell.w);
+                row_heights[r] = row_heights[r].max(cell.h);
             }
         }
-        b.x = start_x + x as f64 * (cw + px);
-        b.y = start_y + y as f64 * (ch + py);
+    } else {
+        for (c, col) in majors.iter().enumerate() {
+            if col.cells.is_empty() {
+                col_widths[c] = col.authored_w;
+            }
+            for (r, cell) in col.cells.iter().enumerate() {
+                col_widths[c] = col_widths[c].max(cell.w);
+                row_heights[r] = row_heights[r].max(cell.h);
+            }
+        }
+    }
+
+    let base_w =
+        col_widths.iter().sum::<f64>() + pad_x * num_cols.saturating_sub(1) as f64;
+    if fill_cols && num_cols > 0 && area.w > base_w {
+        let extra = (area.w - base_w) / num_cols as f64;
+        for cw in &mut col_widths {
+            *cw += extra;
+        }
+    }
+    let base_h =
+        row_heights.iter().sum::<f64>() + pad_y * num_rows.saturating_sub(1) as f64;
+    if fill_rows && num_rows > 0 && area.h > base_h {
+        let extra = (area.h - base_h) / num_rows as f64;
+        for rh in &mut row_heights {
+            *rh += extra;
+        }
+    }
+
+    let total_w =
+        col_widths.iter().sum::<f64>() + pad_x * num_cols.saturating_sub(1) as f64;
+    let total_h =
+        row_heights.iter().sum::<f64>() + pad_y * num_rows.saturating_sub(1) as f64;
+    let align_offset = |mode: i64, free: f64| match mode {
+        0 => free * 0.5,
+        2 => free,
+        _ => 0.0,
+    };
+    let start_x = area.x + align_offset(h_align, area.w - total_w);
+    let start_y = area.y + align_offset(v_align, area.h - total_h);
+
+    let mut col_x = Vec::with_capacity(num_cols);
+    let mut cx = start_x;
+    for &cw in &col_widths {
+        col_x.push(cx);
+        cx += cw + pad_x;
+    }
+    let mut row_y = Vec::with_capacity(num_rows);
+    let mut ry = start_y;
+    for &rh in &row_heights {
+        row_y.push(ry);
+        ry += rh + pad_y;
+    }
+
+    let mut major_items = Vec::with_capacity(majors.len());
+    let mut cell_items = Vec::new();
+    if major_axis == 0 {
+        for (r, row) in majors.iter().enumerate() {
+            major_items.push((
+                Arc::clone(&row.id),
+                [start_x, row_y[r], total_w, row_heights[r]],
+            ));
+            for (c, cell) in row.cells.iter().enumerate() {
+                let cw = if fill_cols {
+                    col_widths[c].clamp(cell.min[0], cell.max[0])
+                } else {
+                    cell.w
+                };
+                let ch = if fill_rows {
+                    row_heights[r].clamp(cell.min[1], cell.max[1])
+                } else {
+                    cell.h
+                };
+                cell_items.push((Arc::clone(&cell.id), [col_x[c], row_y[r], cw, ch]));
+            }
+        }
+    } else {
+        for (c, col) in majors.iter().enumerate() {
+            major_items.push((
+                Arc::clone(&col.id),
+                [col_x[c], start_y, col_widths[c], total_h],
+            ));
+            for (r, cell) in col.cells.iter().enumerate() {
+                let cw = if fill_cols {
+                    col_widths[c].clamp(cell.min[0], cell.max[0])
+                } else {
+                    cell.w
+                };
+                let ch = if fill_rows {
+                    row_heights[r].clamp(cell.min[1], cell.max[1])
+                } else {
+                    cell.h
+                };
+                cell_items.push((Arc::clone(&cell.id), [col_x[c], row_y[r], cw, ch]));
+            }
+        }
+    }
+
+    if scratch.solved_tables.len() >= 32 {
+        scratch.solved_tables.remove(0);
+    }
+    scratch.solved_tables.push(SolvedTableEntry {
+        parent_id: Arc::clone(parent_shared),
+        area_bits,
+        major_items,
+        cell_items,
+    });
+    Ok(scratch.solved_tables.last().unwrap())
+}
+
+fn apply_table_layout(
+    ctx: &WorldRef,
+    parent_shared: &Arc<str>,
+    layout: &str,
+    id: &str,
+    area: Box2,
+    b: &mut Box2,
+    scratch: &mut LayoutScratch,
+) -> Result<(), String> {
+    let solved = solve_table_entry(ctx, parent_shared, layout, area, scratch)?;
+    if let Some((_, rect)) = solved
+        .major_items
+        .iter()
+        .find(|(item_id, _)| item_id.as_ref() == id)
+    {
+        b.x = rect[0];
+        b.y = rect[1];
+        b.w = rect[2];
+        b.h = rect[3];
+        b.rotation = 0.;
+    }
+    Ok(())
+}
+
+fn apply_table_cell_layout(
+    ctx: &WorldRef,
+    table_parent_shared: &Arc<str>,
+    layout: &str,
+    id: &str,
+    area: Box2,
+    b: &mut Box2,
+    scratch: &mut LayoutScratch,
+) -> Result<(), String> {
+    let solved = solve_table_entry(ctx, table_parent_shared, layout, area, scratch)?;
+    if let Some((_, rect)) = solved
+        .cell_items
+        .iter()
+        .find(|(item_id, _)| item_id.as_ref() == id)
+    {
+        b.x = rect[0];
+        b.y = rect[1];
+        b.w = rect[2];
+        b.h = rect[3];
         b.rotation = 0.;
     }
     Ok(())
 }
 
 pub fn is_visible(ctx: &WorldRef, id: &str) -> bool {
-    let mut cur = Some(id.to_owned());
+    let world = ctx.borrow();
+    let local_player_id = world.snapshot.get("local_player").and_then(Json::as_str);
+    let mut cur_owned: Option<String> = None;
     let mut seen = 0;
-    while let Some(n) = cur {
+    loop {
+        let n = cur_owned.as_deref().unwrap_or(id);
         if seen >= MAX_DEPTH {
             return false;
         }
         seen += 1;
-        if !flag(&prop(ctx, &n, "Visible", json!(true)), true)
-            || !flag(&prop(ctx, &n, "Enabled", json!(true)), true)
+        if !read_prop_parsed(&world, n, "Visible", Json::as_bool).unwrap_or(true)
+            || !read_prop_parsed(&world, n, "Enabled", Json::as_bool).unwrap_or(true)
         {
             return false;
         }
-        let cls = class(ctx, &n);
+        let Some(cls) = world.nodes.class_name(n) else {
+            return false;
+        };
         if cls == "CoreGui" {
             return true;
         }
         if cls == "PlayerGui" {
-            return parent(ctx, &n) == local_player(ctx);
+            return world.nodes.parent(n).flatten().as_deref() == local_player_id;
         }
-        cur = parent(ctx, &n);
+        match world.nodes.parent(n).flatten() {
+            Some(next) => cur_owned = Some(next),
+            None => return false,
+        }
     }
-    false
 }
 pub fn layout_bounds(ctx: &WorldRef, id: &str) -> Result<[f64; 5], String> {
-    if !world::is_a(ctx, id, "GuiObject") {
+    if !fast_is_gui_object(ctx, id) {
         return Err("target is not a GuiObject".into());
     }
-    let b = box_for(
-        ctx,
-        id,
-        &display(ctx),
-        &mut HashMap::new(),
-        &mut HashSet::new(),
-        0,
-    )?;
+    let disp = DisplayInfo::from_world(&ctx.borrow());
+    let b = with_layout_scratch(|scratch| box_for_scratch(ctx, id, disp, scratch, None, 0))?;
     if !b.attached {
         return Err("GUI target is not attached to the local display".into());
     }
@@ -1792,29 +3377,34 @@ pub fn layout_bounds(ctx: &WorldRef, id: &str) -> Result<[f64; 5], String> {
 /// Apply physical pixel deltas to a local ScrollingFrame and return the
 /// portion consumed after axis and canvas-bound clamping.
 pub fn scroll_by(ctx: &WorldRef, id: &str, delta: [f64; 2]) -> Result<[f64; 2], String> {
-    if class(ctx, id) != "ScrollingFrame" {
+    if !class_is(ctx, id, "ScrollingFrame") {
         return Err("scroll target must be a ScrollingFrame".into());
     }
     if delta.iter().any(|v| !v.is_finite() || v.abs() > 4096.) {
         return Err("scroll delta must be finite and bounded".into());
     }
-    if !flag(&prop(ctx, id, "ScrollingEnabled", json!(true)), true) {
+    if !read_bool(ctx, id, "ScrollingEnabled", true) {
         return Ok([0., 0.]);
     }
-    let mut cache = HashMap::new();
-    let outer = box_for(ctx, id, &display(ctx), &mut cache, &mut HashSet::new(), 0)?;
+    let disp = DisplayInfo::from_world(&ctx.borrow());
+    let (outer, canvas) = with_layout_scratch(|scratch| -> Result<(Box2, [f64; 2]), String> {
+        let outer = box_for_scratch(ctx, id, disp, scratch, None, 0)?;
+        if !outer.attached || outer.scale <= 0. {
+            return Ok((outer, [0., 0.]));
+        }
+        let shared = shared_id_for(ctx, id);
+        let canvas = scroll_canvas_extent_scratch(ctx, id, &shared, outer, scratch);
+        Ok((outer, canvas))
+    })?;
     if !outer.attached || outer.scale <= 0. {
         return Ok([0., 0.]);
     }
-    let canvas = scroll_canvas_extent(ctx, id, outer);
-    let direction = prop(
-        ctx,
-        id,
-        "ScrollingDirection",
-        json!({"$enum":{"type":"ScrollingDirection","name":"XY","value":4}}),
-    );
-    let (enabled_x, enabled_y) = scrolling_axes(&direction);
-    let bar = number(&prop(ctx, id, "ScrollBarThickness", json!(12)), 12.).max(0.) * outer.scale;
+    let (enabled_x, enabled_y) = {
+        let world = ctx.borrow();
+        read_prop_parsed(&world, id, "ScrollingDirection", |v| Some(scrolling_axes(v)))
+            .unwrap_or((true, true))
+    };
+    let bar = read_f64(ctx, id, "ScrollBarThickness", 12.).max(0.) * outer.scale;
     let mut window = [outer.w, outer.h];
     let (mut hbar, mut vbar) = (false, false);
     for _ in 0..4 {
@@ -1832,8 +3422,7 @@ pub fn scroll_by(ctx: &WorldRef, id: &str, delta: [f64; 2]) -> Result<[f64; 2], 
     }
     let can_x = enabled_x && canvas[0] > window[0];
     let can_y = enabled_y && canvas[1] > window[1];
-    let before =
-        vector2(&prop(ctx, id, "CanvasPosition", json!({"$vector2":[0,0]}))).unwrap_or([0.; 2]);
+    let before = read_vec2(ctx, id, "CanvasPosition").unwrap_or([0.; 2]);
     let after = [
         if can_x {
             (before[0] + delta[0] / outer.scale)
@@ -1854,11 +3443,178 @@ pub fn scroll_by(ctx: &WorldRef, id: &str, delta: [f64; 2]) -> Result<[f64; 2], 
     ];
     if after != before {
         let mut world = ctx.borrow_mut();
-        let node = world.nodes.get_mut(id).ok_or("scroll target disappeared")?;
-        node.local_overrides
+        let data = world.nodes.data_mut(id).ok_or("scroll target disappeared")?;
+        data.local_overrides
             .insert("CanvasPosition".into(), json!({"$vector2":after}));
     }
     Ok(consumed)
+}
+
+struct GuiSelectionState {
+    auto_select_gui_enabled: bool,
+    selected_object: Option<String>,
+}
+
+impl Default for GuiSelectionState {
+    fn default() -> Self {
+        Self {
+            auto_select_gui_enabled: true,
+            selected_object: None,
+        }
+    }
+}
+
+type GuiSelectionStates =
+    Rc<RefCell<HashMap<usize, (Weak<RefCell<world::World>>, GuiSelectionState)>>>;
+
+fn with_gui_selection_state<R>(
+    lua: &mlua::Lua,
+    ctx: &WorldRef,
+    f: impl FnOnce(&mut GuiSelectionState) -> R,
+) -> R {
+    if lua.app_data_ref::<GuiSelectionStates>().is_none() {
+        lua.set_app_data(GuiSelectionStates::default());
+    }
+    let states = lua
+        .app_data_ref::<GuiSelectionStates>()
+        .expect("GuiSelectionState installed")
+        .clone();
+    let mut states = states.borrow_mut();
+    states.retain(|_, (world, _)| world.strong_count() > 0);
+    let key = Rc::as_ptr(ctx) as usize;
+    let weak = Rc::downgrade(ctx);
+    let replace = states
+        .get(&key)
+        .is_some_and(|(stored, _)| !Weak::ptr_eq(stored, &weak));
+    if replace {
+        states.remove(&key);
+    }
+    let (_, state) = states
+        .entry(key)
+        .or_insert_with(|| (weak, GuiSelectionState::default()));
+    f(state)
+}
+
+fn gui_service_is_live(ctx: &WorldRef, id: &str) -> bool {
+    let world = ctx.borrow();
+    world.nodes.class_name(id) == Some("GuiService") && world.nodes.is_live(id)
+}
+
+fn get_gui_service_auto_select(
+    lua: &mlua::Lua,
+    ctx: &WorldRef,
+    id: &str,
+) -> mlua::Result<Option<mlua::Value>> {
+    if !gui_service_is_live(ctx, id) {
+        return Ok(None);
+    }
+    Ok(Some(mlua::Value::Boolean(with_gui_selection_state(
+        lua,
+        ctx,
+        |state| state.auto_select_gui_enabled,
+    ))))
+}
+
+fn set_gui_service_auto_select(
+    lua: &mlua::Lua,
+    ctx: &WorldRef,
+    id: &str,
+    value: mlua::Value,
+) -> mlua::Result<bool> {
+    if !class_is(ctx, id, "GuiService") {
+        return Ok(false);
+    }
+    let mlua::Value::Boolean(enabled) = value else {
+        return Err(err("AutoSelectGuiEnabled must be a boolean"));
+    };
+    let changed = with_gui_selection_state(lua, ctx, |state| {
+        let changed = state.auto_select_gui_enabled != enabled;
+        state.auto_select_gui_enabled = enabled;
+        changed
+    });
+    if changed && lua.app_data_ref::<super::signals::SignalHubRef>().is_some() {
+        world::emit_property_changed_direct(lua, ctx, id, "AutoSelectGuiEnabled")?;
+    }
+    Ok(true)
+}
+
+fn get_gui_service_selected_object(
+    lua: &mlua::Lua,
+    ctx: &WorldRef,
+    id: &str,
+) -> mlua::Result<Option<mlua::Value>> {
+    if !gui_service_is_live(ctx, id) {
+        return Ok(None);
+    }
+    let selected = with_gui_selection_state(lua, ctx, |state| state.selected_object.clone());
+    if let Some(sel_id) = selected {
+        if ctx.borrow().nodes.is_live(&sel_id) {
+            return world::instance(lua, ctx, &sel_id).map(Some);
+        }
+        with_gui_selection_state(lua, ctx, |state| {
+            state.selected_object = None;
+        });
+    }
+    Ok(Some(mlua::Value::Nil))
+}
+
+fn set_gui_service_selected_object(
+    lua: &mlua::Lua,
+    ctx: &WorldRef,
+    id: &str,
+    value: mlua::Value,
+) -> mlua::Result<bool> {
+    if !class_is(ctx, id, "GuiService") {
+        return Ok(false);
+    }
+    let next = match &value {
+        mlua::Value::Nil => None,
+        other => {
+            let Some(target_id) = world::instance_id(other) else {
+                return Err(err("SelectedObject must be a GuiObject or nil"));
+            };
+            if !world::instance_belongs_to(other, ctx)
+                || !ctx.borrow().nodes.contains_key(&target_id)
+            {
+                return Err(err("SelectedObject belongs to a different world"));
+            }
+            if !ctx.borrow().nodes.is_live(&target_id)
+                || !world::is_a(ctx, &target_id, "GuiObject")
+            {
+                return Err(err("SelectedObject must be a live GuiObject or nil"));
+            }
+            Some(target_id)
+        }
+    };
+    let (previous, changed) = with_gui_selection_state(lua, ctx, |state| {
+        let prev = state
+            .selected_object
+            .take()
+            .filter(|old_id| ctx.borrow().nodes.is_live(old_id));
+        let changed = prev != next;
+        state.selected_object = next.clone();
+        (prev, changed)
+    });
+    if changed && lua.app_data_ref::<super::signals::SignalHubRef>().is_some() {
+        world::emit_property_changed_direct(lua, ctx, id, "SelectedObject")?;
+        if let Some(old_id) = previous {
+            if ctx.borrow().nodes.is_live(&old_id) {
+                super::signals::fire(lua, ctx, &old_id, "SelectionLost", mlua::MultiValue::new())?;
+            }
+        }
+        if let Some(ref new_id) = next {
+            if ctx.borrow().nodes.is_live(new_id) {
+                super::signals::fire(
+                    lua,
+                    ctx,
+                    new_id,
+                    "SelectionGained",
+                    mlua::MultiValue::new(),
+                )?;
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// Client-only GuiService properties that replication never carries.
@@ -1868,7 +3624,7 @@ fn gui_service_property(
     id: &str,
     key: &str,
 ) -> mlua::Result<Option<mlua::Value>> {
-    if class(ctx, id) != "GuiService" {
+    if !class_is(ctx, id, "GuiService") {
         return Ok(None);
     }
     let value = match key {
@@ -1884,70 +3640,249 @@ fn gui_service_property(
         }
         "PreferredTransparency" => json!(0),
         "MenuIsOpen" | "IsModalDialog" | "IsWindows" => Json::Bool(false),
-        "IsModalDialog" | "IsWindows" => Json::Bool(false),
         "TouchControlsEnabled" => Json::Bool(false),
-        "MenuIsOpen" | "IsModalDialog" | "IsWindows" => Json::Bool(false),
-        "AutoSelectGuiEnabled" | "GuiNavigationEnabled" => Json::Bool(false),
+        "GuiNavigationEnabled" => Json::Bool(true),
         "ReducedMotionEnabled" => Json::Bool(false),
-        "MenuIsOpen" => Json::Bool(false),
-        "SelectedObject" | "SelectedCoreObject" => Json::Null,
+        "SelectedCoreObject" => Json::Null,
         _ => return Ok(None),
     };
     super::values::from_json(lua, &value).map(Some)
 }
 
-/// Overlapping GUI objects at a screen point, topmost first (by display order
-/// and ZIndex). Used by PlayerGui mouse targeting and drag handling.
+fn box_contains_point(b: Box2, px: f64, py: f64) -> bool {
+    if !b.attached || b.w <= 0. || b.h <= 0. {
+        return false;
+    }
+    if b.rotation == 0. {
+        return px >= b.x && px <= b.x + b.w && py >= b.y && py <= b.y + b.h;
+    }
+    let cx = b.x + b.w * 0.5;
+    let cy = b.y + b.h * 0.5;
+    let dx = px - cx;
+    let dy = py - cy;
+    let (sin_t, cos_t) = b.rotation.to_radians().sin_cos();
+    let lx = dx * cos_t + dy * sin_t;
+    let ly = -dx * sin_t + dy * cos_t;
+    lx.abs() <= b.w * 0.5 + 1e-9 && ly.abs() <= b.h * 0.5 + 1e-9
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_gui_hits(
+    ctx: &WorldRef,
+    parent_shared: &Arc<str>,
+    px: f64,
+    py: f64,
+    display: DisplayInfo,
+    scratch: &mut LayoutScratch,
+    display_order: i64,
+    screen_order: usize,
+    z_behavior: i64,
+    dfs_counter: &mut usize,
+    clip_rect: Option<[f64; 4]>,
+    depth: usize,
+) {
+    if depth > MAX_DEPTH {
+        return;
+    }
+    if let Some([l, t, r, b_clip]) = clip_rect {
+        if r <= l || b_clip <= t || px < l || px > r || py < t || py > b_clip {
+            return;
+        }
+    }
+    ensure_modifiers(ctx, parent_shared, parent_shared, scratch);
+    let range = scratch
+        .modifiers
+        .get(parent_shared.as_ref())
+        .unwrap()
+        .gui_children_range;
+    for (sibling_idx, arena_idx) in (range.0..range.1).enumerate() {
+        let child = Arc::clone(&scratch.gui_children_arena[arena_idx as usize]);
+        let props = ensure_gui_props(ctx, &child, &child, scratch);
+        if !props.visible {
+            continue;
+        }
+        let Ok(b) = box_for_scratch(ctx, &child, display, scratch, None, 0) else {
+            continue;
+        };
+        if !b.attached {
+            continue;
+        }
+        let z = props.z_index;
+        let dfs_order = *dfs_counter;
+        *dfs_counter += 1;
+        if z_behavior == 1 {
+            scratch.sibling_path.push((z, sibling_idx));
+        }
+        let contains = box_contains_point(b, px, py);
+        if contains {
+            let path_range = if z_behavior == 1 {
+                let start = scratch.hit_paths.len() as u32;
+                scratch.hit_paths.extend_from_slice(&scratch.sibling_path);
+                let end = scratch.hit_paths.len() as u32;
+                (start, end)
+            } else {
+                (0, 0)
+            };
+            scratch.hits.push(GuiHit {
+                display_order,
+                screen_order,
+                z_behavior,
+                global_z: z,
+                dfs_order,
+                path_range,
+                id: Arc::clone(&child),
+            });
+        }
+        let mut next_clip = clip_rect;
+        if props.clips_descendants {
+            if !contains {
+                if z_behavior == 1 {
+                    scratch.sibling_path.pop();
+                }
+                continue;
+            }
+            if b.rotation == 0. {
+                let rect = [b.x, b.y, b.x + b.w, b.y + b.h];
+                next_clip = Some(match next_clip {
+                    Some(old) => [
+                        old[0].max(rect[0]),
+                        old[1].max(rect[1]),
+                        old[2].min(rect[2]),
+                        old[3].min(rect[3]),
+                    ],
+                    None => rect,
+                });
+            }
+        }
+        collect_gui_hits(
+            ctx,
+            &child,
+            px,
+            py,
+            display,
+            scratch,
+            display_order,
+            screen_order,
+            z_behavior,
+            dfs_counter,
+            next_clip,
+            depth + 1,
+        );
+        if z_behavior == 1 {
+            scratch.sibling_path.pop();
+        }
+    }
+}
+
+/// Overlapping GUI objects at a screen point, topmost first (by display order,
+/// ZIndexBehavior, and creation/layout order).
 fn gui_objects_at_position(
     lua: &mlua::Lua,
     ctx: &WorldRef,
     id: &str,
     args: mlua::MultiValue,
 ) -> mlua::Result<mlua::MultiValue> {
-    if class(ctx, id) != "PlayerGui" {
-        return Err(err("GetGuiObjectsAtPosition requires PlayerGui"));
+    if !class_is(ctx, id, "CoreGui") && !world::is_a(ctx, id, "BasePlayerGui") {
+        return Err(err("GetGuiObjectsAtPosition requires BasePlayerGui"));
     }
-    let args: Vec<mlua::Value> = args.into_iter().collect();
-    if args.len() != 2 {
+    let mut iter = args.into_iter();
+    let (Some(arg0), Some(arg1), None) = (iter.next(), iter.next(), iter.next()) else {
         return Err(err("GetGuiObjectsAtPosition expects x and y"));
-    }
-    let coord = |v: &mlua::Value| -> mlua::Result<f64> {
-        match v {
-            mlua::Value::Integer(n) => Ok(*n as f64),
-            mlua::Value::Number(n) => Ok(*n),
-            _ => Err(err("GUI position must be a number")),
-        }
     };
-    let px = coord(&args[0])?;
-    let py = coord(&args[1])?;
-    let display = display(ctx);
-    let mut hits: Vec<(i64, i64, String)> = Vec::new();
-    let mut cache = HashMap::new();
-    for child in super::world::descendants(ctx, id) {
-        if !world::is_a(ctx, &child, "GuiObject") || !is_visible(ctx, &child) {
-            continue;
-        }
-        let Ok(b) = box_for(ctx, &child, &display, &mut cache, &mut HashSet::new(), 0) else {
-            continue;
+    let coord = |v: &mlua::Value| -> mlua::Result<f64> {
+        let n = match v {
+            mlua::Value::Integer(n) => *n as f64,
+            mlua::Value::Number(n) => *n,
+            _ => return Err(err("GUI position must be a number")),
         };
-        if !b.attached || b.w <= 0. || b.h <= 0. {
-            continue;
+        if !n.is_finite() {
+            return Err(err("GUI position must be finite"));
         }
-        if px < b.x || py < b.y || px > b.x + b.w || py > b.y + b.h {
-            continue;
-        }
-        let z = super::gui::number(&prop(ctx, &child, "ZIndex", json!(1)), 1.) as i64;
-        let mut depth = 0;
-        hits.push((z, depth, child));
-        depth += 1;
-    }
-    hits.sort_by(|a, b| b.0.cmp(&a.0));
-    // The engine returns a single array of GuiObjects, topmost first.
+        Ok(n)
+    };
+    let px = coord(&arg0)?;
+    let py = coord(&arg1)?;
+    let (disp, root_children) = {
+        let world = ctx.borrow();
+        (DisplayInfo::from_world(&world), world.live_children(id))
+    };
     let array = lua.create_table()?;
-    for (index, (_, _, child)) in hits.into_iter().take(64).enumerate() {
-        array.set(index + 1, world::instance(lua, ctx, &child)?)?;
-    }
-    Ok(mlua::MultiValue::from_vec(vec![mlua::Value::Table(array)]))
+    with_layout_scratch(|scratch| -> mlua::Result<()> {
+        let mut screen_order = 0usize;
+        for screen_gui in root_children {
+            if world::is_synthetic_attribute_holder_id(&screen_gui) {
+                continue;
+            }
+            let current_order = screen_order;
+            screen_order += 1;
+            let is_sg = class_is(ctx, &screen_gui, "ScreenGui")
+                || world::is_a(ctx, &screen_gui, "ScreenGui");
+            if !is_sg || !read_bool(ctx, &screen_gui, "Enabled", true) {
+                continue;
+            }
+            let Ok(sg_box) = box_for_scratch(ctx, &screen_gui, disp, scratch, None, 0) else {
+                continue;
+            };
+            if !sg_box.attached {
+                continue;
+            }
+            let (display_order, z_behavior, sg_shared) = {
+                let world = ctx.borrow();
+                let d_order = read_prop_parsed(&world, &screen_gui, "DisplayOrder", |v| {
+                    v.as_f64().filter(|n| n.is_finite())
+                })
+                .unwrap_or(0.)
+                .floor() as i64;
+                let z_beh =
+                    read_prop_parsed(&world, &screen_gui, "ZIndexBehavior", enum_value).unwrap_or(0);
+                let shared = world
+                    .nodes
+                    .shared_id(&screen_gui)
+                    .unwrap_or_else(|| Arc::from(screen_gui.as_str()));
+                (d_order, z_beh, shared)
+            };
+            let mut dfs_counter = 0usize;
+            scratch.sibling_path.clear();
+            collect_gui_hits(
+                ctx,
+                &sg_shared,
+                px,
+                py,
+                disp,
+                scratch,
+                display_order,
+                current_order,
+                z_behavior,
+                &mut dfs_counter,
+                None,
+                0,
+            );
+        }
+        let hit_paths = &scratch.hit_paths;
+        scratch.hits.sort_by(|a, b| {
+            b.display_order
+                .cmp(&a.display_order)
+                .then_with(|| b.screen_order.cmp(&a.screen_order))
+                .then_with(|| {
+                    if a.z_behavior == 1 {
+                        let bp = &hit_paths[b.path_range.0 as usize..b.path_range.1 as usize];
+                        let ap = &hit_paths[a.path_range.0 as usize..a.path_range.1 as usize];
+                        bp.cmp(ap)
+                    } else {
+                        b.global_z
+                            .cmp(&a.global_z)
+                            .then_with(|| b.dfs_order.cmp(&a.dfs_order))
+                    }
+                })
+        });
+        for (index, hit) in scratch.hits.iter().take(MAX_GUI).enumerate() {
+            array.set(index + 1, world::instance(lua, ctx, &hit.id)?)?;
+        }
+        Ok(())
+    })?;
+    let mut out = mlua::MultiValue::new();
+    out.push_back(mlua::Value::Table(array));
+    Ok(out)
 }
 
 fn gui_service_noop(
@@ -1982,28 +3917,316 @@ fn get_gui_inset(
     id: &str,
     _args: mlua::MultiValue,
 ) -> mlua::Result<mlua::MultiValue> {
-    if class(ctx, id) != "GuiService" {
+    if !class_is(ctx, id, "GuiService") {
         return Err(err("GetGuiInset requires GuiService"));
     }
-    let d = display(ctx);
-    let insets = d
-        .get("core_insets")
-        .or_else(|| d.get("device_insets"))
-        .and_then(Json::as_array)
-        .filter(|a| a.len() == 4)
-        .map(|a| {
-            [
-                number(&a[0], 0.),
-                number(&a[1], 0.),
-                number(&a[2], 0.),
-                number(&a[3], 0.),
-            ]
-        })
-        .unwrap_or([0.; 4]);
+    let insets = {
+        let world = ctx.borrow();
+        match world.snapshot.get("display") {
+            Some(d) => DisplayInfo::parse_insets(d.get("core_insets"))
+                .or_else(|| DisplayInfo::parse_insets(d.get("device_insets")))
+                .unwrap_or([0.; 4]),
+            None => [0.; 4],
+        }
+    };
     Ok(mlua::MultiValue::from_vec(vec![
         super::values::from_json(lua, &json!({"$vector2":[insets[0],insets[1]]}))?,
         super::values::from_json(lua, &json!({"$vector2":[insets[2],insets[3]]}))?,
     ]))
+}
+
+fn get_screen_resolution(
+    lua: &mlua::Lua,
+    ctx: &WorldRef,
+    id: &str,
+    _args: mlua::MultiValue,
+) -> mlua::Result<mlua::MultiValue> {
+    if !class_is(ctx, id, "GuiService") {
+        return Err(err("GetScreenResolution requires GuiService"));
+    }
+    let size = {
+        let world = ctx.borrow();
+        world
+            .snapshot
+            .get("display")
+            .and_then(|d| DisplayInfo::from_json(d).size)
+            .filter(|[w, h]| *w > 0. && *h > 0.)
+    }
+    .or_else(|| {
+        let cam_id = super::camera::current_camera(ctx)?;
+        if let Some([vw, vh]) = read_vec2(ctx, &cam_id, "ViewportSize") {
+            if vw > 1. || vh > 1. {
+                return Some([vw, vh]);
+            }
+        }
+        let [vw, vh] = super::camera::viewport_size(ctx, &cam_id);
+        (vw > 1. || vh > 1.).then_some([vw, vh])
+    })
+    .unwrap_or([1920.0, 1080.0]);
+    Ok(mlua::MultiValue::from_vec(vec![display_vector(
+        lua, size[0], size[1],
+    )?]))
+}
+
+fn resolve_page_layout_pages(ctx: &WorldRef, layout_id: &str) -> Result<(Vec<String>, Option<usize>), String> {
+    let Some(container) = parent(ctx, layout_id) else {
+        return Ok((Vec::new(), None));
+    };
+    let sort = read_enum(ctx, layout_id, "SortOrder", 0);
+    if sort == 1 {
+        return Err("UIPageLayout custom sorting is unavailable".into());
+    }
+    let raw_children = ctx.borrow().live_children(&container);
+    let mut pages: Vec<(String, String, f64)> = Vec::new();
+    for child in raw_children {
+        if world::is_synthetic_attribute_holder_id(&child) || !fast_is_gui_object(ctx, &child) {
+            continue;
+        }
+        if !read_bool(ctx, &child, "Visible", true) {
+            continue;
+        }
+        let name = if sort == 0 {
+            header_name_string(ctx, &child)
+        } else {
+            String::new()
+        };
+        let order = if sort == 2 {
+            read_f64(ctx, &child, "LayoutOrder", 0.)
+        } else {
+            0.
+        };
+        pages.push((child, name, order));
+    }
+    pages.sort_by(|a, b| match sort {
+        0 => a.1.cmp(&b.1),
+        2 => a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal),
+        _ => std::cmp::Ordering::Equal,
+    });
+    let page_ids: Vec<String> = pages.into_iter().map(|(id, _, _)| id).collect();
+    if page_ids.is_empty() {
+        return Ok((page_ids, None));
+    }
+    let active_idx = {
+        let world = ctx.borrow();
+        if !world.nodes.is_materialized(layout_id) {
+            0
+        } else {
+            let saved_id = read_prop_parsed(&world, layout_id, "__rove_current_page", |v| {
+                v.as_str().map(str::to_owned)
+            });
+            if let Some(ref sid) = saved_id {
+                if let Some(pos) = page_ids.iter().position(|p| p == sid) {
+                    pos
+                } else {
+                    let saved_idx = read_prop_parsed(
+                        &world,
+                        layout_id,
+                        "__rove_current_page_index",
+                        Json::as_u64,
+                    )
+                    .unwrap_or(0) as usize;
+                    saved_idx.min(page_ids.len() - 1)
+                }
+            } else {
+                0
+            }
+        }
+    };
+    Ok((page_ids, Some(active_idx)))
+}
+
+fn transition_page_layout(
+    lua: &mlua::Lua,
+    ctx: &WorldRef,
+    layout_id: &str,
+    pages: &[String],
+    old_idx: usize,
+    new_idx: usize,
+) -> mlua::Result<()> {
+    let Some(new_page_id) = pages.get(new_idx) else {
+        return Ok(());
+    };
+    {
+        let mut world = ctx.borrow_mut();
+        let data = world
+            .nodes
+            .data_mut(layout_id)
+            .ok_or_else(|| err("UIPageLayout disappeared"))?;
+        data.local_overrides
+            .insert("__rove_current_page".into(), json!(new_page_id));
+        data.local_overrides
+            .insert("__rove_current_page_index".into(), json!(new_idx));
+    }
+    if old_idx != new_idx && lua.app_data_ref::<super::signals::SignalHubRef>().is_some() {
+        let old_page_id = &pages[old_idx];
+        world::emit_property_changed_direct(lua, ctx, layout_id, "CurrentPage")?;
+        let old_inst = world::instance(lua, ctx, old_page_id)?;
+        let new_inst = world::instance(lua, ctx, new_page_id)?;
+        super::signals::fire(
+            lua,
+            ctx,
+            layout_id,
+            "PageLeave",
+            mlua::MultiValue::from_vec(vec![old_inst]),
+        )?;
+        super::signals::fire(
+            lua,
+            ctx,
+            layout_id,
+            "PageEnter",
+            mlua::MultiValue::from_vec(vec![new_inst.clone()]),
+        )?;
+        super::signals::fire(
+            lua,
+            ctx,
+            layout_id,
+            "Stopped",
+            mlua::MultiValue::from_vec(vec![new_inst]),
+        )?;
+    }
+    Ok(())
+}
+
+fn page_layout_current_page(
+    lua: &mlua::Lua,
+    ctx: &WorldRef,
+    id: &str,
+) -> mlua::Result<Option<mlua::Value>> {
+    if !class_is(ctx, id, "UIPageLayout") {
+        return Ok(None);
+    }
+    let (pages, active) = resolve_page_layout_pages(ctx, id).map_err(err)?;
+    match active.and_then(|idx| pages.get(idx)) {
+        Some(page_id) => world::instance(lua, ctx, page_id).map(Some),
+        None => Ok(Some(mlua::Value::Nil)),
+    }
+}
+
+fn readonly_current_page(
+    _: &mlua::Lua,
+    ctx: &WorldRef,
+    id: &str,
+    _: mlua::Value,
+) -> mlua::Result<bool> {
+    if class_is(ctx, id, "UIPageLayout") {
+        return Err(err("CurrentPage is read-only"));
+    }
+    Ok(false)
+}
+
+fn page_layout_next(
+    lua: &mlua::Lua,
+    ctx: &WorldRef,
+    id: &str,
+    _args: mlua::MultiValue,
+) -> mlua::Result<mlua::MultiValue> {
+    if !class_is(ctx, id, "UIPageLayout") {
+        return Err(err("Next requires UIPageLayout"));
+    }
+    let (pages, Some(cur)) = resolve_page_layout_pages(ctx, id).map_err(err)? else {
+        return Ok(mlua::MultiValue::new());
+    };
+    let circular = read_bool(ctx, id, "Circular", false);
+    let target = if cur + 1 < pages.len() {
+        cur + 1
+    } else if circular {
+        0
+    } else {
+        cur
+    };
+    transition_page_layout(lua, ctx, id, &pages, cur, target)?;
+    Ok(mlua::MultiValue::new())
+}
+
+fn page_layout_previous(
+    lua: &mlua::Lua,
+    ctx: &WorldRef,
+    id: &str,
+    _args: mlua::MultiValue,
+) -> mlua::Result<mlua::MultiValue> {
+    if !class_is(ctx, id, "UIPageLayout") {
+        return Err(err("Previous requires UIPageLayout"));
+    }
+    let (pages, Some(cur)) = resolve_page_layout_pages(ctx, id).map_err(err)? else {
+        return Ok(mlua::MultiValue::new());
+    };
+    let circular = read_bool(ctx, id, "Circular", false);
+    let target = if cur > 0 {
+        cur - 1
+    } else if circular {
+        pages.len() - 1
+    } else {
+        0
+    };
+    transition_page_layout(lua, ctx, id, &pages, cur, target)?;
+    Ok(mlua::MultiValue::new())
+}
+
+fn page_layout_jump_to(
+    lua: &mlua::Lua,
+    ctx: &WorldRef,
+    id: &str,
+    args: mlua::MultiValue,
+) -> mlua::Result<mlua::MultiValue> {
+    if !class_is(ctx, id, "UIPageLayout") {
+        return Err(err("JumpTo requires UIPageLayout"));
+    }
+    let mut iter = args.into_iter();
+    let (Some(arg0), None) = (iter.next(), iter.next()) else {
+        return Err(err("JumpTo expects a GuiObject Instance"));
+    };
+    let Some(page_id) = world::instance_id(&arg0) else {
+        return Err(err("JumpTo expects a GuiObject Instance"));
+    };
+    if !world::instance_belongs_to(&arg0, ctx)
+        || !ctx.borrow().nodes.is_live(&page_id)
+        || !fast_is_gui_object(ctx, &page_id)
+    {
+        return Err(err("JumpTo expects a live GuiObject Instance"));
+    }
+    let (pages, Some(cur)) = resolve_page_layout_pages(ctx, id).map_err(err)? else {
+        return Ok(mlua::MultiValue::new());
+    };
+    if let Some(target) = pages.iter().position(|p| p == &page_id) {
+        transition_page_layout(lua, ctx, id, &pages, cur, target)?;
+    }
+    Ok(mlua::MultiValue::new())
+}
+
+fn page_layout_jump_to_index(
+    lua: &mlua::Lua,
+    ctx: &WorldRef,
+    id: &str,
+    args: mlua::MultiValue,
+) -> mlua::Result<mlua::MultiValue> {
+    if !class_is(ctx, id, "UIPageLayout") {
+        return Err(err("JumpToIndex requires UIPageLayout"));
+    }
+    let mut iter = args.into_iter();
+    let (Some(arg0), None) = (iter.next(), iter.next()) else {
+        return Err(err("JumpToIndex expects a numeric index"));
+    };
+    let raw_index = match arg0 {
+        mlua::Value::Integer(n) => n as f64,
+        mlua::Value::Number(n) => n,
+        _ => return Err(err("JumpToIndex expects a numeric index")),
+    };
+    if !raw_index.is_finite() {
+        return Err(err("JumpToIndex index must be finite"));
+    }
+    let index = raw_index.trunc() as i64;
+    let (pages, Some(cur)) = resolve_page_layout_pages(ctx, id).map_err(err)? else {
+        return Ok(mlua::MultiValue::new());
+    };
+    let len = pages.len() as i64;
+    let circular = read_bool(ctx, id, "Circular", false);
+    let target = if circular {
+        index.rem_euclid(len) as usize
+    } else {
+        index.clamp(0, len - 1) as usize
+    };
+    transition_page_layout(lua, ctx, id, &pages, cur, target)?;
+    Ok(mlua::MultiValue::new())
 }
 
 fn apply_layout(
@@ -2012,8 +4235,16 @@ fn apply_layout(
     id: &str,
     _args: mlua::MultiValue,
 ) -> mlua::Result<mlua::MultiValue> {
-    if !matches!(class(ctx, id).as_str(), "UIListLayout" | "UIGridLayout") {
-        return Err(err("ApplyLayout requires UIListLayout or UIGridLayout"));
+    let valid = ctx.borrow().nodes.class_name(id).is_some_and(|c| {
+        matches!(
+            c,
+            "UIListLayout" | "UIGridLayout" | "UIPageLayout" | "UITableLayout"
+        )
+    });
+    if !valid {
+        return Err(err(
+            "ApplyLayout requires UIListLayout, UIGridLayout, UIPageLayout, or UITableLayout",
+        ));
     }
     // Layout is derived lazily from the current world, so resolving content
     // size performs the same bounded layout pass used by all geometry reads.
@@ -2021,17 +4252,21 @@ fn apply_layout(
     Ok(mlua::MultiValue::new())
 }
 fn is_descendant(ctx: &WorldRef, id: &str, ancestor: &str) -> bool {
-    let mut cur = Some(id.to_owned());
+    if id == ancestor {
+        return true;
+    }
+    let world = ctx.borrow();
+    let mut cur = world.nodes.parent(id).flatten();
     let mut seen = 0;
     while let Some(node) = cur {
         if node == ancestor {
             return true;
         }
+        seen += 1;
         if seen >= MAX_DEPTH {
             return false;
         }
-        seen += 1;
-        cur = parent(ctx, &node)
+        cur = world.nodes.parent(&node).flatten();
     }
     false
 }
@@ -2047,93 +4282,94 @@ fn part_position(ctx: &WorldRef, id: &str) -> Option<Json> {
 fn part_frame(ctx: &WorldRef, id: &str) -> Json {
     prop(ctx, id, "CFrame", Json::Null)
 }
-fn scroll_canvas_extent(ctx: &WorldRef, id: &str, outer: Box2) -> [f64; 2] {
-    let (sx, sy) = udim2(&prop(
-        ctx,
-        id,
-        "CanvasSize",
-        json!({"$udim2":[{"$udim":[0,0]},{"$udim":[0,2]}]}),
-    ))
-    .unwrap_or(([0., 0.], [0., 2.]));
+fn scroll_canvas_extent_scratch(
+    ctx: &WorldRef,
+    id: &str,
+    id_shared: &Arc<str>,
+    outer: Box2,
+    scratch: &mut LayoutScratch,
+) -> [f64; 2] {
+    let (sx, sy) = {
+        let world = ctx.borrow();
+        read_prop_parsed(&world, id, "CanvasSize", udim2).unwrap_or(([0., 0.], [0., 2.]))
+    };
     let mut extent = [
         (sx[0] * outer.w + sx[1] * outer.scale).max(0.),
         (sy[0] * outer.h + sy[1] * outer.scale).max(0.),
     ];
-    let automatic = enum_value(&prop(
-        ctx,
-        id,
-        "AutomaticCanvasSize",
-        json!({"$enum":{"value":0}}),
-    ))
-    .unwrap_or(0);
+    let automatic = read_enum(ctx, id, "AutomaticCanvasSize", 0);
     if automatic == 0 {
         return extent;
     }
+    ensure_modifiers(ctx, id, id_shared, scratch);
+    let (padding_id, list_id, grid_id, children_range) = {
+        let m = scratch.modifiers.get(id_shared.as_ref()).unwrap();
+        (
+            m.padding.clone(),
+            m.list_layout.clone(),
+            m.grid_layout.clone(),
+            m.gui_children_range,
+        )
+    };
     let mut area = outer;
     let mut pad = [0.; 4];
-    if let Some(padding) = component(ctx, id, "UIPadding") {
-        pad[0] = udim(
-            &prop(ctx, &padding, "PaddingLeft", json!({"$udim":[0,0]})),
-            outer.w,
-            outer.scale,
-        )
-        .unwrap_or(0.);
-        pad[1] = udim(
-            &prop(ctx, &padding, "PaddingRight", json!({"$udim":[0,0]})),
-            outer.w,
-            outer.scale,
-        )
-        .unwrap_or(0.);
-        pad[2] = udim(
-            &prop(ctx, &padding, "PaddingTop", json!({"$udim":[0,0]})),
-            outer.h,
-            outer.scale,
-        )
-        .unwrap_or(0.);
-        pad[3] = udim(
-            &prop(ctx, &padding, "PaddingBottom", json!({"$udim":[0,0]})),
-            outer.h,
-            outer.scale,
-        )
-        .unwrap_or(0.);
+    if let Some(ref padding) = padding_id {
+        pad[0] = read_udim(ctx, padding, "PaddingLeft", outer.w, outer.scale).unwrap_or(0.);
+        pad[1] = read_udim(ctx, padding, "PaddingRight", outer.w, outer.scale).unwrap_or(0.);
+        pad[2] = read_udim(ctx, padding, "PaddingTop", outer.h, outer.scale).unwrap_or(0.);
+        pad[3] = read_udim(ctx, padding, "PaddingBottom", outer.h, outer.scale).unwrap_or(0.);
         area.x += pad[0];
         area.y += pad[2];
         area.w = (area.w - pad[0] - pad[1]).max(0.);
         area.h = (area.h - pad[2] - pad[3]).max(0.);
     }
     let mut content = [pad[0], pad[2]];
-    if let Some(layout) = component(ctx, id, "UIListLayout") {
-        let direction = enum_value(&prop(
+    if let Some(ref layout) = list_id {
+        let direction = read_enum(ctx, layout, "FillDirection", 1);
+        let gap = read_udim(
             ctx,
-            &layout,
-            "FillDirection",
-            json!({"$enum":{"value":1}}),
-        ))
-        .unwrap_or(1);
-        let gap = udim(
-            &prop(ctx, &layout, "Padding", json!({"$udim":[0,0]})),
+            layout,
+            "Padding",
             if direction == 0 { area.w } else { area.h },
             area.scale,
         )
         .unwrap_or(0.);
-        let wraps = flag(&prop(ctx, &layout, "Wraps", json!(false)), false);
+        let wraps = read_bool(ctx, layout, "Wraps", false);
         let mut lines: Vec<(f64, f64)> = Vec::new();
         let mut main = 0.;
         let mut cross = 0.;
-        for child in world::children(ctx, id) {
-            if !world::is_a(ctx, &child, "GuiObject")
-                || !flag(&prop(ctx, &child, "Visible", json!(true)), true)
-            {
+        for idx in children_range.0..children_range.1 {
+            let child = Arc::clone(&scratch.gui_children_arena[idx as usize]);
+            let child_props = ensure_gui_props(ctx, &child, &child, scratch);
+            if !child_props.visible {
                 continue;
             }
-            let Some((sx, sy)) = read_udim2(ctx, &child, "Size") else {
+            let Some((sx, sy)) = child_props.size else {
                 continue;
             };
-            let scale = component(ctx, &child, "UIScale")
-                .map(|item| number(&prop(ctx, &item, "Scale", json!(1)), 1.))
-                .unwrap_or(1.);
-            let w = (sx[0] * area.w + sx[1] * area.scale).max(0.) * scale;
-            let h = (sy[0] * area.h + sy[1] * area.scale).max(0.) * scale;
+            ensure_modifiers(ctx, &child, &child, scratch);
+            let (scale, child_sc, child_aspect) = {
+                let m = scratch.modifiers.get(child.as_ref()).unwrap();
+                (
+                    if m.ui_scale.is_finite() && m.ui_scale >= 0. {
+                        m.ui_scale
+                    } else {
+                        1.
+                    },
+                    m.size_constraint,
+                    m.aspect_constraint,
+                )
+            };
+            let mut w = (sx[0] * area.w + sx[1] * area.scale).max(0.) * scale;
+            let mut h = (sy[0] * area.h + sy[1] * area.scale).max(0.) * scale;
+            if let Some(sc) = child_sc {
+                let (min, max) = sc.bounds_at_scale(area.scale * scale);
+                w = w.clamp(min[0], max[0]);
+                h = h.clamp(min[1], max[1]);
+            }
+            if let Some(aspect) = child_aspect {
+                let _ = apply_aspect_ratio_mod(aspect, &mut w, &mut h, true);
+            }
             let m = if direction == 0 { w } else { h };
             let c = if direction == 0 { h } else { w };
             if wraps
@@ -2160,39 +4396,27 @@ fn scroll_canvas_extent(ctx: &WorldRef, id: &str, outer: Box2) -> [f64; 2] {
         };
         content[0] = w + pad[0];
         content[1] = h + pad[2];
-    } else if let Some(layout) = component(ctx, id, "UIGridLayout") {
-        let (x, y) = udim2(&prop(
-            ctx,
-            &layout,
-            "CellSize",
-            json!({"$udim2":[{"$udim":[0,100]},{"$udim":[0,100]}]}),
-        ))
-        .unwrap_or(([0., 100.], [0., 100.]));
-        let (px, py) = udim2(&prop(
-            ctx,
-            &layout,
-            "CellPadding",
-            json!({"$udim2":[{"$udim":[0,5]},{"$udim":[0,5]}]}),
-        ))
-        .unwrap_or(([0., 5.], [0., 5.]));
+    } else if let Some(ref layout) = grid_id {
+        let (x, y, px, py) = {
+            let world = ctx.borrow();
+            let cs = read_prop_parsed(&world, layout, "CellSize", udim2)
+                .unwrap_or(([0., 100.], [0., 100.]));
+            let cp = read_prop_parsed(&world, layout, "CellPadding", udim2)
+                .unwrap_or(([0., 5.], [0., 5.]));
+            (cs.0, cs.1, cp.0, cp.1)
+        };
         let cw = (x[0] * area.w + x[1] * area.scale).max(0.);
         let ch = (y[0] * area.h + y[1] * area.scale).max(0.);
         let dx = px[0] * area.w + px[1] * area.scale;
         let dy = py[0] * area.h + py[1] * area.scale;
-        let count = world::children(ctx, id)
-            .into_iter()
-            .filter(|child| {
-                world::is_a(ctx, child, "GuiObject")
-                    && flag(&prop(ctx, child, "Visible", json!(true)), true)
-            })
-            .count();
-        let direction = enum_value(&prop(
-            ctx,
-            &layout,
-            "FillDirection",
-            json!({"$enum":{"value":0}}),
-        ))
-        .unwrap_or(0);
+        let mut count = 0usize;
+        for idx in children_range.0..children_range.1 {
+            let child = Arc::clone(&scratch.gui_children_arena[idx as usize]);
+            if ensure_gui_props(ctx, &child, &child, scratch).visible {
+                count += 1;
+            }
+        }
+        let direction = read_enum(ctx, layout, "FillDirection", 0);
         let (main_size, cell, gap) = if direction == 0 {
             (area.w, cw, dx)
         } else {
@@ -2203,7 +4427,7 @@ fn scroll_canvas_extent(ctx: &WorldRef, id: &str, outer: Box2) -> [f64; 2] {
         } else {
             count.max(1)
         };
-        let limit = number(&prop(ctx, &layout, "FillDirectionMaxCells", json!(0)), 0.);
+        let limit = read_f64(ctx, layout, "FillDirectionMaxCells", 0.);
         let cap = if limit > 0. {
             capacity.min(limit as usize)
         } else {
@@ -2227,40 +4451,48 @@ fn scroll_canvas_extent(ctx: &WorldRef, id: &str, outer: Box2) -> [f64; 2] {
             rows as f64 * ch + (rows - 1) as f64 * dy
         }) + pad[2];
     } else {
-        for child in world::children(ctx, id) {
-            if !world::is_a(ctx, &child, "GuiObject")
-                || !flag(&prop(ctx, &child, "Visible", json!(true)), true)
-            {
+        for idx in children_range.0..children_range.1 {
+            let child = Arc::clone(&scratch.gui_children_arena[idx as usize]);
+            let child_props = ensure_gui_props(ctx, &child, &child, scratch);
+            if !child_props.visible {
                 continue;
             }
-            let (size_x, size_y) = match read_udim2(ctx, &child, "Size") {
-                Some(v) => v,
-                None => continue,
+            let (Some((size_x, size_y)), Some((pos_x, pos_y))) =
+                (child_props.size, child_props.position)
+            else {
+                continue;
             };
-            let (pos_x, pos_y) = match read_udim2(ctx, &child, "Position") {
-                Some(v) => v,
-                None => continue,
+            ensure_modifiers(ctx, &child, &child, scratch);
+            let (own_scale, child_sc, child_aspect) = {
+                let m = scratch.modifiers.get(child.as_ref()).unwrap();
+                (
+                    if m.ui_scale.is_finite() && m.ui_scale >= 0. {
+                        m.ui_scale
+                    } else {
+                        1.
+                    },
+                    m.size_constraint,
+                    m.aspect_constraint,
+                )
             };
-            let own_scale = component(ctx, &child, "UIScale")
-                .map(|scale| number(&prop(ctx, &scale, "Scale", json!(1)), 1.))
-                .unwrap_or(1.);
-            let constraint = enum_value(&prop(
-                ctx,
-                &child,
-                "SizeConstraint",
-                json!({"$enum":{"value":0}}),
-            ))
-            .unwrap_or(0);
-            let w = (size_x[0] * (if constraint == 2 { area.h } else { area.w })
+            let constraint = child_props.size_constraint;
+            let mut w = (size_x[0] * (if constraint == 2 { area.h } else { area.w })
                 + size_x[1] * area.scale)
                 .max(0.)
                 * own_scale;
-            let h = (size_y[0] * (if constraint == 1 { area.w } else { area.h })
+            let mut h = (size_y[0] * (if constraint == 1 { area.w } else { area.h })
                 + size_y[1] * area.scale)
                 .max(0.)
                 * own_scale;
-            let anchor = vector2(&prop(ctx, &child, "AnchorPoint", json!({"$vector2":[0,0]})))
-                .unwrap_or([0.; 2]);
+            if let Some(sc) = child_sc {
+                let (min, max) = sc.bounds_at_scale(area.scale * own_scale);
+                w = w.clamp(min[0], max[0]);
+                h = h.clamp(min[1], max[1]);
+            }
+            if let Some(aspect) = child_aspect {
+                let _ = apply_aspect_ratio_mod(aspect, &mut w, &mut h, true);
+            }
+            let anchor = child_props.anchor;
             let x = pos_x[0] * area.w + pos_x[1] * area.scale - anchor[0] * w;
             let y = pos_y[0] * area.h + pos_y[1] * area.scale - anchor[1] * h;
             content[0] = content[0].max(pad[0] + x + w);
@@ -2312,19 +4544,14 @@ fn project_parts(ctx: &WorldRef, ids: &[String], frame: &mut Json, bytes: &mut u
         let Some(size) = ctx
             .borrow()
             .nodes
-            .get(&id)
-            .map(|_| prop(ctx, &id, "Size", Json::Null))
+            .contains_key(&id)
+            .then(|| prop(ctx, &id, "Size", Json::Null))
             .filter(|v| v.get("$vector3").is_some())
         else {
             increment(frame, "skippedParts");
             continue;
         };
-        let name = ctx
-            .borrow()
-            .nodes
-            .get(&id)
-            .map(|n| n.name.clone())
-            .unwrap_or_default();
+        let name = header_name_string(ctx, &id);
         let cls = class(ctx, &id);
         let own = local
             .as_ref()
@@ -2451,7 +4678,19 @@ pub fn install(lua: &mlua::Lua, ctx: &WorldRef) -> mlua::Result<()> {
     world::register_setter(ctx, "CursorPosition", set_cursor_position);
     world::register_setter(ctx, "SelectionStart", set_selection_start);
     world::register_setter(ctx, "CanvasPosition", set_canvas_position);
+    world::register_getter(ctx, "CurrentPage", page_layout_current_page);
+    world::register_setter(ctx, "CurrentPage", readonly_current_page);
+    world::register_getter(ctx, "AutoSelectGuiEnabled", get_gui_service_auto_select);
+    world::register_setter(ctx, "AutoSelectGuiEnabled", set_gui_service_auto_select);
+    world::register_getter(ctx, "SelectedObject", get_gui_service_selected_object);
+    world::register_setter(ctx, "SelectedObject", set_gui_service_selected_object);
     world::register_method(ctx, "GuiService", "GetGuiInset", get_gui_inset);
+    world::register_method(
+        ctx,
+        "GuiService",
+        "GetScreenResolution",
+        get_screen_resolution,
+    );
     for name in [
         "SetGameplayPausedNotificationEnabled",
         "SetMenuIsOpen",
@@ -2462,14 +4701,32 @@ pub fn install(lua: &mlua::Lua, ctx: &WorldRef) -> mlua::Result<()> {
     ] {
         world::register_method(ctx, "GuiService", name, gui_service_noop);
     }
-    world::register_method(ctx, "PlayerGui", "GetGuiObjectsAtPosition", gui_objects_at_position);
+    for class_name in ["BasePlayerGui", "PlayerGui", "CoreGui"] {
+        world::register_method(
+            ctx,
+            class_name,
+            "GetGuiObjectsAtPosition",
+            gui_objects_at_position,
+        );
+    }
+    world::register_method(ctx, "TextBox", "CaptureFocus", textbox_capture_focus);
+    world::register_method(ctx, "TextBox", "ReleaseFocus", textbox_release_focus);
+    world::register_method(ctx, "TextBox", "IsFocused", textbox_is_focused);
+    world::register_getter(ctx, "ZIndexBehavior", get_zindex_behavior);
+    world::register_setter(ctx, "ZIndexBehavior", set_zindex_behavior);
+    for key in ["MinSize", "MaxSize"] {
+        world::register_keyed_getter(ctx, key, get_size_constraint_property);
+        world::register_keyed_setter(ctx, key, set_size_constraint_property);
+    }
+    for key in ["MinTextSize", "MaxTextSize"] {
+        world::register_keyed_getter(ctx, key, get_text_size_constraint_property);
+        world::register_keyed_setter(ctx, key, set_text_size_constraint_property);
+    }
     for key in [
         "TouchControlsEnabled",
-        "AutoSelectGuiEnabled",
         "GuiNavigationEnabled",
         "ReducedMotionEnabled",
         "MenuIsOpen",
-        "SelectedObject",
         "SelectedCoreObject",
         "TopbarInset",
         "ViewportSizeInMM",
@@ -2485,6 +4742,12 @@ pub fn install(lua: &mlua::Lua, ctx: &WorldRef) -> mlua::Result<()> {
     world::register_method(ctx, "GuiService", "IsTenFootInterface", is_ten_foot_interface);
     world::register_method(ctx, "UIListLayout", "ApplyLayout", apply_layout);
     world::register_method(ctx, "UIGridLayout", "ApplyLayout", apply_layout);
+    world::register_method(ctx, "UIPageLayout", "ApplyLayout", apply_layout);
+    world::register_method(ctx, "UITableLayout", "ApplyLayout", apply_layout);
+    world::register_method(ctx, "UIPageLayout", "Next", page_layout_next);
+    world::register_method(ctx, "UIPageLayout", "Previous", page_layout_previous);
+    world::register_method(ctx, "UIPageLayout", "JumpTo", page_layout_jump_to);
+    world::register_method(ctx, "UIPageLayout", "JumpToIndex", page_layout_jump_to_index);
     for key in [
         "AbsoluteSize",
         "AbsolutePosition",
@@ -2501,9 +4764,288 @@ pub fn install(lua: &mlua::Lua, ctx: &WorldRef) -> mlua::Result<()> {
     let _ = lua;
     Ok(())
 }
+fn get_zindex_behavior(
+    lua: &mlua::Lua,
+    ctx: &WorldRef,
+    id: &str,
+) -> mlua::Result<Option<mlua::Value>> {
+    if !world::is_a(ctx, id, "LayerCollector") {
+        return Ok(None);
+    }
+    let stored = prop(
+        ctx,
+        id,
+        "ZIndexBehavior",
+        json!({"$enum":{"type":"ZIndexBehavior","name":"Global","value":0}}),
+    );
+    let value = match enum_value(&stored).unwrap_or(0) {
+        1 => json!({"$enum":{"type":"ZIndexBehavior","name":"Sibling","value":1}}),
+        _ => json!({"$enum":{"type":"ZIndexBehavior","name":"Global","value":0}}),
+    };
+    super::values::from_json(lua, &value).map(Some)
+}
+fn set_zindex_behavior(
+    lua: &mlua::Lua,
+    ctx: &WorldRef,
+    id: &str,
+    value: mlua::Value,
+) -> mlua::Result<bool> {
+    if !world::is_a(ctx, id, "LayerCollector") {
+        return Ok(false);
+    }
+    let mlua::Value::UserData(ref item) = value else {
+        return Err(err("ZIndexBehavior requires Enum.ZIndexBehavior"));
+    };
+    if !super::enums::enum_item_matches(item, "ZIndexBehavior")? {
+        return Err(err("ZIndexBehavior requires Enum.ZIndexBehavior"));
+    }
+    let encoded = super::values::to_json(lua, &value)?;
+    world::set_property(lua, ctx, id, "ZIndexBehavior", encoded)?;
+    Ok(true)
+}
+fn get_size_constraint_property(
+    lua: &mlua::Lua,
+    ctx: &WorldRef,
+    id: &str,
+    key: &str,
+) -> mlua::Result<Option<mlua::Value>> {
+    if class(ctx, id) != "UISizeConstraint" {
+        return Ok(None);
+    }
+    let default = if key == "MinSize" {
+        json!({"$vector2":[0,0]})
+    } else {
+        json!({"$vector2":[{"$number":"inf"},{"$number":"inf"}]})
+    };
+    let value = prop(ctx, id, key, default);
+    super::values::from_json(lua, &value).map(Some)
+}
+fn set_size_constraint_property(
+    lua: &mlua::Lua,
+    ctx: &WorldRef,
+    id: &str,
+    key: &str,
+    value: mlua::Value,
+) -> mlua::Result<bool> {
+    if class(ctx, id) != "UISizeConstraint" {
+        return Ok(false);
+    }
+    let encoded = super::values::to_json(lua, &value)?;
+    let Some(components) = vector2_or_inf(&encoded) else {
+        return Err(err(format!("{key} requires Vector2")));
+    };
+    let allow_inf = key == "MaxSize";
+    for component in components {
+        if component.is_nan()
+            || component < 0.0
+            || (component.is_infinite() && !allow_inf)
+        {
+            return Err(err(format!(
+                "{key} components must be nonnegative{}",
+                if allow_inf { "" } else { " and finite" }
+            )));
+        }
+    }
+    world::set_property(lua, ctx, id, key, encoded)?;
+    Ok(true)
+}
+fn get_text_size_constraint_property(
+    lua: &mlua::Lua,
+    ctx: &WorldRef,
+    id: &str,
+    key: &str,
+) -> mlua::Result<Option<mlua::Value>> {
+    if class(ctx, id) != "UITextSizeConstraint" {
+        return Ok(None);
+    }
+    let default = if key == "MinTextSize" {
+        json!(1)
+    } else {
+        json!(100)
+    };
+    let value = prop(ctx, id, key, default);
+    super::values::from_json(lua, &value).map(Some)
+}
+fn set_text_size_constraint_property(
+    lua: &mlua::Lua,
+    ctx: &WorldRef,
+    id: &str,
+    key: &str,
+    value: mlua::Value,
+) -> mlua::Result<bool> {
+    if class(ctx, id) != "UITextSizeConstraint" {
+        return Ok(false);
+    }
+    let raw = match value {
+        mlua::Value::Integer(n) => n as f64,
+        mlua::Value::Number(n) => n,
+        _ => return Err(err(format!("{key} requires a number"))),
+    };
+    if !raw.is_finite() {
+        return Err(err(format!("{key} must be finite")));
+    }
+    let clamped = (raw.round() as i64).clamp(1, 1000);
+    world::set_property(lua, ctx, id, key, json!(clamped))?;
+    Ok(true)
+}
+fn textbox_is_focusable(ctx: &WorldRef, id: &str) -> bool {
+    class_is(ctx, id, "TextBox")
+        && ctx.borrow().nodes.is_live(id)
+        && is_visible(ctx, id)
+        && read_bool(ctx, id, "Interactable", true)
+}
+fn fire_textbox_service_signal(
+    lua: &mlua::Lua,
+    ctx: &WorldRef,
+    signal_name: &str,
+    id: &str,
+) -> mlua::Result<()> {
+    let service_id = ctx.borrow().services.get("UserInputService").cloned();
+    if let Some(service_id) = service_id {
+        let alive = ctx.borrow().nodes.is_live(&service_id);
+        if alive {
+            let mut args = mlua::MultiValue::new();
+            args.push_back(world::instance(lua, ctx, id)?);
+            super::signals::fire(lua, ctx, &service_id, signal_name, args)?;
+        }
+    }
+    Ok(())
+}
+fn release_textbox_focus(
+    lua: &mlua::Lua,
+    ctx: &WorldRef,
+    id: &str,
+    submitted: bool,
+) -> mlua::Result<()> {
+    let is_current = ctx.borrow().focused_textbox.as_deref() == Some(id);
+    if !is_current {
+        return Ok(());
+    }
+    {
+        let mut world = ctx.borrow_mut();
+        world.focused_textbox = None;
+        world.focused_text.clear();
+        world.focused_text_revision = world.focused_text_revision.wrapping_add(1);
+        world.focused_editor_revision = world.focused_editor_revision.wrapping_add(1);
+        world.focused_cursor = -1;
+        world.focused_anchor = -1;
+    }
+    let exists = ctx.borrow().nodes.contains_key(id);
+    if exists {
+        let args = mlua::MultiValue::from_vec(vec![
+            mlua::Value::Boolean(submitted),
+            mlua::Value::Nil,
+        ]);
+        super::signals::fire(lua, ctx, id, "FocusLost", args)?;
+        fire_textbox_service_signal(lua, ctx, "TextBoxFocusReleased", id)?;
+    }
+    Ok(())
+}
+fn textbox_capture_focus(
+    lua: &mlua::Lua,
+    ctx: &WorldRef,
+    id: &str,
+    args: mlua::MultiValue,
+) -> mlua::Result<mlua::MultiValue> {
+    if class(ctx, id) != "TextBox" {
+        return Err(err("CaptureFocus requires TextBox"));
+    }
+    if !args.is_empty() {
+        return Err(err("CaptureFocus takes no arguments"));
+    }
+    if !textbox_is_focusable(ctx, id) {
+        if ctx.borrow().focused_textbox.as_deref() == Some(id) {
+            release_textbox_focus(lua, ctx, id, false)?;
+        }
+        return Ok(mlua::MultiValue::new());
+    }
+    let previous = ctx.borrow().focused_textbox.clone();
+    if previous.as_deref() == Some(id) {
+        return Ok(mlua::MultiValue::new());
+    }
+    if let Some(old_id) = previous {
+        release_textbox_focus(lua, ctx, &old_id, false)?;
+    }
+    if !textbox_is_focusable(ctx, id) || ctx.borrow().focused_textbox.as_deref() == Some(id) {
+        return Ok(mlua::MultiValue::new());
+    }
+    if let Some(other_id) = ctx.borrow().focused_textbox.clone() {
+        release_textbox_focus(lua, ctx, &other_id, false)?;
+    }
+    let mut text = prop(ctx, id, "Text", json!(""))
+        .as_str()
+        .unwrap_or("")
+        .to_owned();
+    if flag(&prop(ctx, id, "ClearTextOnFocus", json!(true)), true)
+        && flag(&prop(ctx, id, "TextEditable", json!(true)), true)
+        && !text.is_empty()
+    {
+        world::set_property(lua, ctx, id, "Text", json!(""))?;
+        text.clear();
+    }
+    {
+        let mut world = ctx.borrow_mut();
+        world.focused_textbox = Some(id.to_owned());
+        world.focused_text = text.clone();
+        world.focused_text_revision = world.focused_text_revision.wrapping_add(1);
+        world.focused_editor_revision = 0;
+        world.focused_cursor = text.len().saturating_add(1).min(4097) as i32;
+        world.focused_anchor = -1;
+    }
+    super::signals::fire(lua, ctx, id, "Focused", mlua::MultiValue::new())?;
+    fire_textbox_service_signal(lua, ctx, "TextBoxFocused", id)?;
+    Ok(mlua::MultiValue::new())
+}
+fn textbox_release_focus(
+    lua: &mlua::Lua,
+    ctx: &WorldRef,
+    id: &str,
+    args: mlua::MultiValue,
+) -> mlua::Result<mlua::MultiValue> {
+    if class(ctx, id) != "TextBox" {
+        return Err(err("ReleaseFocus requires TextBox"));
+    }
+    let args: Vec<mlua::Value> = args.into_iter().collect();
+    let submitted = match args.as_slice() {
+        [] | [mlua::Value::Nil] => false,
+        [mlua::Value::Boolean(b)] => *b,
+        _ => return Err(err("ReleaseFocus expects an optional boolean")),
+    };
+    release_textbox_focus(lua, ctx, id, submitted)?;
+    Ok(mlua::MultiValue::new())
+}
+fn textbox_is_focused(
+    _lua: &mlua::Lua,
+    ctx: &WorldRef,
+    id: &str,
+    args: mlua::MultiValue,
+) -> mlua::Result<mlua::MultiValue> {
+    if class(ctx, id) != "TextBox" {
+        return Err(err("IsFocused requires TextBox"));
+    }
+    if !args.is_empty() {
+        return Err(err("IsFocused takes no arguments"));
+    }
+    let focused = if ctx.borrow().focused_textbox.as_deref() == Some(id) {
+        if textbox_is_focusable(ctx, id) {
+            true
+        } else {
+            release_textbox_focus(_lua, ctx, id, false)?;
+            false
+        }
+    } else {
+        false
+    };
+    Ok(mlua::MultiValue::from_vec(vec![mlua::Value::Boolean(
+        focused,
+    )]))
+}
 fn textbox_value(ctx: &WorldRef, id: &str, key: &str) -> Option<i32> {
-    if class(ctx, id) != "TextBox" || ctx.borrow().focused_textbox.as_deref() != Some(id) {
+    if class(ctx, id) != "TextBox" {
         return None;
+    }
+    if ctx.borrow().focused_textbox.as_deref() != Some(id) || !textbox_is_focusable(ctx, id) {
+        return Some(-1);
     }
     let world = ctx.borrow();
     Some(if key == "CursorPosition" {
@@ -2576,7 +5118,7 @@ fn set_canvas_position(
     id: &str,
     value: mlua::Value,
 ) -> mlua::Result<bool> {
-    if class(ctx, id) != "ScrollingFrame" {
+    if !class_is(ctx, id, "ScrollingFrame") {
         return Ok(false);
     }
     let json = super::values::to_json(lua, &value)?;
@@ -2584,19 +5126,26 @@ fn set_canvas_position(
     if requested.iter().any(|v| !v.is_finite()) {
         return Err(err("CanvasPosition must be finite"));
     }
-    let mut cache = HashMap::new();
-    let b = box_for(ctx, id, &display(ctx), &mut cache, &mut HashSet::new(), 0).map_err(err)?;
-    if !flag(&prop(ctx, id, "ScrollingEnabled", json!(true)), true) || b.scale <= 0. {
+    let disp = DisplayInfo::from_world(&ctx.borrow());
+    let (b, canvas) = with_layout_scratch(|scratch| -> Result<(Box2, [f64; 2]), String> {
+        let b = box_for_scratch(ctx, id, disp, scratch, None, 0)?;
+        if b.scale <= 0. {
+            return Ok((b, [0., 0.]));
+        }
+        let shared = shared_id_for(ctx, id);
+        let canvas = scroll_canvas_extent_scratch(ctx, id, &shared, b, scratch);
+        Ok((b, canvas))
+    })
+    .map_err(err)?;
+    if !read_bool(ctx, id, "ScrollingEnabled", true) || b.scale <= 0. {
         return Ok(true);
     }
-    let canvas = scroll_canvas_extent(ctx, id, b);
-    let axes = scrolling_axes(&prop(
-        ctx,
-        id,
-        "ScrollingDirection",
-        json!({"$enum":{"name":"XY","value":4}}),
-    ));
-    let bar = number(&prop(ctx, id, "ScrollBarThickness", json!(12)), 12.).max(0.) * b.scale;
+    let axes = {
+        let world = ctx.borrow();
+        read_prop_parsed(&world, id, "ScrollingDirection", |v| Some(scrolling_axes(v)))
+            .unwrap_or((true, true))
+    };
+    let bar = read_f64(ctx, id, "ScrollBarThickness", 12.).max(0.) * b.scale;
     let mut window = [b.w, b.h];
     let (mut horizontal, mut vertical) = (false, false);
     for _ in 0..4 {
@@ -2624,13 +5173,14 @@ fn set_canvas_position(
     };
     ctx.borrow_mut()
         .nodes
-        .get_mut(id)
+        .data_mut(id)
         .ok_or_else(|| err("scroll target disappeared"))?
         .local_overrides
         .insert("CanvasPosition".into(), json!({"$vector2":[x,y]}));
     Ok(true)
 }
 
+#[cfg(test)]
 fn display(ctx: &WorldRef) -> Json {
     // Headless sessions have no renderer; fall back to a 1920x1080 viewport so
     // absolute UI geometry stays meaningful instead of collapsing to zero.
@@ -2649,10 +5199,10 @@ fn absolute_value(
     id: &str,
     key: &str,
 ) -> mlua::Result<Option<mlua::Value>> {
-    let mut cache = HashMap::new();
     // Layout can be unresolvable before a ScreenGui is parented (the engine
     // reports zero rather than throwing), so fall back to an empty box.
-    let b = box_for(ctx, id, &display(ctx), &mut cache, &mut HashSet::new(), 0)
+    let disp = DisplayInfo::from_world(&ctx.borrow());
+    let b = with_layout_scratch(|scratch| box_for_scratch(ctx, id, disp, scratch, None, 0))
         .unwrap_or_default();
     let value = match key {
         "AbsoluteSize" => json!({"$vector2":[b.w,b.h]}),
@@ -2687,25 +5237,19 @@ fn absolute_canvas_size(
     ctx: &WorldRef,
     id: &str,
 ) -> mlua::Result<Option<mlua::Value>> {
-    if class(ctx, id) != "ScrollingFrame" {
+    if !class_is(ctx, id, "ScrollingFrame") {
         return Ok(None);
     }
-    let b = layout_bounds(ctx, id).map_err(err)?;
-    let box_ = Box2 {
-        x: b[0],
-        y: b[1],
-        w: b[2],
-        h: b[3],
-        rotation: b[4],
-        scale: {
-            let mut c = HashMap::new();
-            box_for(ctx, id, &display(ctx), &mut c, &mut HashSet::new(), 0)
-                .map_err(err)?
-                .scale
-        },
-        attached: true,
-    };
-    let canvas = scroll_canvas_extent(ctx, id, box_);
+    let disp = DisplayInfo::from_world(&ctx.borrow());
+    let canvas = with_layout_scratch(|scratch| -> Result<[f64; 2], String> {
+        let box_ = box_for_scratch(ctx, id, disp, scratch, None, 0)?;
+        if !box_.attached {
+            return Err("GUI target is not attached to the local display".into());
+        }
+        let shared = shared_id_for(ctx, id);
+        Ok(scroll_canvas_extent_scratch(ctx, id, &shared, box_, scratch))
+    })
+    .map_err(err)?;
     display_vector(lua, canvas[0], canvas[1]).map(Some)
 }
 fn absolute_window_size(
@@ -2713,51 +5257,41 @@ fn absolute_window_size(
     ctx: &WorldRef,
     id: &str,
 ) -> mlua::Result<Option<mlua::Value>> {
-    if class(ctx, id) != "ScrollingFrame" {
+    if !class_is(ctx, id, "ScrollingFrame") {
         return Ok(None);
     }
-    let b = layout_bounds(ctx, id).map_err(err)?;
-    let canvas = scroll_canvas_extent(
-        ctx,
-        id,
-        Box2 {
-            x: b[0],
-            y: b[1],
-            w: b[2],
-            h: b[3],
-            rotation: b[4],
-            scale: {
-                let mut c = HashMap::new();
-                box_for(ctx, id, &display(ctx), &mut c, &mut HashSet::new(), 0)
-                    .map_err(err)?
-                    .scale
-            },
-            attached: true,
-        },
-    );
-    let (axes) = scrolling_axes(&prop(
-        ctx,
-        id,
-        "ScrollingDirection",
-        json!({"$enum":{"name":"XY","value":4}}),
-    ));
-    let bar = number(&prop(ctx, id, "ScrollBarThickness", json!(12)), 12.).max(0.);
-    let can_x = axes.0 && canvas[0] > b[2];
-    let can_y = axes.1 && canvas[1] > b[3];
+    let disp = DisplayInfo::from_world(&ctx.borrow());
+    let (box_, canvas) = with_layout_scratch(|scratch| -> Result<(Box2, [f64; 2]), String> {
+        let box_ = box_for_scratch(ctx, id, disp, scratch, None, 0)?;
+        if !box_.attached {
+            return Err("GUI target is not attached to the local display".into());
+        }
+        let shared = shared_id_for(ctx, id);
+        let canvas = scroll_canvas_extent_scratch(ctx, id, &shared, box_, scratch);
+        Ok((box_, canvas))
+    })
+    .map_err(err)?;
+    let axes = {
+        let world = ctx.borrow();
+        read_prop_parsed(&world, id, "ScrollingDirection", |v| Some(scrolling_axes(v)))
+            .unwrap_or((true, true))
+    };
+    let bar = read_f64(ctx, id, "ScrollBarThickness", 12.).max(0.);
+    let can_x = axes.0 && canvas[0] > box_.w;
+    let can_y = axes.1 && canvas[1] > box_.h;
     display_vector(
         lua,
-        (b[2] - if can_y { bar } else { 0. }).max(0.),
-        (b[3] - if can_x { bar } else { 0. }).max(0.),
+        (box_.w - if can_y { bar } else { 0. }).max(0.),
+        (box_.h - if can_x { bar } else { 0. }).max(0.),
     )
     .map(Some)
 }
 fn canvas_position(lua: &mlua::Lua, ctx: &WorldRef, id: &str) -> mlua::Result<Option<mlua::Value>> {
-    if class(ctx, id) != "ScrollingFrame" {
+    if !class_is(ctx, id, "ScrollingFrame") {
         return Ok(None);
     }
     let _ = scroll_by(ctx, id, [0., 0.]);
-    let pos =
-        vector2(&prop(ctx, id, "CanvasPosition", json!({"$vector2":[0,0]}))).unwrap_or([0.; 2]);
+    let pos = read_vec2(ctx, id, "CanvasPosition").unwrap_or([0.; 2]);
     display_vector(lua, pos[0], pos[1]).map(Some)
 }
 fn absolute_content_size(
@@ -2765,25 +5299,67 @@ fn absolute_content_size(
     ctx: &WorldRef,
     id: &str,
 ) -> mlua::Result<Option<mlua::Value>> {
-    if !matches!(class(ctx, id).as_str(), "UIListLayout" | "UIGridLayout") {
+    let cls = ctx
+        .borrow()
+        .nodes
+        .class_name(id)
+        .map(str::to_owned)
+        .unwrap_or_default();
+    if !matches!(
+        cls.as_str(),
+        "UIListLayout" | "UIGridLayout" | "UIPageLayout" | "UITableLayout"
+    ) {
         return Ok(None);
     }
+    let is_page = cls == "UIPageLayout";
     let container = parent(ctx, id).ok_or_else(|| err("layout has no parent"))?;
-    let d = display(ctx);
-    let mut cache = HashMap::new();
-    let area = box_for(ctx, &container, &d, &mut cache, &mut HashSet::new(), 0).map_err(err)?;
-    let mut width = 0f64;
-    let mut height = 0f64;
-    for child in world::children(ctx, &container) {
-        if !world::is_a(ctx, &child, "GuiObject")
-            || !flag(&prop(ctx, &child, "Visible", json!(true)), true)
-        {
-            continue;
+    let disp = DisplayInfo::from_world(&ctx.borrow());
+    let (width, height) = with_layout_scratch(|scratch| -> Result<(f64, f64), String> {
+        let area = box_for_scratch(ctx, &container, disp, scratch, None, 0)?;
+        let container_shared = shared_id_for(ctx, &container);
+        ensure_modifiers(ctx, &container, &container_shared, scratch);
+        let range = scratch
+            .modifiers
+            .get(container_shared.as_ref())
+            .unwrap()
+            .gui_children_range;
+        if is_page {
+            let mut min_x = f64::INFINITY;
+            let mut max_x = f64::NEG_INFINITY;
+            let mut min_y = f64::INFINITY;
+            let mut max_y = f64::NEG_INFINITY;
+            let mut any = false;
+            for idx in range.0..range.1 {
+                let child = Arc::clone(&scratch.gui_children_arena[idx as usize]);
+                if !ensure_gui_props(ctx, &child, &child, scratch).visible {
+                    continue;
+                }
+                let b = box_for_scratch(ctx, &child, disp, scratch, None, 0)?;
+                min_x = min_x.min(b.x - area.x);
+                max_x = max_x.max(b.x - area.x + b.w);
+                min_y = min_y.min(b.y - area.y);
+                max_y = max_y.max(b.y - area.y + b.h);
+                any = true;
+            }
+            if !any {
+                return Ok((0., 0.));
+            }
+            return Ok(((max_x - min_x).max(0.), (max_y - min_y).max(0.)));
         }
-        let b = box_for(ctx, &child, &d, &mut cache, &mut HashSet::new(), 0).map_err(err)?;
-        width = width.max(b.x - area.x + b.w);
-        height = height.max(b.y - area.y + b.h);
-    }
+        let mut width = 0f64;
+        let mut height = 0f64;
+        for idx in range.0..range.1 {
+            let child = Arc::clone(&scratch.gui_children_arena[idx as usize]);
+            if !ensure_gui_props(ctx, &child, &child, scratch).visible {
+                continue;
+            }
+            let b = box_for_scratch(ctx, &child, disp, scratch, None, 0)?;
+            width = width.max(b.x - area.x + b.w);
+            height = height.max(b.y - area.y + b.h);
+        }
+        Ok((width, height))
+    })
+    .map_err(err)?;
     display_vector(lua, width.max(0.), height.max(0.)).map(Some)
 }
 fn absolute_cell_size(
@@ -2791,66 +5367,55 @@ fn absolute_cell_size(
     ctx: &WorldRef,
     id: &str,
 ) -> mlua::Result<Option<mlua::Value>> {
-    if class(ctx, id) != "UIGridLayout" {
+    if !class_is(ctx, id, "UIGridLayout") {
         return Ok(None);
     }
     let container = parent(ctx, id).ok_or_else(|| err("grid has no parent"))?;
-    let d = display(ctx);
-    let mut cache = HashMap::new();
-    let area = box_for(ctx, &container, &d, &mut cache, &mut HashSet::new(), 0).map_err(err)?;
-    let (x, y) = udim2(&prop(
-        ctx,
-        id,
-        "CellSize",
-        json!({"$udim2":[{"$udim":[0,100]},{"$udim":[0,100]}]}),
-    ))
-    .unwrap_or(([0., 100.], [0., 100.]));
-    display_vector(
-        lua,
-        (x[0] * area.w + x[1] * area.scale).max(0.),
-        (y[0] * area.h + y[1] * area.scale).max(0.),
-    )
-    .map(Some)
+    let disp = DisplayInfo::from_world(&ctx.borrow());
+    let area = with_layout_scratch(|scratch| box_for_scratch(ctx, &container, disp, scratch, None, 0))
+        .map_err(err)?;
+    let (cw, ch) = absolute_cell_size_json(ctx, id, area);
+    display_vector(lua, cw, ch).map(Some)
 }
 fn absolute_cell_count(
     lua: &mlua::Lua,
     ctx: &WorldRef,
     id: &str,
 ) -> mlua::Result<Option<mlua::Value>> {
-    if class(ctx, id) != "UIGridLayout" {
+    if !class_is(ctx, id, "UIGridLayout") {
         return Ok(None);
     }
     let container = parent(ctx, id).ok_or_else(|| err("grid has no parent"))?;
-    let d = display(ctx);
-    let mut cache = HashMap::new();
-    let area = box_for(ctx, &container, &d, &mut cache, &mut HashSet::new(), 0).map_err(err)?;
-    let cell = absolute_cell_size_json(ctx, id, area);
-    let direction = enum_value(&prop(
-        ctx,
-        id,
-        "FillDirection",
-        json!({"$enum":{"value":0}}),
-    ))
-    .unwrap_or(0);
-    let (cw, ch) = cell;
-    let (px, py) = udim2(&prop(
-        ctx,
-        id,
-        "CellPadding",
-        json!({"$udim2":[{"$udim":[0,5]},{"$udim":[0,5]}]}),
-    ))
-    .unwrap_or(([0., 5.], [0., 5.]));
+    let disp = DisplayInfo::from_world(&ctx.borrow());
+    let (area, mut count) = with_layout_scratch(|scratch| -> Result<(Box2, usize), String> {
+        let area = box_for_scratch(ctx, &container, disp, scratch, None, 0)?;
+        let container_shared = shared_id_for(ctx, &container);
+        ensure_modifiers(ctx, &container, &container_shared, scratch);
+        let range = scratch
+            .modifiers
+            .get(container_shared.as_ref())
+            .unwrap()
+            .gui_children_range;
+        let mut count = 0usize;
+        for idx in range.0..range.1 {
+            let child = Arc::clone(&scratch.gui_children_arena[idx as usize]);
+            if ensure_gui_props(ctx, &child, &child, scratch).visible {
+                count += 1;
+            }
+        }
+        Ok((area, count))
+    })
+    .map_err(err)?;
+    let _ = &mut count;
+    let (cw, ch) = absolute_cell_size_json(ctx, id, area);
+    let direction = read_enum(ctx, id, "FillDirection", 0);
+    let (px, py) = {
+        let world = ctx.borrow();
+        read_prop_parsed(&world, id, "CellPadding", udim2).unwrap_or(([0., 5.], [0., 5.]))
+    };
     let dx = px[0] * area.w + px[1] * area.scale;
     let dy = py[0] * area.h + py[1] * area.scale;
-    let mut count = 0usize;
-    for child in world::children(ctx, &container) {
-        if world::is_a(ctx, &child, "GuiObject")
-            && flag(&prop(ctx, &child, "Visible", json!(true)), true)
-        {
-            count += 1
-        }
-    }
-    let limit = number(&prop(ctx, id, "FillDirectionMaxCells", json!(0)), 0.);
+    let limit = read_f64(ctx, id, "FillDirectionMaxCells", 0.);
     let main = if direction == 0 { area.w } else { area.h };
     let size = if direction == 0 { cw } else { ch };
     let gap = if direction == 0 { dx } else { dy };
@@ -2872,13 +5437,10 @@ fn absolute_cell_count(
     display_vector(lua, x as f64, y as f64).map(Some)
 }
 fn absolute_cell_size_json(ctx: &WorldRef, id: &str, area: Box2) -> (f64, f64) {
-    let (x, y) = udim2(&prop(
-        ctx,
-        id,
-        "CellSize",
-        json!({"$udim2":[{"$udim":[0,100]},{"$udim":[0,100]}]}),
-    ))
-    .unwrap_or(([0., 100.], [0., 100.]));
+    let (x, y) = {
+        let world = ctx.borrow();
+        read_prop_parsed(&world, id, "CellSize", udim2).unwrap_or(([0., 100.], [0., 100.]))
+    };
     (
         (x[0] * area.w + x[1] * area.scale).max(0.),
         (y[0] * area.h + y[1] * area.scale).max(0.),
@@ -2904,20 +5466,15 @@ pub fn render(ctx: &WorldRef) -> mlua::Result<Json> {
     frame["textFocus"] = text_focus;
     frame["textEditor"] = text_editor;
     for id in &ids {
-        if class(ctx, id) == "Terrain" {
+        if class_is(ctx, id, "Terrain") {
             frame["terrainUnsupported"] = json!(true)
         }
-        if class(ctx, id) == "Player"
+        if class_is(ctx, id, "Player")
             && frame["players"]
                 .as_array()
                 .is_some_and(|items| items.len() < MAX_PLAYERS)
         {
-            let name = ctx
-                .borrow()
-                .nodes
-                .get(id)
-                .map(|n| n.name.clone())
-                .unwrap_or_default();
+            let name = header_name_string(ctx, id);
             let display_name = prop(ctx, id, "DisplayName", json!(name));
             let is_local = ctx
                 .borrow()
@@ -2931,324 +5488,271 @@ pub fn render(ctx: &WorldRef) -> mlua::Result<Json> {
                 .push(json!({"name":name,"displayName":display_name,"local":is_local}));
         }
     }
-    let mut cache = HashMap::new();
+    let disp = DisplayInfo::from_json(&display);
     let mut bytes = 512usize;
     project_parts(ctx, &ids, &mut frame, &mut bytes);
-    for id in ids {
-        if frame["gui"].as_array().is_some_and(|a| a.len() >= MAX_GUI) || bytes > MAX_BYTES {
-            increment(&mut frame, "skippedGui");
-            continue;
-        }
-        if !world::is_a(ctx, &id, "GuiObject") || !is_visible(ctx, &id) {
-            continue;
-        }
-        let cls = class(ctx, &id);
-        let b = match box_for(ctx, &id, &display, &mut cache, &mut HashSet::new(), 0) {
-            Ok(v) => v,
-            Err(_) => {
+    with_layout_scratch(|scratch| {
+        for id in ids {
+            if frame["gui"].as_array().is_some_and(|a| a.len() >= MAX_GUI) || bytes > MAX_BYTES {
                 increment(&mut frame, "skippedGui");
                 continue;
             }
-        };
-        if !b.attached || b.w <= 0. || b.h <= 0. {
-            continue;
-        }
-        let name = ctx
-            .borrow()
-            .nodes
-            .get(&id)
-            .map(|n| n.name.clone())
-            .unwrap_or_default();
-        let text = prop(ctx, &id, "Text", json!(""));
-        let mut gui = json!({"id":id,"class":cls,"name":name,"box":[b.x,b.y,b.w,b.h,b.rotation],
-            "background":prop(ctx,&id,"BackgroundColor3",json!({"$color3":[1,1,1]})),
-            "backgroundTransparency":prop(ctx,&id,"BackgroundTransparency",json!(0)),"z":prop(ctx,&id,"ZIndex",json!(1)),
-            "text":text.clone(),"textColor":prop(ctx,&id,"TextColor3",json!({"$color3":[0,0,0]})),
-            "textSize":prop(ctx,&id,"TextSize",json!(14)),"textScaled":prop(ctx,&id,"TextScaled",json!(false)),
-            "textTransparency":prop(ctx,&id,"TextTransparency",json!(0)),"image":prop(ctx,&id,"Image",json!("")),
-            "imageTransparency":prop(ctx,&id,"ImageTransparency",json!(0)),"interactive":class(ctx,&id)=="TextBox"||world::is_a(ctx,&id,"GuiButton"),
-            "pointerTarget":if world::is_a(ctx,&id,"GuiButton"){id.clone()}else{String::new()},"textEditable":prop(ctx,&id,"TextEditable",json!(true))});
-        if matches!(cls.as_str(), "TextLabel" | "TextButton" | "TextBox") {
-            gui["textWrapped"] = prop(ctx, &id, "TextWrapped", json!(false));
-            gui["lineHeight"] = prop(ctx, &id, "LineHeight", json!(1));
-            gui["textScale"] = json!(b.scale);
-            gui["multiLine"] = prop(ctx, &id, "MultiLine", json!(false));
-            gui["textTruncate"] = enum_value(&prop(ctx, &id, "TextTruncate", Json::Null))
-                .map(|v| json!(v))
-                .unwrap_or(Json::Null);
-            gui["maxVisibleGraphemes"] = prop(ctx, &id, "MaxVisibleGraphemes", json!(-1));
-            let stroke_transparency =
-                number(&prop(ctx, &id, "TextStrokeTransparency", json!(1)), 1.).clamp(0., 1.);
-            if stroke_transparency < 1. {
-                gui["legacyTextStroke"] = json!({"color":prop(ctx,&id,"TextStrokeColor3",Json::Null),"transparency":stroke_transparency});
+            if !fast_is_gui_object(ctx, &id) || !is_visible(ctx, &id) {
+                continue;
             }
-            for (source, target) in [
-                ("TextXAlignment", "textXAlignment"),
-                ("TextYAlignment", "textYAlignment"),
-                ("TextDirection", "textDirection"),
-            ] {
-                let v = prop(ctx, &id, source, Json::Null);
-                if let Some(v) = enum_value(&v) {
-                    gui[target] = json!(v);
+            let cls = class(ctx, &id);
+            let b = match box_for_scratch(ctx, &id, disp, scratch, None, 0) {
+                Ok(v) => v,
+                Err(_) => {
+                    increment(&mut frame, "skippedGui");
+                    continue;
                 }
+            };
+            if !b.attached || b.w <= 0. || b.h <= 0. {
+                continue;
             }
-            let font = prop(ctx, &id, "FontFace", Json::Null);
-            if font.get("$font").is_some() {
-                gui["fontFace"] = font["$font"].clone();
-            } else if !font.is_null() {
-                gui["fontFace"] = font;
-            }
-            if cls == "TextBox" {
-                gui["placeholderText"] = prop(ctx, &id, "PlaceholderText", json!(""));
-                gui["placeholderColor"] = prop(ctx, &id, "PlaceholderColor3", Json::Null);
-                gui["clearTextOnFocus"] = prop(ctx, &id, "ClearTextOnFocus", json!(true));
-            }
-            if let Some(constraint) = component(ctx, &id, "UITextSizeConstraint") {
-                let min = prop(ctx, &constraint, "MinTextSize", Json::Null);
-                let max = prop(ctx, &constraint, "MaxTextSize", Json::Null);
-                if min.is_number() && max.is_number() {
+            let name = header_name_string(ctx, &id);
+            let text = prop(ctx, &id, "Text", json!(""));
+            let mut gui = json!({"id":id,"class":cls,"name":name,"box":[b.x,b.y,b.w,b.h,b.rotation],
+                "background":prop(ctx,&id,"BackgroundColor3",json!({"$color3":[1,1,1]})),
+                "backgroundTransparency":prop(ctx,&id,"BackgroundTransparency",json!(0)),"z":prop(ctx,&id,"ZIndex",json!(1)),
+                "text":text.clone(),"textColor":prop(ctx,&id,"TextColor3",json!({"$color3":[0,0,0]})),
+                "textSize":prop(ctx,&id,"TextSize",json!(14)),"textScaled":prop(ctx,&id,"TextScaled",json!(false)),
+                "textTransparency":prop(ctx,&id,"TextTransparency",json!(0)),"image":prop(ctx,&id,"Image",json!("")),
+                "imageTransparency":prop(ctx,&id,"ImageTransparency",json!(0)),"interactive":cls=="TextBox"||world::is_a(ctx,&id,"GuiButton"),
+                "pointerTarget":if world::is_a(ctx,&id,"GuiButton"){id.clone()}else{String::new()},"textEditable":prop(ctx,&id,"TextEditable",json!(true))});
+            if matches!(cls.as_str(), "TextLabel" | "TextButton" | "TextBox") {
+                gui["textWrapped"] = prop(ctx, &id, "TextWrapped", json!(false));
+                gui["lineHeight"] = prop(ctx, &id, "LineHeight", json!(1));
+                gui["textScale"] = json!(b.scale);
+                gui["multiLine"] = prop(ctx, &id, "MultiLine", json!(false));
+                gui["textTruncate"] = enum_value(&prop(ctx, &id, "TextTruncate", Json::Null))
+                    .map(|v| json!(v))
+                    .unwrap_or(Json::Null);
+                gui["maxVisibleGraphemes"] = prop(ctx, &id, "MaxVisibleGraphemes", json!(-1));
+                let stroke_transparency =
+                    read_f64(ctx, &id, "TextStrokeTransparency", 1.).clamp(0., 1.);
+                if stroke_transparency < 1. {
+                    gui["legacyTextStroke"] = json!({"color":prop(ctx,&id,"TextStrokeColor3",Json::Null),"transparency":stroke_transparency});
+                }
+                for (source, target) in [
+                    ("TextXAlignment", "textXAlignment"),
+                    ("TextYAlignment", "textYAlignment"),
+                    ("TextDirection", "textDirection"),
+                ] {
+                    let v = prop(ctx, &id, source, Json::Null);
+                    if let Some(v) = enum_value(&v) {
+                        gui[target] = json!(v);
+                    }
+                }
+                let font = prop(ctx, &id, "FontFace", Json::Null);
+                if font.get("$font").is_some() {
+                    gui["fontFace"] = font["$font"].clone();
+                } else if !font.is_null() {
+                    gui["fontFace"] = font;
+                }
+                if cls == "TextBox" {
+                    gui["placeholderText"] = prop(ctx, &id, "PlaceholderText", json!(""));
+                    gui["placeholderColor"] = prop(ctx, &id, "PlaceholderColor3", Json::Null);
+                    gui["clearTextOnFocus"] = prop(ctx, &id, "ClearTextOnFocus", json!(true));
+                }
+                if component(ctx, &id, "UITextSizeConstraint").is_some() {
+                    let (min, max) = text_size_constraint_bounds(ctx, &id, false);
                     gui["textSizeConstraint"] = json!([min, max]);
                 }
-            }
-            if flag(&prop(ctx, &id, "RichText", json!(false)), false) {
-                if let Some((content, runs)) = text.as_str().and_then(rich_text) {
-                    gui["contentText"] = json!(content);
-                    gui["richRuns"] = runs;
-                } else {
-                    gui["richTextUnavailable"] = json!(true);
-                }
-            }
-        }
-        let has_image = !gui["image"].as_str().unwrap_or("").is_empty()
-            || (cls == "ImageButton"
-                && ["HoverImage", "PressedImage"].iter().any(|key| {
-                    !prop(ctx, &id, key, json!(""))
-                        .as_str()
-                        .unwrap_or("")
-                        .is_empty()
-                }));
-        if matches!(cls.as_str(), "ImageLabel" | "ImageButton") && has_image {
-            let scale_type = enum_value(&prop(ctx, &id, "ScaleType", Json::Null)).unwrap_or(0);
-            gui["imageMode"] = json!(scale_type);
-            gui["imageColor"] = prop(ctx, &id, "ImageColor3", Json::Null);
-            gui["imagePixelated"] =
-                json!(enum_value(&prop(ctx, &id, "ResampleMode", Json::Null)).unwrap_or(0) == 1);
-            gui["imageOffset"] = prop(ctx, &id, "ImageRectOffset", Json::Null);
-            gui["imageRect"] = prop(ctx, &id, "ImageRectSize", Json::Null);
-            if scale_type == 1 {
-                gui["imageSlice"] = prop(ctx, &id, "SliceCenter", Json::Null);
-                gui["imageSliceScale"] =
-                    json!(number(&prop(ctx, &id, "SliceScale", json!(1)), 1.) * b.scale);
-            }
-        }
-        if cls == "ImageButton" {
-            gui["imageHover"] = prop(ctx, &id, "HoverImage", json!(""));
-            gui["imagePressed"] = prop(ctx, &id, "PressedImage", json!(""));
-            gui["imageButtonEnabled"] = prop(ctx, &id, "Interactable", json!(true));
-            if !gui["imageHover"].as_str().unwrap_or("").is_empty()
-                || !gui["imagePressed"].as_str().unwrap_or("").is_empty()
-            {
-                gui["interactive"] = json!(true)
-            }
-        }
-        if let Some(corner) = component(ctx, &id, "UICorner") {
-            let radius = prop(ctx, &corner, "CornerRadius", json!({"$udim":[0,8]}));
-            if let Some(radius) = udim(&radius, b.w.min(b.h), b.scale) {
-                gui["cornerRadius"] = json!(radius.clamp(0., b.w.min(b.h) * 0.5));
-            }
-        }
-        let mut ancestor = Some(id.clone());
-        let mut display_order = 0;
-        let mut depth = 0;
-        while let Some(node) = ancestor {
-            if depth >= MAX_DEPTH {
-                break;
-            }
-            depth += 1;
-            if class(ctx, &node) == "ScreenGui" {
-                display_order = number(&prop(ctx, &node, "DisplayOrder", json!(0)), 0.) as i64;
-                break;
-            }
-            ancestor = parent(ctx, &node)
-        }
-        gui["displayOrder"] = json!(display_order);
-        let mut p = parent(ctx, &id);
-        let mut clip: Option<[f64; 4]> = None;
-        let mut depth = 0;
-        let rotation_clips = ctx
-            .borrow()
-            .services
-            .get("StarterGui")
-            .is_some_and(|starter| {
-                flag(
-                    &prop(
-                        ctx,
-                        starter,
-                        "ClipsDescendantsSupportsRotation",
-                        json!(false),
-                    ),
-                    false,
-                )
-            });
-        while b.rotation == 0. || rotation_clips {
-            let Some(parent_id) = p else { break };
-            if depth >= MAX_DEPTH {
-                break;
-            }
-            depth += 1;
-            if world::is_a(ctx, &parent_id, "GuiObject")
-                && flag(
-                    &prop(ctx, &parent_id, "ClipsDescendants", json!(false)),
-                    false,
-                )
-            {
-                if let Ok(bounds) = box_for(
-                    ctx,
-                    &parent_id,
-                    &display,
-                    &mut cache,
-                    &mut HashSet::new(),
-                    0,
-                ) {
-                    let rect = [bounds.x, bounds.y, bounds.x + bounds.w, bounds.y + bounds.h];
-                    if bounds.rotation != 0. {
-                        p = parent(ctx, &parent_id);
-                        continue;
-                    }
-                    clip = Some(match clip {
-                        Some(old) => [
-                            old[0].max(rect[0]),
-                            old[1].max(rect[1]),
-                            old[2].min(rect[2]),
-                            old[3].min(rect[3]),
-                        ],
-                        None => rect,
-                    });
-                }
-            }
-            p = parent(ctx, &parent_id);
-        }
-        if let Some([l, t, r, bottom]) = clip {
-            gui["clip"] = json!([l, t, (r - l).max(0.), (bottom - t).max(0.)]);
-        }
-        if matches!(
-            cls.as_str(),
-            "Frame" | "TextLabel" | "TextButton" | "ImageLabel" | "ImageButton" | "ViewportFrame"
-        ) {
-            let mut outline: Option<(f64, Json)> = None;
-            let mut borders: Vec<(f64, Json)> = Vec::new();
-            let shortest = b.w.min(b.h);
-            for stroke in world::children(ctx, &id)
-                .into_iter()
-                .filter(|child| class(ctx, child) == "UIStroke")
-            {
-                if !flag(&prop(ctx, &stroke, "Enabled", json!(true)), true) {
-                    continue;
-                }
-                let thickness = number(&prop(ctx, &stroke, "Thickness", json!(1)), 1.);
-                let transparency =
-                    number(&prop(ctx, &stroke, "Transparency", json!(0)), 0.).clamp(0., 1.);
-                if thickness <= 0. || transparency >= 1. {
-                    continue;
-                }
-                let is_outline = matches!(cls.as_str(), "TextLabel" | "TextButton" | "TextBox")
-                    && enum_value(&prop(
-                        ctx,
-                        &stroke,
-                        "ApplyStrokeMode",
-                        json!({"$enum":{"value":0}}),
-                    ))
-                    .unwrap_or(0)
-                        == 0;
-                let scaled = enum_value(&prop(
-                    ctx,
-                    &stroke,
-                    "StrokeSizingMode",
-                    json!({"$enum":{"value":0}}),
-                ))
-                .unwrap_or(0)
-                    == 1;
-                let z = number(&prop(ctx, &stroke, "ZIndex", json!(1)), 1.);
-                let width = if scaled && !is_outline {
-                    thickness * shortest
-                } else {
-                    thickness
-                };
-                let mut out = json!({"color":prop(ctx,&stroke,"Color",json!({"$color3":[0,0,0]})),"thickness":width.min(1000.),"transparency":transparency});
-                if is_outline {
-                    if outline.as_ref().is_some_and(|(old, _)| z <= *old) {
-                        continue;
-                    }
-                    out["scaled"] = json!(scaled);
-                    outline = Some((z, out));
-                } else {
-                    let position = enum_value(&prop(
-                        ctx,
-                        &stroke,
-                        "BorderStrokePosition",
-                        json!({"$enum":{"value":1}}),
-                    ))
-                    .unwrap_or(1);
-                    let join = enum_value(&prop(
-                        ctx,
-                        &stroke,
-                        "LineJoinMode",
-                        json!({"$enum":{"value":0}}),
-                    ))
-                    .unwrap_or(0);
-                    if position != 1 {
-                        out["position"] = json!(position)
-                    }
-                    if join != 0 {
-                        out["join"] = json!(join)
-                    }
-                    let insertion = borders.partition_point(|(order, _)| *order <= z);
-                    borders.insert(insertion, (z, out));
-                    if borders.len() > 8 {
-                        borders.remove(0);
+                if read_bool(ctx, &id, "RichText", false) {
+                    if let Some((content, runs)) = text.as_str().and_then(rich_text) {
+                        gui["contentText"] = json!(content);
+                        gui["richRuns"] = runs;
+                    } else {
+                        gui["richTextUnavailable"] = json!(true);
                     }
                 }
             }
-            if let Some((_, value)) = outline {
-                gui["textOutline"] = value
-            }
-            if let Some((_, value)) = borders.last() {
-                gui["stroke"] = value.clone();
-                if borders.len() > 1 {
-                    gui["borderStrokes"] =
-                        json!(borders.iter().map(|(_, v)| v.clone()).collect::<Vec<_>>())
+            let has_image = !gui["image"].as_str().unwrap_or("").is_empty()
+                || (cls == "ImageButton"
+                    && ["HoverImage", "PressedImage"].iter().any(|key| {
+                        !prop(ctx, &id, key, json!(""))
+                            .as_str()
+                            .unwrap_or("")
+                            .is_empty()
+                    }));
+            if matches!(cls.as_str(), "ImageLabel" | "ImageButton") && has_image {
+                let scale_type = read_enum(ctx, &id, "ScaleType", 0);
+                gui["imageMode"] = json!(scale_type);
+                gui["imageColor"] = prop(ctx, &id, "ImageColor3", Json::Null);
+                gui["imagePixelated"] = json!(read_enum(ctx, &id, "ResampleMode", 0) == 1);
+                gui["imageOffset"] = prop(ctx, &id, "ImageRectOffset", Json::Null);
+                gui["imageRect"] = prop(ctx, &id, "ImageRectSize", Json::Null);
+                if scale_type == 1 {
+                    gui["imageSlice"] = prop(ctx, &id, "SliceCenter", Json::Null);
+                    gui["imageSliceScale"] = json!(read_f64(ctx, &id, "SliceScale", 1.) * b.scale);
                 }
             }
-        }
-        let mut ancestor = parent(ctx, &id);
-        let mut depth = 0;
-        while let Some(scroll) = ancestor {
-            if depth >= MAX_DEPTH {
-                break;
-            }
-            depth += 1;
-            if class(ctx, &scroll) == "ScreenGui" {
-                break;
-            }
-            if class(ctx, &scroll) == "ScrollingFrame"
-                && flag(&prop(ctx, &scroll, "ScrollingEnabled", json!(true)), true)
-            {
-                if let Ok(view) =
-                    box_for(ctx, &scroll, &display, &mut cache, &mut HashSet::new(), 0)
+            if cls == "ImageButton" {
+                gui["imageHover"] = prop(ctx, &id, "HoverImage", json!(""));
+                gui["imagePressed"] = prop(ctx, &id, "PressedImage", json!(""));
+                gui["imageButtonEnabled"] = prop(ctx, &id, "Interactable", json!(true));
+                if !gui["imageHover"].as_str().unwrap_or("").is_empty()
+                    || !gui["imagePressed"].as_str().unwrap_or("").is_empty()
                 {
-                    gui["scrollTarget"] = json!(scroll);
-                    gui["scrollViewport"] = json!([view.w, view.h]);
+                    gui["interactive"] = json!(true)
+                }
+            }
+            if let Some(corner) = component(ctx, &id, "UICorner") {
+                let radius = prop(ctx, &corner, "CornerRadius", json!({"$udim":[0,8]}));
+                if let Some(radius) = udim(&radius, b.w.min(b.h), b.scale) {
+                    gui["cornerRadius"] = json!(radius.clamp(0., b.w.min(b.h) * 0.5));
+                }
+            }
+            let mut ancestor = Some(id.clone());
+            let mut display_order = 0;
+            let mut depth = 0;
+            while let Some(node) = ancestor {
+                if depth >= MAX_DEPTH {
                     break;
                 }
+                depth += 1;
+                if class_is(ctx, &node, "ScreenGui") {
+                    display_order = read_f64(ctx, &node, "DisplayOrder", 0.) as i64;
+                    break;
+                }
+                ancestor = parent(ctx, &node)
             }
-            ancestor = parent(ctx, &scroll);
+            gui["displayOrder"] = json!(display_order);
+            let mut p = parent(ctx, &id);
+            let mut clip: Option<[f64; 4]> = None;
+            let mut depth = 0;
+            let starter_gui = ctx.borrow().services.get("StarterGui").cloned();
+            let rotation_clips = starter_gui.as_deref().is_some_and(|starter| {
+                read_bool(ctx, starter, "ClipsDescendantsSupportsRotation", false)
+            });
+            while b.rotation == 0. || rotation_clips {
+                let Some(parent_id) = p else { break };
+                if depth >= MAX_DEPTH {
+                    break;
+                }
+                depth += 1;
+                if fast_is_gui_object(ctx, &parent_id)
+                    && read_bool(ctx, &parent_id, "ClipsDescendants", false)
+                {
+                    if let Ok(bounds) = box_for_scratch(ctx, &parent_id, disp, scratch, None, 0) {
+                        let rect = [bounds.x, bounds.y, bounds.x + bounds.w, bounds.y + bounds.h];
+                        if bounds.rotation != 0. {
+                            p = parent(ctx, &parent_id);
+                            continue;
+                        }
+                        clip = Some(match clip {
+                            Some(old) => [
+                                old[0].max(rect[0]),
+                                old[1].max(rect[1]),
+                                old[2].min(rect[2]),
+                                old[3].min(rect[3]),
+                            ],
+                            None => rect,
+                        });
+                    }
+                }
+                p = parent(ctx, &parent_id);
+            }
+            if let Some([l, t, r, bottom]) = clip {
+                gui["clip"] = json!([l, t, (r - l).max(0.), (bottom - t).max(0.)]);
+            }
+            if matches!(
+                cls.as_str(),
+                "Frame"
+                    | "TextLabel"
+                    | "TextButton"
+                    | "ImageLabel"
+                    | "ImageButton"
+                    | "ViewportFrame"
+            ) {
+                let mut outline: Option<(f64, Json)> = None;
+                let mut borders: Vec<(f64, Json)> = Vec::new();
+                let shortest = b.w.min(b.h);
+                for stroke in world::children(ctx, &id)
+                    .into_iter()
+                    .filter(|child| class_is(ctx, child, "UIStroke"))
+                {
+                    if !read_bool(ctx, &stroke, "Enabled", true) {
+                        continue;
+                    }
+                    let thickness = read_f64(ctx, &stroke, "Thickness", 1.);
+                    let transparency = read_f64(ctx, &stroke, "Transparency", 0.).clamp(0., 1.);
+                    if thickness <= 0. || transparency >= 1. {
+                        continue;
+                    }
+                    let is_outline = matches!(cls.as_str(), "TextLabel" | "TextButton" | "TextBox")
+                        && read_enum(ctx, &stroke, "ApplyStrokeMode", 0) == 0;
+                    let scaled = read_enum(ctx, &stroke, "StrokeSizingMode", 0) == 1;
+                    let z = read_f64(ctx, &stroke, "ZIndex", 1.);
+                    let width = if scaled && !is_outline {
+                        thickness * shortest
+                    } else {
+                        thickness
+                    };
+                    let mut out = json!({"color":prop(ctx,&stroke,"Color",json!({"$color3":[0,0,0]})),"thickness":width.min(1000.),"transparency":transparency});
+                    if is_outline {
+                        if outline.as_ref().is_some_and(|(old, _)| z <= *old) {
+                            continue;
+                        }
+                        out["scaled"] = json!(scaled);
+                        outline = Some((z, out));
+                    } else {
+                        let position = read_enum(ctx, &stroke, "BorderStrokePosition", 1);
+                        let join = read_enum(ctx, &stroke, "LineJoinMode", 0);
+                        if position != 1 {
+                            out["position"] = json!(position)
+                        }
+                        if join != 0 {
+                            out["join"] = json!(join)
+                        }
+                        let insertion = borders.partition_point(|(order, _)| *order <= z);
+                        borders.insert(insertion, (z, out));
+                        if borders.len() > 8 {
+                            borders.remove(0);
+                        }
+                    }
+                }
+                if let Some((_, value)) = outline {
+                    gui["textOutline"] = value
+                }
+                if let Some((_, value)) = borders.last() {
+                    gui["stroke"] = value.clone();
+                    if borders.len() > 1 {
+                        gui["borderStrokes"] =
+                            json!(borders.iter().map(|(_, v)| v.clone()).collect::<Vec<_>>())
+                    }
+                }
+            }
+            let mut ancestor = parent(ctx, &id);
+            let mut depth = 0;
+            while let Some(scroll) = ancestor {
+                if depth >= MAX_DEPTH {
+                    break;
+                }
+                depth += 1;
+                if class_is(ctx, &scroll, "ScreenGui") {
+                    break;
+                }
+                if class_is(ctx, &scroll, "ScrollingFrame")
+                    && read_bool(ctx, &scroll, "ScrollingEnabled", true)
+                {
+                    if let Ok(view) = box_for_scratch(ctx, &scroll, disp, scratch, None, 0) {
+                        gui["scrollViewport"] = json!([view.w, view.h]);
+                        gui["scrollTarget"] = json!(scroll);
+                        break;
+                    }
+                }
+                ancestor = parent(ctx, &scroll);
+            }
+            let size = gui.to_string().len();
+            bytes += size;
+            if bytes <= MAX_BYTES {
+                frame["gui"].as_array_mut().unwrap().push(gui)
+            }
         }
-        let size = gui.to_string().len();
-        bytes += size;
-        if bytes <= MAX_BYTES {
-            frame["gui"].as_array_mut().unwrap().push(gui)
-        }
-    }
+    });
     for drawing in super::drawing::project_legacy_circles(ctx) {
         if frame["gui"].as_array().is_some_and(|a| a.len() < MAX_GUI) {
             frame["gui"].as_array_mut().unwrap().push(drawing);
@@ -3257,4 +5761,118 @@ pub fn render(ctx: &WorldRef) -> mlua::Result<Json> {
         }
     }
     Ok(frame)
+}
+
+#[cfg(test)]
+mod perf_invariants {
+    use super::*;
+    use crate::engine_world_projection::ProjectionContext;
+    use crate::engine_world_view::SharedWorldView;
+    use rove_client_core::world::WorldStore;
+    use std::rc::Rc;
+
+    #[test]
+    fn projected_gui_layout_hit_test_and_render_do_not_materialize_node_wrappers() {
+        let store = WorldStore::from_snapshot(&json!({
+            "version": 1,
+            "sequence": 3,
+            "nodes": [
+                {"id": "game", "class_name": "DataModel", "name": "Game", "parent": null, "properties": {}},
+                {"id": "ws", "class_name": "Workspace", "name": "Workspace", "parent": "game", "properties": {}},
+                {"id": "players", "class_name": "Players", "name": "Players", "parent": "game", "properties": {}},
+                {"id": "player", "class_name": "Player", "name": "tester", "parent": "players", "properties": {"DisplayName": "Tester"}},
+                {"id": "pg", "class_name": "PlayerGui", "name": "PlayerGui", "parent": "player", "properties": {}},
+                {"id": "sg", "class_name": "ScreenGui", "name": "MainGui", "parent": "pg", "properties": {
+                    "Enabled": true, "DisplayOrder": 2, "ZIndexBehavior": {"$enum": {"value": 1}}
+                }},
+                {"id": "clip", "class_name": "Frame", "name": "Clipper", "parent": "sg", "properties": {
+                    "Position": {"$udim2": [{"$udim": [0, 40]}, {"$udim": [0, 50]}]},
+                    "Size": {"$udim2": [{"$udim": [0, 300]}, {"$udim": [0, 200]}]},
+                    "AnchorPoint": {"$vector2": [0, 0]},
+                    "Rotation": 0, "Visible": true, "ZIndex": 1, "ClipsDescendants": true
+                }},
+                {"id": "pad", "class_name": "UIPadding", "name": "UIPadding", "parent": "clip", "properties": {
+                    "PaddingLeft": {"$udim": [0, 10]}, "PaddingTop": {"$udim": [0, 8]}
+                }},
+                {"id": "list", "class_name": "UIListLayout", "name": "UIListLayout", "parent": "clip", "properties": {
+                    "FillDirection": {"$enum": {"value": 1}}, "SortOrder": {"$enum": {"value": 2}}, "Padding": {"$udim": [0, 4]}
+                }},
+                {"id": "btn1", "class_name": "TextButton", "name": "First", "parent": "clip", "properties": {
+                    "Position": {"$udim2": [{"$udim": [0, 0]}, {"$udim": [0, 0]}]},
+                    "Size": {"$udim2": [{"$udim": [0, 120]}, {"$udim": [0, 30]}]},
+                    "Visible": true, "ZIndex": 3, "LayoutOrder": 1, "Text": "Click"
+                }},
+                {"id": "btn2", "class_name": "TextButton", "name": "Second", "parent": "clip", "properties": {
+                    "Position": {"$udim2": [{"$udim": [0, 0]}, {"$udim": [0, 0]}]},
+                    "Size": {"$udim2": [{"$udim": [0, 120]}, {"$udim": [0, 30]}]},
+                    "Visible": true, "ZIndex": 5, "LayoutOrder": 2, "Text": "Next"
+                }},
+                {"id": "part1", "class_name": "Part", "name": "Floor", "parent": "ws", "properties": {
+                    "Position": {"$vector3": [0, 0, 0]}, "Size": {"$vector3": [10, 1, 10]}
+                }}
+            ]
+        }))
+        .unwrap();
+        let proj_ctx = ProjectionContext::from_parts(Arc::new(HashMap::new()), HashMap::new());
+        let shared = SharedWorldView::projected(store.view(), proj_ctx);
+        let header = json!({
+            "version": 1,
+            "sequence": 3,
+            "local_player": "player",
+            "display": {"size": [800, 600], "device_insets": [0, 0, 0, 0], "core_insets": [0, 0, 0, 0]},
+            "services": {"Workspace": "ws", "Players": "players"}
+        });
+        let lua = mlua::Lua::new();
+        let ctx = Rc::new(RefCell::new(
+            world::World::from_snapshot(&header, Some(&shared)).unwrap(),
+        ));
+        super::super::scheduler::install(
+            &lua,
+            &Rc::new(RefCell::new(super::super::scheduler::Scheduler::new())),
+        )
+        .unwrap();
+        super::super::errors::install(&lua).unwrap();
+        super::super::enums::install(&lua).unwrap();
+        super::super::numeric::install(&lua).unwrap();
+        super::super::value_types::install(&lua).unwrap();
+        world::install(&lua, &ctx).unwrap();
+        install(&lua, &ctx).unwrap();
+
+        let baseline_materialized = ctx.borrow().nodes.materialized_count();
+        for gui_or_part in ["sg", "clip", "pad", "list", "btn1", "btn2", "part1"] {
+            assert!(
+                !ctx.borrow().nodes.is_materialized(gui_or_part),
+                "{gui_or_part} unexpectedly materialized at baseline"
+            );
+        }
+
+        assert_eq!(layout_bounds(&ctx, "btn1").unwrap(), [50., 58., 120., 30., 0.]);
+        assert_eq!(layout_bounds(&ctx, "btn2").unwrap(), [50., 92., 120., 30., 0.]);
+        assert!(is_visible(&ctx, "btn2"));
+
+        let hit_names: Vec<String> = lua
+            .load(
+                r#"
+                local pg = game:GetService("Players").tester.PlayerGui
+                local hits = pg:GetGuiObjectsAtPosition(80, 70)
+                local out = {}
+                for i, h in ipairs(hits) do out[i] = h.Name end
+                return out
+                "#,
+            )
+            .eval()
+            .unwrap();
+        assert_eq!(hit_names, vec!["First", "Clipper"]);
+
+        let rendered = render(&ctx).unwrap();
+        assert_eq!(rendered["gui"].as_array().unwrap().len(), 3);
+        assert_eq!(rendered["parts"].as_array().unwrap().len(), 1);
+        assert_eq!(ctx.borrow().nodes.materialized_count(), baseline_materialized);
+        for gui_or_part in ["sg", "clip", "pad", "list", "btn1", "btn2", "part1"] {
+            assert!(
+                !ctx.borrow().nodes.is_materialized(gui_or_part),
+                "{gui_or_part} materialized during layout/hit-test/render"
+            );
+        }
+    }
 }

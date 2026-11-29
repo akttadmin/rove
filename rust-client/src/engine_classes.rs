@@ -1,6 +1,8 @@
-//! Rust implementation of the immutable class-parent lookup used by native
-//! engine bindings. This module deliberately does not interact with Luau.
+//! Rust implementation of the immutable class-parent lookup and static 0.745
+//! class/creatable/service catalogs used by native engine bindings and host code.
+//! This module deliberately does not interact with Luau.
 
+use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
@@ -16,6 +18,8 @@ const MAX_CLASS_GRAPH_BYTES: usize = 16 * 1024 * 1024;
 const MAX_CLASS_COUNT: usize = 100_000;
 const MAX_CLASS_NAME_BYTES: usize = 1024;
 const MAX_CACHED_CLOSURE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_RAW_JSON_CACHE_BYTES: usize = 64 * 1024;
+const MAX_PINNED_RAW_JSON_VARIANTS: usize = 4;
 // Conservative allowance for hash-table buckets/control bytes, per-string
 // allocator overhead, and each closure's map entry. This intentionally
 // overestimates the retained representation instead of counting string bytes
@@ -24,15 +28,387 @@ const CACHE_ENTRY_OVERHEAD_BYTES: usize = 256;
 const CACHE_NAME_OVERHEAD_BYTES: usize = 128;
 const MAX_SHARED_CLASS_GRAPHS: usize = 16;
 
+const PINNED_CLASS_PARENTS_JSON: &str = include_str!("../../runtime/class-parents-745.json");
+const NO_PARENT: u16 = u16::MAX;
+
+/// Sorted static slice of all 342 creatable classes in `runtime/class-constructors-745.json`.
+const CREATABLE_CLASSES: &[&str] = &[
+    "Accessory", "AccessoryDescription", "Accoutrement", "Actor", "AdGui", "AdPlacement",
+    "AdPortal", "AdvancedDragger", "AirController", "AlignOrientation", "AlignPosition", "AngularVelocity",
+    "Animation", "AnimationConstraint", "AnimationController", "AnimationGraphDefinition", "AnimationNodeDefinition", "AnimationRigData",
+    "AnimationValueNodeDefinition", "AnimationValueOutputDefinition", "Animator", "Annotation", "ArcHandles", "Atmosphere",
+    "AtmosphereSensor", "Attachment", "AudioAnalyzer", "AudioChannelMixer", "AudioChannelSplitter", "AudioChorus",
+    "AudioCompressor", "AudioDeviceInput", "AudioDeviceOutput", "AudioDistortion", "AudioEcho", "AudioEmitter",
+    "AudioEqualizer", "AudioFader", "AudioFilter", "AudioFlanger", "AudioGate", "AudioLimiter",
+    "AudioListener", "AudioPitchShifter", "AudioPlayer", "AudioRecorder", "AudioReverb", "AudioSearchParams",
+    "AudioSpeechToText", "AudioTextToSpeech", "AudioTremolo", "AudioWindSynthesizer", "AvatarAccessoryRules", "AvatarAnimationRules",
+    "AvatarBodyRules", "AvatarClothingRules", "AvatarCollisionRules", "AvatarRules", "Backpack", "BallSocketConstraint",
+    "Beam", "BillboardGui", "BinaryStringValue", "BindableEvent", "BindableFunction", "BlockMesh",
+    "BloomEffect", "BlurEffect", "BodyAngularVelocity", "BodyColors", "BodyForce", "BodyGyro",
+    "BodyPartDescription", "BodyPosition", "BodyThrust", "BodyVelocity", "Bone", "BoolValue",
+    "BoxHandleAdornment", "BrickColorValue", "BubbleChatMessageProperties", "BuoyancySensor", "CFrameValue", "Camera",
+    "CanvasGroup", "CharacterMesh", "ChorusSoundEffect", "ClickDetector", "ClimbController", "Clouds",
+    "Color3Value", "ColorCorrectionEffect", "ColorGradingEffect", "CompositeValueCurve", "CompressorSoundEffect", "ConeHandleAdornment",
+    "Configuration", "ControlState", "ControllerManager", "ControllerPartSensor", "CornerWedgePart", "CurveAnimation",
+    "CustomEvent", "CustomEventReceiver", "CylinderHandleAdornment", "CylinderMesh", "CylindricalConstraint", "DataStoreGetOptions",
+    "DataStoreIncrementOptions", "DataStoreOptions", "DataStoreSetOptions", "Decal", "DepthOfFieldEffect", "Dialog",
+    "DialogChoice", "DigitsRigDescription", "DistortionSoundEffect", "DoubleConstrainedValue", "DragDetector", "Dragger",
+    "EchoSoundEffect", "EqualizerSoundEffect", "EulerRotationCurve", "ExperienceInviteOptions", "Explosion", "FaceControls",
+    "FeatureMatchingTable", "FileMesh", "Fire", "Flag", "FlagStand", "FlangeSoundEffect",
+    "FloatCurve", "FloorWire", "FluidForceSensor", "Folder", "ForceField", "Frame",
+    "FunctionalTest", "GeneratedFolder", "GetTextBoundsParams", "Glue", "GroundController", "GuiMain",
+    "Handles", "HapticEffect", "Hat", "HiddenSurfaceRemovalAsset", "Highlight", "HingeConstraint",
+    "Hint", "Hole", "HopperBin", "Humanoid", "HumanoidController", "HumanoidDescription",
+    "HumanoidRigDescription", "IKControl", "ImageButton", "ImageHandleAdornment", "ImageLabel", "InputAction",
+    "InputActionLabel", "InputBinding", "InputContext", "IntConstrainedValue", "IntValue", "IntersectOperation",
+    "Keyframe", "KeyframeMarker", "KeyframeSequence", "LineForce", "LineHandleAdornment", "LinearVelocity",
+    "LocalScript", "LocalizationTable", "MakeupDescription", "ManualGlue", "ManualWeld", "MarkerCurve",
+    "MaterialVariant", "MeshPart", "Message", "Model", "ModuleScript", "Motor",
+    "Motor6D", "MotorFeature", "NegateOperation", "NoCollisionConstraint", "NumberPose", "NumberValue",
+    "ObjectValue", "OperationGraph", "Pants", "Part", "PartOperation", "PartOperationAsset",
+    "ParticleEmitter", "ParticleEmitter2D", "Path2D", "Path3D", "PathfindingLink", "PathfindingModifier",
+    "PitchShiftSoundEffect", "Plane", "PlaneConstraint", "PointLight", "Pose", "PrismaticConstraint",
+    "ProceduralModel", "ProximityPrompt", "PyramidHandleAdornment", "RayValue", "ReflectionMetadata", "ReflectionMetadataCallbacks",
+    "ReflectionMetadataClass", "ReflectionMetadataClasses", "ReflectionMetadataEnum", "ReflectionMetadataEnumItem", "ReflectionMetadataEnums", "ReflectionMetadataEvents",
+    "ReflectionMetadataFunctions", "ReflectionMetadataMember", "ReflectionMetadataProperties", "ReflectionMetadataYieldFunctions", "RemoteEvent", "RemoteFunction",
+    "RenderingTest", "ReverbSoundEffect", "RigidConstraint", "RocketPropulsion", "RodConstraint", "RopeConstraint",
+    "Rotate", "RotateP", "RotateV", "RotationCurve", "ScreenGui", "Script",
+    "ScrollingFrame", "Seat", "SelectionBox", "SelectionPartLasso", "SelectionPointLasso", "SelectionSphere",
+    "Shirt", "ShirtGraphic", "SkateboardController", "SkateboardPlatform", "Skin", "Sky",
+    "Smoke", "Snap", "Sound", "SoundGroup", "Sparkles", "SpawnLocation",
+    "SpecialMesh", "SphereHandleAdornment", "SpotLight", "SpringConstraint", "StarterGear", "StateMachineTransitionDefinition",
+    "StringValue", "StyleDerive", "StyleLink", "StyleQuery", "StyleRule", "StyleSheet",
+    "SunRaysEffect", "SurfaceAppearance", "SurfaceGui", "SurfaceLight", "SurfaceSelection", "SwimController",
+    "Team", "TeleportOptions", "TerrainDetail", "TerrainRegion", "TextBox", "TextButton",
+    "TextChannel", "TextChannelWindow", "TextChatCommand", "TextChatMessageProperties", "TextDocument", "TextGenerator",
+    "TextLabel", "Texture", "Tool", "Torque", "TorsionSpringConstraint", "Trail",
+    "TremoloSoundEffect", "TrussPart", "Tween", "UIAspectRatioConstraint", "UIBlur", "UICorner",
+    "UIDragDetector", "UIFlexItem", "UIGradient", "UIGridLayout", "UIListLayout", "UIPadding",
+    "UIPageLayout", "UIScale", "UIShadow", "UISizeConstraint", "UIStroke", "UITableLayout",
+    "UITextSizeConstraint", "UnionOperation", "UniversalConstraint", "UnreliableRemoteEvent", "ValueCurve", "Vector2Value",
+    "Vector3Curve", "Vector3Value", "VectorForce", "VehicleController", "VehicleSeat", "VelocityMotor",
+    "VideoDisplay", "VideoFrame", "VideoPlayer", "ViewportCamera", "ViewportFrame", "VisualizationMode",
+    "VisualizationModeCategory", "WedgePart", "Weld", "WeldConstraint", "Wire", "WireframeHandleAdornment",
+    "WorkspaceAnnotation", "WorldModel", "WrapDeformer", "WrapLayer", "WrapTarget", "WrapTextureTransfer",
+];
+
+/// Sorted static slice of the 32 client-owned local services supported by the local host.
+const LOCAL_SERVICE_CLASSES: &[&str] = &[
+    "AnimationClipProvider", "CollectionService", "ContentProvider", "ContextActionService", "CoreGui", "CorePackages",
+    "Debris", "EncodingService", "GuiService", "HttpService", "JointsService", "KeyframeSequenceProvider",
+    "Lighting", "LocalizationService", "MaterialService", "PathfindingService", "PhysicsService", "ReplicatedFirst",
+    "RunService", "ServerScriptService", "ServerStorage", "SharedTableRegistry", "SoundService", "Stats",
+    "Teams", "TestService", "TextService", "TweenService", "UserInputService", "VRService",
+    "VirtualInputManager", "VirtualUser",
+];
+
+/// Sorted static slice of all 344 `Service`-tagged classes in Roblox 0.745 `API-Dump.json`.
+const SERVICE_CLASSES: &[&str] = &[
+    "AccountService", "AchievementService", "ActivityHistoryEventService", "AdService", "AnalyticsService", "AnimatedImageService",
+    "AnimationClipProvider", "AnimationFromVideoCreatorService", "AnimationFromVideoCreatorStudioService", "AnnotationsService", "AppAgeSignalsService", "AppLifecycleObserverService",
+    "AppRatingPromptService", "AppStorageService", "AppUpdateService", "AssetCounterService", "AssetDeliveryProxy", "AssetImportService",
+    "AssetManagerService", "AssetQualityService", "AssetService", "AudioFocusService", "AvatarChatService", "AvatarCreationService",
+    "AvatarEditorService", "AvatarImportService", "AvatarSettings", "BackendReplicatedStorage", "BackendServerScriptService", "BackendServerStorage",
+    "BadgeService", "BranchService", "BrowserService", "BugReporterService", "CSGDictionaryService", "CacheableContentProvider",
+    "CallingService", "CalloutService", "CaptureService", "ChangeHistoryService", "ChangeHistoryStreamingService", "Chat",
+    "ClientStorageService", "CloudCRUDService", "CloudClientService", "CloudExecutionService", "ClusterPacketCache", "CollaboratorsService",
+    "CollectionService", "CommerceService", "ConfigService", "ConfigureServerService", "ConnectivityService", "ContentProvider",
+    "ContextActionService", "ControllerService", "CookiesService", "CoreGui", "CoreGuiConfiguration", "CorePackages",
+    "CoreScriptDebuggingManagerHelper", "CoreScriptSyncService", "CreationDBService", "CreatorStoreService", "CrossDMScriptChangeListener", "DataStoreService",
+    "Debris", "DebugSettings", "DebuggablePluginWatcher", "DebuggerConnectionManager", "DebuggerManager", "DebuggerUIService",
+    "DeferredAssetManagerService", "DesignFoundationsService", "DeviceDisplayService", "DeviceIdService", "DraftsService", "DraggerService",
+    "EditableService", "EditorSourceService", "EncodingService", "EventIngestService", "ExampleV2Service", "ExperienceAuthService",
+    "ExperienceNotificationService", "ExperienceService", "ExperienceStateCaptureService", "ExperienceStateRecordingService", "ExplorerServiceVisibilityService", "ExternalIdentityService",
+    "FaceAnimatorService", "FacialAgeEstimationService", "FacialAnimationRecordingService", "FacialAnimationStreamingServiceV2", "FeatureMatchingService", "FeatureRestrictionManager",
+    "FileManagerService", "FileSyncReplicationService", "FlagStandService", "FlyweightService", "FriendService", "FriendsCallingService",
+    "GamePassService", "GameSettings", "GamepadService", "GenerationService", "GenericChallengeService", "Geometry",
+    "GeometryService", "GongService", "GroupService", "GuiService", "GuidRegistryService", "HSRDataContentProvider",
+    "HapticService", "HarmonyService", "HeapProfilerService", "HeatmapQueryService", "HeatmapService", "HeightmapImporterService",
+    "HiddenPlayerService", "Hopper", "HttpRbxApiService", "HttpService", "ILegacyStudioBridge", "IXPService",
+    "ImageScreenCaptureService", "IncrementalPatchBuilder", "InputReplayService", "InsertService", "InstanceExtensionsService", "InstanceFileSyncService",
+    "InstanceRegistryService", "IntegrityService", "IntentService", "InternalMessagingService", "InternalMessagingServiceVerifier", "JointsService",
+    "KeyboardService", "KeyframeSequenceProvider", "LanguageService", "LegacyStudioBridge", "Lighting", "LinkingService",
+    "LiveScriptingService", "LiveSyncService", "LocalStorageService", "LocalizationService", "LodDataService", "LogReporterService",
+    "LogService", "LoginService", "LuaSettings", "LuaWebService", "LuauExpressionService", "LuauScriptAnalyzerService",
+    "MLModelDeliveryService", "MLService", "MarketplaceService", "MatchmakingService", "MaterialGenerationService", "MaterialService",
+    "MemStorageService", "MemoryStoreService", "MeshContentProvider", "MessageBusService", "MessagingService", "MetaBreakpointManager",
+    "MicroProfilerService", "ModerationService", "MomentsService", "MouseService", "NetworkClient", "NetworkServer",
+    "NetworkSettings", "NonReplicatedCSGDictionaryService", "NotificationService", "OmniRecommendationsService", "OpenCloudService", "PackageService",
+    "PackageUIService", "Packages", "PartyEmulatorService", "PatchBundlerFileWatch", "PathfindingService", "PerformanceControlService",
+    "PermissionsService", "PhysicsService", "PhysicsSettings", "PinShortcutService", "PlaceAssetIdsService", "PlaceStatsService",
+    "PlacesService", "PlatformCloudStorageService", "PlatformFriendsService", "PlatformLibraries", "PlayerDataService", "PlayerEmulatorService",
+    "PlayerHydrationService", "PlayerViewService", "Players", "PluginConnectionService", "PluginDebugService", "PluginGuiService",
+    "PluginManagementService", "PluginPolicyService", "PointsService", "PolicyService", "PopLatencyService", "Preloaded",
+    "ProceduralBehaviorSchedulerService", "ProcessInstancePhysicsService", "ProjectService", "ProximityPromptService", "PublishService", "QueueService",
+    "RbxAnalyticsService", "RecommendationService", "ReflectionService", "RemoteCommandService", "RemoteCursorService", "RemoteDebuggerServer",
+    "RenderSettings", "ReplicatedFirst", "ReplicatedStorage", "RequestOrchestratorService", "RibbonNotificationService", "RobloxPluginGuiService",
+    "RobloxReplicatedStorage", "RobloxServerStorage", "RolloutValidationService", "RomarkRbxAnalyticsService", "RomarkService", "RtMessagingService",
+    "RunService", "RuntimeContentService", "RuntimeScriptService", "SafetyService", "SceneAnalysisService", "ScriptChangeService",
+    "ScriptCloneWatcher", "ScriptCloneWatcherHelper", "ScriptCommitService", "ScriptContext", "ScriptDebuggerService", "ScriptEditorService",
+    "ScriptProfilerService", "ScriptRegistrationService", "ScriptScannerService", "ScriptService", "Selection", "SelectionHighlightManager",
+    "SerializationService", "ServerScriptService", "ServerStorage", "ServiceVisibilityService", "SessionCheckService", "SessionService",
+    "SharedTableRegistry", "SlimAnimationReplicationService", "SlimContentProvider", "SlimDebugSettings", "SlimReplicationService", "SlimService",
+    "SmoothVoxelsUpgraderService", "SocialService", "SolidModelContentProvider", "SoundService", "SoundShimService", "SpawnerService",
+    "StartPageService", "StarterGui", "StarterPack", "StarterPlayer", "StartupMessageService", "Stats",
+    "StopWatchReporter", "Studio", "StudioAssetService", "StudioCameraService", "StudioCaptureService", "StudioData",
+    "StudioDeviceEmulatorService", "StudioDeviceSimulatorService", "StudioPublishService", "StudioScriptDebugEventListener", "StudioSdkService", "StudioService",
+    "StudioTestService", "StudioUserService", "StudioWidgetsService", "StylingService", "SystemThemeService", "TaskScheduler",
+    "TeamCreateData", "TeamCreatePublishService", "TeamCreateService", "Teams", "TelemetryService", "TeleportService",
+    "TemporaryCageMeshProvider", "TemporaryScriptService", "TestCoordinatorService", "TestService", "TextBoxService", "TextChatService",
+    "TextService", "TextureGenerationService", "ThirdPartyUserService", "TimerService", "ToastNotificationService", "TouchInputService",
+    "TraceRouteService", "TracerService", "TutorialService", "TweenService", "UGCAvatarService", "UGCValidationService",
+    "UIDragDetectorService", "UniqueIdLookupService", "UnvalidatedAssetService", "UserGameSettings", "UserInputService", "UserService",
+    "UserStorageService", "VRService", "VRStatusService", "VersionControlService", "VideoCaptureService", "VideoScreenCaptureService",
+    "VideoService", "VirtualInputManager", "VirtualUser", "VisibilityCheckDispatcher", "Visit", "VisualizationModeService",
+    "VoiceChatInternal", "VoiceChatService", "WebSocketService", "WebViewService", "WindowProtocolService", "Workspace",
+    "WrapContentProvider", "WrapDeformMeshProvider",
+];
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum BorrowedParent<'a> {
+    #[serde(borrow)]
+    Name(&'a str),
+    Other(serde::de::IgnoredAny),
+}
+
+#[derive(Deserialize)]
+struct BorrowedClassParentsFile<'a> {
+    #[serde(borrow)]
+    parents: HashMap<&'a str, BorrowedParent<'a>>,
+}
+
+struct StaticClassTable {
+    sorted_classes: Box<[&'static str]>,
+    id_by_name: HashMap<&'static str, u16>,
+    parent_index: Box<[u16]>,
+    in_raw_745_graph: Box<[bool]>,
+    ancestry_chains: Box<[Box<[&'static str]>]>,
+}
+
+impl StaticClassTable {
+    fn build() -> Self {
+        let parsed: BorrowedClassParentsFile<'static> =
+            serde_json::from_str(PINNED_CLASS_PARENTS_JSON)
+                .expect("pinned runtime/class-parents-745.json must parse");
+
+        let mut raw_edges: HashMap<&'static str, &'static str> =
+            HashMap::with_capacity(parsed.parents.len());
+        let mut all_names: HashSet<&'static str> =
+            HashSet::with_capacity(parsed.parents.len() + 16);
+
+        for (class, parent) in parsed.parents {
+            all_names.insert(class);
+            if let BorrowedParent::Name(parent_name) = parent {
+                all_names.insert(parent_name);
+                raw_edges.insert(class, parent_name);
+            }
+        }
+
+        let mut extended_edges = raw_edges.clone();
+        for (extra_class, extra_parent) in [
+            ("GlobalSettings", "GenericSettings"),
+            ("GenericSettings", "ServiceProvider"),
+            ("ServiceProvider", "Instance"),
+            ("PluginManager", "Instance"),
+        ] {
+            all_names.insert(extra_class);
+            all_names.insert(extra_parent);
+            extended_edges.entry(extra_class).or_insert(extra_parent);
+        }
+
+        let mut sorted: Vec<&'static str> = all_names.into_iter().collect();
+        sorted.sort_unstable();
+        assert!(sorted.len() < NO_PARENT as usize);
+
+        let mut id_by_name = HashMap::with_capacity(sorted.len());
+        for (idx, &name) in sorted.iter().enumerate() {
+            id_by_name.insert(name, idx as u16);
+        }
+        id_by_name.shrink_to_fit();
+
+        let mut parent_index = vec![NO_PARENT; sorted.len()];
+        let mut in_raw_745_graph = vec![false; sorted.len()];
+        for (idx, &name) in sorted.iter().enumerate() {
+            if raw_edges.contains_key(name) {
+                in_raw_745_graph[idx] = true;
+            }
+            if let Some(&parent_name) = extended_edges.get(name) {
+                parent_index[idx] = id_by_name[parent_name];
+            }
+        }
+
+        let mut ancestry_chains = Vec::with_capacity(sorted.len());
+        for (idx, &name) in sorted.iter().enumerate() {
+            let mut chain = Vec::with_capacity(8);
+            let mut cur = idx as u16;
+            let mut hops = 0usize;
+            while cur != NO_PARENT && hops <= sorted.len() {
+                chain.push(sorted[cur as usize]);
+                cur = parent_index[cur as usize];
+                hops += 1;
+            }
+            if chain.is_empty() {
+                chain.push(name);
+            }
+            ancestry_chains.push(chain.into_boxed_slice());
+        }
+
+        Self {
+            sorted_classes: sorted.into_boxed_slice(),
+            id_by_name,
+            parent_index: parent_index.into_boxed_slice(),
+            in_raw_745_graph: in_raw_745_graph.into_boxed_slice(),
+            ancestry_chains: ancestry_chains.into_boxed_slice(),
+        }
+    }
+
+    /// Exact zero-alloc `O(1)` equivalent of `AncestryIndex::is_a` for the pinned
+    /// `runtime/class-parents-745.json` graph.
+    #[inline]
+    fn raw_745_is_a(&self, actual: &str, requested: &str) -> bool {
+        if actual == requested || requested == "Instance" || requested == "Object" {
+            return true;
+        }
+        let Some(&actual_id) = self.id_by_name.get(actual) else {
+            return false;
+        };
+        if !self.in_raw_745_graph[actual_id as usize] {
+            return false;
+        }
+        let Some(&requested_id) = self.id_by_name.get(requested) else {
+            return false;
+        };
+        let mut cur = self.parent_index[actual_id as usize];
+        while cur != NO_PARENT {
+            if cur == requested_id {
+                return true;
+            }
+            // In `class-parents-745.json`, all intermediate parents are either keys in
+            // `raw_edges` or terminal `"Object"` (`parent_index == NO_PARENT`).
+            let prev = cur;
+            cur = self.parent_index[cur as usize];
+            if !self.in_raw_745_graph[prev as usize] {
+                break;
+            }
+        }
+        false
+    }
+
+    #[inline]
+    fn static_is_a(&self, actual: &str, requested: &str) -> bool {
+        if actual == requested || requested == "Instance" || requested == "Object" {
+            return true;
+        }
+        let Some(&actual_id) = self.id_by_name.get(actual) else {
+            return false;
+        };
+        let Some(&requested_id) = self.id_by_name.get(requested) else {
+            return false;
+        };
+        let mut cur = self.parent_index[actual_id as usize];
+        while cur != NO_PARENT {
+            if cur == requested_id {
+                return true;
+            }
+            cur = self.parent_index[cur as usize];
+        }
+        false
+    }
+}
+
+static STATIC_CLASS_TABLE: OnceLock<StaticClassTable> = OnceLock::new();
+static PINNED_ANCESTRY_INDEX: OnceLock<Arc<AncestryIndex>> = OnceLock::new();
+static PINNED_RAW_JSON_CACHE: OnceLock<Mutex<Vec<(u64, Box<[u8]>)>>> = OnceLock::new();
+
+#[inline]
+fn static_class_table() -> &'static StaticClassTable {
+    STATIC_CLASS_TABLE.get_or_init(StaticClassTable::build)
+}
+
+/// Sorted `&'static [&'static str]` slice of all creatable 0.745 classes.
+#[inline]
+pub fn creatable_classes() -> &'static [&'static str] {
+    CREATABLE_CLASSES
+}
+
+/// Returns `true` in `O(log N)` with `0` heap allocations if `class` is creatable in 0.745.
+#[inline]
+pub fn is_creatable_class(class: &str) -> bool {
+    CREATABLE_CLASSES.binary_search(&class).is_ok()
+}
+
+/// Sorted `&'static [&'static str]` slice of client-owned local service classes.
+#[inline]
+pub fn local_service_classes() -> &'static [&'static str] {
+    LOCAL_SERVICE_CLASSES
+}
+
+/// Returns `true` in `O(log N)` with `0` heap allocations if `class` is a supported local service.
+#[inline]
+pub fn is_local_service_class(class: &str) -> bool {
+    LOCAL_SERVICE_CLASSES.binary_search(&class).is_ok()
+}
+
+/// Sorted `&'static [&'static str]` slice of all `Service`-tagged 0.745 classes.
+#[inline]
+pub fn service_classes() -> &'static [&'static str] {
+    SERVICE_CLASSES
+}
+
+/// Returns `true` in `O(log N)` with `0` heap allocations if `class` is a 0.745 engine service.
+#[inline]
+pub fn is_service_class(class: &str) -> bool {
+    SERVICE_CLASSES.binary_search(&class).is_ok()
+}
+
+/// Sorted `&'static [&'static str]` slice of all known classes in the pinned 0.745 hierarchy.
+#[inline]
+pub fn known_classes() -> &'static [&'static str] {
+    &static_class_table().sorted_classes
+}
+
+/// Returns `true` in `O(1)` with `0` heap allocations if `class` is in the pinned 0.745 hierarchy.
+#[inline]
+pub fn is_known_class(class: &str) -> bool {
+    static_class_table().id_by_name.contains_key(class)
+}
+
+/// Returns the direct parent class name in `O(1)` with `0` heap allocations.
+#[inline]
+pub fn class_parent(class: &str) -> Option<&'static str> {
+    let table = static_class_table();
+    let &id = table.id_by_name.get(class)?;
+    let parent_id = table.parent_index[id as usize];
+    (parent_id != NO_PARENT).then(|| table.sorted_classes[parent_id as usize])
+}
+
+/// Returns the full borrowed ancestry slice (`[class, parent, ..., "Instance", "Object"]`)
+/// in `O(1)` with `0` heap allocations.
+#[inline]
+pub fn class_ancestry(class: &str) -> Option<&'static [&'static str]> {
+    let table = static_class_table();
+    let &id = table.id_by_name.get(class)?;
+    Some(&table.ancestry_chains[id as usize])
+}
+
+/// Lock-free `O(1)` `IsA` query against the pinned 0.745 class hierarchy (`0` heap allocations).
+#[inline]
+pub fn static_class_is_a(actual: &str, requested: &str) -> bool {
+    static_class_table().static_is_a(actual, requested)
+}
+
 struct AncestryIndex {
     // Only string parents are accepted. Array-valued parents retain only their
     // string elements, matching runtime/world_bindings.cpp::class_is_a.
     parents: HashMap<String, Vec<String>>,
     cache: Mutex<ClosureCache>,
+    is_pinned_745: bool,
 }
 
 struct RegistryEntry {
     digest: u64,
+    raw_json: Option<(u64, Box<[u8]>)>,
     index: Weak<AncestryIndex>,
 }
 
@@ -42,6 +418,22 @@ static CLASS_GRAPH_REGISTRY: OnceLock<Mutex<Vec<RegistryEntry>>> = OnceLock::new
 struct ClosureCache {
     closures: HashMap<String, HashSet<String>>,
     approximate_bytes: usize,
+}
+
+fn pinned_ancestry_index() -> &'static Arc<AncestryIndex> {
+    PINNED_ANCESTRY_INDEX.get_or_init(|| {
+        let map = crate::runtime_sources::pinned_class_parents_map();
+        let mut parents = HashMap::with_capacity(map.len());
+        for (class, parent) in map {
+            parents.insert(class.clone(), vec![parent.clone()]);
+        }
+        parents.shrink_to_fit();
+        Arc::new(AncestryIndex {
+            parents,
+            cache: Mutex::new(ClosureCache::default()),
+            is_pinned_745: true,
+        })
+    })
 }
 
 impl AncestryIndex {
@@ -58,28 +450,38 @@ impl AncestryIndex {
         let mut parents = HashMap::with_capacity(object.len());
         for (class, value) in object {
             validate_name(class)?;
-            let values: Vec<&str> = match value {
-                Value::String(parent) => vec![parent.as_str()],
-                Value::Array(entries) => entries.iter().filter_map(Value::as_str).collect(),
+            match value {
+                Value::String(parent) => {
+                    validate_name(parent)?;
+                    parents.insert(class.clone(), vec![parent.clone()]);
+                }
+                Value::Array(entries) => {
+                    let count = entries.iter().filter(|e| e.is_string()).count();
+                    let mut names = Vec::with_capacity(count);
+                    for parent in entries.iter().filter_map(Value::as_str) {
+                        validate_name(parent)?;
+                        names.push(parent.to_owned());
+                    }
+                    parents.insert(class.clone(), names);
+                }
                 // Invalid parent values were ignored by the C++ traversal.
                 _ => continue,
-            };
-            let mut names = Vec::with_capacity(values.len());
-            for parent in values {
-                validate_name(parent)?;
-                names.push(parent.to_owned());
             }
-            parents.insert(class.clone(), names);
         }
+        parents.shrink_to_fit();
         Ok(Self {
             parents,
             cache: Mutex::new(ClosureCache::default()),
+            is_pinned_745: false,
         })
     }
 
     fn is_a(&self, actual: &str, requested: &str) -> Result<bool, ()> {
         validate_name(actual)?;
         validate_name(requested)?;
+        if self.is_pinned_745 {
+            return Ok(static_class_table().raw_745_is_a(actual, requested));
+        }
         // Keep the exact fast-path semantics of the C++ helper.
         if actual == requested || requested == "Instance" || requested == "Object" {
             return Ok(true);
@@ -100,17 +502,22 @@ impl AncestryIndex {
 
         // Match the C++ worklist traversal: include `actual`, visit each class
         // once (including on cycles), and follow only recognized parent values.
-        let mut seen = HashSet::new();
-        let mut todo = vec![actual.to_owned()];
+        // Traverse using borrowed `&str` slices first so uncached/oversized
+        // closures allocate zero heap `String`s.
+        let mut visited: HashSet<&str> = HashSet::with_capacity(8);
+        let mut todo: Vec<&str> = Vec::with_capacity(8);
+        todo.push(actual);
         while let Some(class) = todo.pop() {
-            if !seen.insert(class.clone()) {
+            if !visited.insert(class) {
                 continue;
             }
-            if let Some(class_parents) = self.parents.get(&class) {
-                todo.extend(class_parents.iter().cloned());
+            if let Some(class_parents) = self.parents.get(class) {
+                for parent in class_parents {
+                    todo.push(parent.as_str());
+                }
             }
         }
-        let result = seen.contains(requested);
+        let result = visited.contains(requested);
 
         // Bound retained closures independently of the number of class names
         // queried by scripts. Large closures remain correct but uncached.
@@ -119,15 +526,26 @@ impl AncestryIndex {
             // acquires this lock. Recheck the key while holding it so a race
             // neither replaces the entry nor charges its memory twice.
             if !cache.closures.contains_key(actual) {
-                let cost = estimate_closure_cache_bytes(actual, &seen);
+                let cost = estimate_borrowed_closure_bytes(actual, &visited);
                 if cost <= MAX_CACHED_CLOSURE_BYTES.saturating_sub(cache.approximate_bytes) {
+                    let mut owned = HashSet::with_capacity(visited.len());
+                    for name in visited {
+                        owned.insert(name.to_owned());
+                    }
                     cache.approximate_bytes += cost;
-                    cache.closures.insert(actual.to_owned(), seen);
+                    cache.closures.insert(actual.to_owned(), owned);
                 }
             }
         }
         Ok(result)
     }
+}
+
+#[inline]
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    hasher.finish()
 }
 
 fn parent_digest(parents: &HashMap<String, Vec<String>>) -> u64 {
@@ -145,7 +563,68 @@ fn parent_digest(parents: &HashMap<String, Vec<String>>) -> u64 {
     hasher.finish()
 }
 
+fn lookup_cached_raw_json(bytes: &[u8]) -> Option<Arc<AncestryIndex>> {
+    if bytes.len() > MAX_RAW_JSON_CACHE_BYTES {
+        return None;
+    }
+    let raw_digest = hash_bytes(bytes);
+    if let Some(cache) = PINNED_RAW_JSON_CACHE.get() {
+        if let Ok(entries) = cache.lock() {
+            if entries
+                .iter()
+                .any(|(digest, stored)| *digest == raw_digest && stored.as_ref() == bytes)
+            {
+                return Some(Arc::clone(pinned_ancestry_index()));
+            }
+        }
+    }
+    let registry = CLASS_GRAPH_REGISTRY.get()?;
+    let entries = registry.lock().ok()?;
+    for entry in entries.iter() {
+        if let Some((digest, stored)) = &entry.raw_json {
+            if *digest == raw_digest && stored.as_ref() == bytes {
+                if let Some(existing) = entry.index.upgrade() {
+                    return Some(existing);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn record_pinned_raw_json(bytes: &[u8]) {
+    if bytes.len() > MAX_RAW_JSON_CACHE_BYTES {
+        return;
+    }
+    let raw_digest = hash_bytes(bytes);
+    let cache = PINNED_RAW_JSON_CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(mut entries) = cache.lock() {
+        if entries
+            .iter()
+            .any(|(digest, stored)| *digest == raw_digest && stored.as_ref() == bytes)
+        {
+            return;
+        }
+        if entries.len() < MAX_PINNED_RAW_JSON_VARIANTS {
+            entries.push((raw_digest, bytes.into()));
+        }
+    }
+}
+
+#[cfg(test)]
 fn intern_index(index: AncestryIndex) -> Arc<AncestryIndex> {
+    intern_index_with_raw(index, None)
+}
+
+fn intern_index_with_raw(index: AncestryIndex, raw_bytes: Option<&[u8]>) -> Arc<AncestryIndex> {
+    let pinned = pinned_ancestry_index();
+    if index.parents.len() == pinned.parents.len() && index.parents == pinned.parents {
+        if let Some(bytes) = raw_bytes {
+            record_pinned_raw_json(bytes);
+        }
+        return Arc::clone(pinned);
+    }
+
     let digest = parent_digest(&index.parents);
     let registry = CLASS_GRAPH_REGISTRY.get_or_init(|| Mutex::new(Vec::new()));
     let Ok(mut entries) = registry.lock() else {
@@ -155,11 +634,16 @@ fn intern_index(index: AncestryIndex) -> Arc<AncestryIndex> {
     };
 
     entries.retain(|entry| entry.index.strong_count() != 0);
-    for entry in entries.iter().filter(|entry| entry.digest == digest) {
+    for entry in entries.iter_mut().filter(|entry| entry.digest == digest) {
         if let Some(existing) = entry.index.upgrade() {
             // A digest collision cannot cause worlds with different metadata
             // to share their class graph.
             if existing.parents == index.parents {
+                if entry.raw_json.is_none() {
+                    if let Some(bytes) = raw_bytes.filter(|b| b.len() <= MAX_RAW_JSON_CACHE_BYTES) {
+                        entry.raw_json = Some((hash_bytes(bytes), bytes.into()));
+                    }
+                }
                 return existing;
             }
         }
@@ -167,14 +651,32 @@ fn intern_index(index: AncestryIndex) -> Arc<AncestryIndex> {
 
     let shared = Arc::new(index);
     if entries.len() < MAX_SHARED_CLASS_GRAPHS {
+        let raw_json = raw_bytes
+            .filter(|b| b.len() <= MAX_RAW_JSON_CACHE_BYTES)
+            .map(|b| (hash_bytes(b), b.into()));
         entries.push(RegistryEntry {
             digest,
+            raw_json,
             index: Arc::downgrade(&shared),
         });
     }
     shared
 }
 
+fn estimate_borrowed_closure_bytes(actual: &str, closure: &HashSet<&str>) -> usize {
+    closure.iter().fold(
+        CACHE_ENTRY_OVERHEAD_BYTES
+            .saturating_add(actual.len())
+            .saturating_add(CACHE_NAME_OVERHEAD_BYTES),
+        |bytes, name| {
+            bytes
+                .saturating_add(CACHE_NAME_OVERHEAD_BYTES)
+                .saturating_add(name.len())
+        },
+    )
+}
+
+#[cfg(test)]
 fn estimate_closure_cache_bytes(actual: &str, closure: &HashSet<String>) -> usize {
     closure.iter().fold(
         CACHE_ENTRY_OVERHEAD_BYTES
@@ -212,10 +714,13 @@ pub unsafe extern "C" fn local_rust_class_graph_new(json: *const u8, len: usize)
         }
         // SAFETY: guaranteed by this function's FFI contract; length is bounded.
         let bytes = unsafe { slice::from_raw_parts(json, len) };
+        if let Some(cached) = lookup_cached_raw_json(bytes) {
+            return Box::into_raw(Box::new(cached)).cast::<c_void>();
+        }
         let Ok(index) = AncestryIndex::from_json(bytes) else {
             return std::ptr::null_mut();
         };
-        Box::into_raw(Box::new(intern_index(index))).cast::<c_void>()
+        Box::into_raw(Box::new(intern_index_with_raw(index, Some(bytes)))).cast::<c_void>()
     }))
     .unwrap_or(std::ptr::null_mut())
 }
@@ -388,6 +893,7 @@ mod tests {
         let graph = AncestryIndex {
             parents,
             cache: Mutex::new(ClosureCache::default()),
+            is_pinned_745: false,
         };
 
         assert!(!graph.is_a(&names[0], "NotPresent").unwrap());
@@ -446,5 +952,116 @@ mod tests {
         );
         // SAFETY: this releases the one live handle created above.
         unsafe { local_rust_class_graph_free(handle) };
+    }
+
+    #[test]
+    fn static_slices_are_sorted_unique_and_match_pinned_745_catalogs() {
+        for slice in [
+            creatable_classes(),
+            local_service_classes(),
+            service_classes(),
+            known_classes(),
+        ] {
+            assert!(!slice.is_empty());
+            for pair in slice.windows(2) {
+                assert!(
+                    pair[0] < pair[1],
+                    "static slice not strictly sorted: {:?} >= {:?}",
+                    pair[0],
+                    pair[1]
+                );
+            }
+        }
+        for &svc in local_service_classes() {
+            assert!(
+                is_service_class(svc),
+                "local service {svc} must be in service_classes()"
+            );
+            assert!(is_local_service_class(svc));
+        }
+        assert!(!is_local_service_class("Part"));
+        assert!(!is_service_class("Part"));
+        assert!(is_service_class("Workspace"));
+        assert!(is_service_class("Players"));
+        assert!(is_service_class("RunService"));
+
+        let constructors: Value = serde_json::from_str(include_str!(
+            "../../runtime/class-constructors-745.json"
+        ))
+        .expect("pinned class-constructors-745.json");
+        let classes = constructors["classes"].as_object().unwrap();
+        let mut expected_creatable: Vec<&str> = classes
+            .iter()
+            .filter_map(|(name, desc)| {
+                (desc.get("creatable").and_then(Value::as_bool) == Some(true))
+                    .then_some(name.as_str())
+            })
+            .collect();
+        expected_creatable.sort_unstable();
+        assert_eq!(creatable_classes(), expected_creatable.as_slice());
+        for (name, desc) in classes {
+            let expected = desc.get("creatable").and_then(Value::as_bool) == Some(true);
+            assert_eq!(is_creatable_class(name), expected, "creatable mismatch: {name}");
+        }
+        assert!(!is_creatable_class("DataModel"));
+        assert!(!is_creatable_class("NotARealClass"));
+    }
+
+    #[test]
+    fn pinned_745_fast_path_matches_uncached_ancestry_for_all_class_pairs() {
+        let parents_value = crate::runtime_sources::pinned_class_parents_value();
+        let json_bytes = serde_json::to_vec(parents_value).unwrap();
+        let uncached = AncestryIndex::from_json(&json_bytes).expect("valid 745 json");
+        assert!(!uncached.is_pinned_745);
+
+        let pinned = pinned_ancestry_index();
+        assert!(pinned.is_pinned_745);
+
+        let mut probe_names: Vec<&str> = known_classes().to_vec();
+        probe_names.extend(["UnknownClass", "CustomWidget", ""]);
+
+        for &actual in &probe_names {
+            for &requested in &probe_names {
+                assert_eq!(
+                    pinned.is_a(actual, requested),
+                    uncached.is_a(actual, requested),
+                    "mismatch for ({actual:?}, {requested:?})"
+                );
+            }
+        }
+        // Pinned graph queries must never populate or lock ClosureCache.
+        assert!(pinned.cache.lock().unwrap().closures.is_empty());
+
+        // Verify FFI raw-JSON fast path reuses the pinned Arc without reparsing.
+        let h1 = unsafe { local_rust_class_graph_new(json_bytes.as_ptr(), json_bytes.len()) };
+        let h2 = unsafe { local_rust_class_graph_new(json_bytes.as_ptr(), json_bytes.len()) };
+        assert!(!h1.is_null() && !h2.is_null());
+        let arc1 = unsafe { &*h1.cast::<Arc<AncestryIndex>>() };
+        let arc2 = unsafe { &*h2.cast::<Arc<AncestryIndex>>() };
+        assert!(Arc::ptr_eq(arc1, pinned));
+        assert!(Arc::ptr_eq(arc2, pinned));
+        unsafe {
+            local_rust_class_graph_free(h1);
+            local_rust_class_graph_free(h2);
+        }
+
+        // Verify static hierarchy helpers.
+        assert_eq!(class_parent("Part"), Some("FormFactorPart"));
+        assert_eq!(
+            class_ancestry("Part"),
+            Some(
+                &[
+                    "Part",
+                    "FormFactorPart",
+                    "BasePart",
+                    "PVInstance",
+                    "Instance",
+                    "Object"
+                ][..]
+            )
+        );
+        assert!(static_class_is_a("MeshPart", "BasePart"));
+        assert!(static_class_is_a("GlobalSettings", "ServiceProvider"));
+        assert!(!static_class_is_a("Part", "GuiObject"));
     }
 }

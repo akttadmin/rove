@@ -145,7 +145,13 @@ pub fn encode_server_event(
     let mut body = varuint(event.arguments.len() as u64);
     let mut budget = MAX_VALUE_ITEMS;
     for value in &event.arguments {
-        body.extend(variant(value, view, 0, &mut budget)?);
+        body.extend(variant_with_schema(
+            value,
+            Some(schema),
+            view,
+            0,
+            &mut budget,
+        )?);
     }
     if body.len() > MAX_REMOTE_CALL {
         return Err(RpcError::Invalid("Remote event tuple exceeds limit".into()));
@@ -230,7 +236,7 @@ pub fn encode_reflected_signal(
     }
     let mut body = Vec::new();
     for (ty, value) in signal.argument_types.iter().zip(&signal.arguments) {
-        body.extend(typed_signal_value(*ty, value, view)?);
+        body.extend(typed_signal_value(schema, *ty, value, view)?);
         if body.len() > MAX_REMOTE_CALL {
             return Err(RpcError::Invalid(
                 "Reflected signal exceeds wire limit".into(),
@@ -245,26 +251,34 @@ pub fn encode_reflected_signal(
     Ok(payload)
 }
 
-fn typed_signal_value(type_id: u8, value: &Value, view: &WorldView) -> Result<Vec<u8>, RpcError> {
+fn typed_signal_value(
+    schema: &Schema,
+    type_id: u8,
+    value: &Value,
+    view: &WorldView,
+) -> Result<Vec<u8>, RpcError> {
     match type_id {
         0 | 3 if value.is_null() => Ok(Vec::new()),
         0 | 3 => Err(RpcError::Invalid("Signal argument must be nil".into())),
-        2 | 8 | 33 => {
-            let s = value
-                .as_str()
-                .ok_or_else(|| RpcError::Invalid("Expected remote string".into()))?;
-            string_bytes(s.as_bytes())
+        2 => {
+            let bytes = text_or_bytes(value, "Expected remote string")?;
+            string_bytes(&bytes)
+        }
+        8 | 33 => {
+            let bytes = text_or_bytes(value, "Expected remote string")?;
+            compressed_content_id(schema, &bytes)
         }
         7 => {
-            let n = value
-                .get("$enum")
-                .and_then(|v| v.get("value"))
-                .unwrap_or(value)
-                .as_u64()
-                .filter(|n| *n <= u32::MAX as u64)
-                .ok_or_else(|| {
-                    RpcError::Invalid("Signal enum must be an unsigned integer".into())
-                })?;
+            let n = if let Some(inner) = value.get("$enum") {
+                if value.as_object().is_none_or(|o| o.len() != 1) {
+                    return Err(RpcError::Invalid("Invalid signal enum".into()));
+                }
+                parse_enum(inner, Some(schema))?.1
+            } else {
+                exact_integer(value, 0, u32::MAX as i64)
+                    .map_err(|_| RpcError::Invalid("Signal enum must be an unsigned integer".into()))?
+                    as u64
+            };
             Ok(varuint(n))
         }
         9 => value
@@ -289,9 +303,111 @@ fn typed_signal_value(type_id: u8, value: &Value, view: &WorldView) -> Result<Ve
                 Ok(n.to_le_bytes().to_vec())
             }
         }
+        16 => {
+            let bits = if let Some(inner) = value
+                .as_object()
+                .filter(|o| o.len() == 1)
+                .and_then(|o| o.get("$faces"))
+            {
+                parse_faces_bits(inner)?
+            } else {
+                exact_integer(value, 0, 63)? as u8
+            };
+            Ok((i32::from(bits)).to_le_bytes().to_vec())
+        }
+        17 => {
+            let bits = if let Some(inner) = value
+                .as_object()
+                .filter(|o| o.len() == 1)
+                .and_then(|o| o.get("$axes"))
+            {
+                parse_axes_bits(inner)?
+            } else {
+                exact_integer(value, 0, 7)? as u8
+            };
+            Ok((i32::from(bits)).to_le_bytes().to_vec())
+        }
+        20 => {
+            let inner = value
+                .as_object()
+                .filter(|o| o.len() == 1)
+                .and_then(|o| o.get("$color3"))
+                .ok_or_else(|| {
+                    RpcError::Invalid("Signal argument does not match received signature".into())
+                })?;
+            let rgb = extract_vec3_components(inner)?;
+            Ok(rgb.map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8).to_vec())
+        }
+        26 => {
+            let inner = value
+                .as_object()
+                .filter(|o| o.len() == 1)
+                .and_then(|o| o.get("$cframe"))
+                .ok_or_else(|| {
+                    RpcError::Invalid("Signal argument does not match received signature".into())
+                })?;
+            encode_cframe_matrix_body(inner)
+        }
+        28 | 69 if value.is_null() => Ok(vec![0]),
+        34 => {
+            let n = exact_integer(value, 0, u32::MAX as i64)? as u64;
+            Ok(varuint(n))
+        }
+        41 if value.is_null() => Ok(vec![0]),
+        41 if value.is_array() => encode_physical_properties_body(value),
+        44 => {
+            let n = exact_integer(value, i64::MIN, i64::MAX)?;
+            signed(n)
+        }
+        50 if value.is_null() => Ok(vec![0]),
+        50 => {
+            let inner = value
+                .as_object()
+                .filter(|o| o.len() == 1)
+                .and_then(|o| o.get("$cframe"))
+                .ok_or_else(|| {
+                    RpcError::Invalid("Signal argument does not match received signature".into())
+                })?;
+            encode_optional_cframe_matrix_body(inner)
+        }
+        51 if value.is_null() => Ok(vec![0]),
+        51 => {
+            let inner = value
+                .as_object()
+                .filter(|o| o.len() == 1)
+                .and_then(|o| o.get("$cframe"))
+                .ok_or_else(|| {
+                    RpcError::Invalid("Signal argument does not match received signature".into())
+                })?;
+            let full = encode_cframe(inner)?;
+            let pos_bytes = &full[1..13];
+            let selector = full[13];
+            let mut out = Vec::with_capacity(19);
+            out.push(0x80 | selector);
+            if selector == 0 {
+                out.extend_from_slice(&full[14..20]);
+            }
+            out.extend_from_slice(pos_bytes);
+            Ok(out)
+        }
+        55 | 62 => {
+            let n = exact_u64(value)?;
+            Ok(n.to_le_bytes().to_vec())
+        }
+        61 => encode_content_signal_body(schema, value, view),
+        70 | 71 => {
+            let inner = value
+                .as_object()
+                .filter(|o| o.len() == 1)
+                .and_then(|o| o.get("$tween_info"))
+                .ok_or_else(|| {
+                    RpcError::Invalid("Signal argument does not match received signature".into())
+                })?;
+            encode_tween_info_body(inner, type_id == 71)
+        }
         _ => {
             let mut budget = MAX_VALUE_ITEMS;
-            let encoded = variant(value, view, 0, &mut budget)?;
+            let encoded = variant_with_schema(value, Some(schema), view, 0, &mut budget)?;
             let compatible = match type_id {
                 29 => 30,
                 32 => 31,
@@ -815,7 +931,13 @@ impl RpcSession {
         let mut body = varuint(call.arguments.len() as u64);
         let mut budget = MAX_VALUE_ITEMS;
         for value in &call.arguments {
-            body.extend(variant(value, view, 0, &mut budget)?);
+            body.extend(variant_with_schema(
+                value,
+                Some(schema),
+                view,
+                0,
+                &mut budget,
+            )?);
         }
         if body.len() > MAX_REMOTE_CALL {
             return Err(RpcError::Invalid(
@@ -966,7 +1088,13 @@ fn encode_client_reply(
             let mut body = varuint(reply.values.len() as u64);
             let mut budget = MAX_VALUE_ITEMS;
             for value in &reply.values {
-                body.extend(variant(value, view, 0, &mut budget)?);
+                body.extend(variant_with_schema(
+                    value,
+                    Some(schema),
+                    view,
+                    0,
+                    &mut budget,
+                )?);
             }
             if body.len() > MAX_TUPLE {
                 return Err(RpcError::Invalid(
@@ -1004,8 +1132,19 @@ fn encode_client_reply(
     Ok(payload)
 }
 
+#[cfg(test)]
 fn variant(
     value: &Value,
+    view: &WorldView,
+    depth: usize,
+    budget: &mut usize,
+) -> Result<Vec<u8>, RpcError> {
+    variant_with_schema(value, None, view, depth, budget)
+}
+
+fn variant_with_schema(
+    value: &Value,
+    schema: Option<&Schema>,
     view: &WorldView,
     depth: usize,
     budget: &mut usize,
@@ -1067,8 +1206,16 @@ fn variant(
         out.extend(guid(Some(parse_guid(text)?))?);
         return Ok(out);
     }
+    if let Some(enum_data) = obj.get("$enum") {
+        let (enum_id, enum_val) = parse_enum(enum_data, schema)?;
+        let mut out = Vec::with_capacity(9);
+        out.push(7);
+        out.extend(enum_id.to_le_bytes());
+        out.extend(varuint(enum_val));
+        return Ok(out);
+    }
     if let Some(values) = obj.get("$remote_array").and_then(Value::as_array) {
-        return encode_array_tag(30, values, view, depth, budget);
+        return encode_array_tag(30, values, schema, view, depth, budget);
     }
     if let Some(entries) = obj.get("$remote_map").and_then(Value::as_array) {
         if entries.len() > *budget {
@@ -1082,141 +1229,964 @@ fn variant(
                 .as_array()
                 .filter(|p| p.len() == 2)
                 .ok_or_else(|| RpcError::Invalid("Invalid remote dictionary entry".into()))?;
-            let key = p[0]
-                .as_str()
-                .ok_or_else(|| RpcError::Invalid("Remote dictionary key must be a string".into()))?
-                .as_bytes();
-            if !keys.insert(key.to_vec()) {
+            let key = text_or_bytes(&p[0], "Remote dictionary key must be a string")?;
+            if !keys.insert(key.clone()) {
                 return Err(RpcError::Invalid("Duplicate remote dictionary key".into()));
             }
-            out.extend(string_bytes(key)?);
-            out.extend(variant(&p[1], view, depth + 1, budget)?);
+            out.extend(string_bytes(&key)?);
+            out.extend(variant_with_schema(&p[1], schema, view, depth + 1, budget)?);
         }
         return Ok(out);
     }
-    engine_variant(obj)
+    engine_variant(obj, budget)
 }
 
 fn encode_array(
     values: &[Value],
+    schema: Option<&Schema>,
     view: &WorldView,
     depth: usize,
     budget: &mut usize,
 ) -> Result<Vec<u8>, RpcError> {
     let mut out = varuint(values.len() as u64);
     for v in values {
-        out.extend(variant(v, view, depth + 1, budget)?);
+        out.extend(variant_with_schema(v, schema, view, depth + 1, budget)?);
     }
     Ok(out)
 }
 fn encode_array_tag(
     tag: u8,
     values: &[Value],
+    schema: Option<&Schema>,
     view: &WorldView,
     depth: usize,
     budget: &mut usize,
 ) -> Result<Vec<u8>, RpcError> {
     let mut out = vec![tag];
-    out.extend(encode_array(values, view, depth, budget)?);
+    out.extend(encode_array(values, schema, view, depth, budget)?);
     Ok(out)
 }
 
-fn engine_variant(obj: &serde_json::Map<String, Value>) -> Result<Vec<u8>, RpcError> {
+fn engine_variant(
+    obj: &serde_json::Map<String, Value>,
+    budget: &mut usize,
+) -> Result<Vec<u8>, RpcError> {
     let (tag, data) = obj
         .iter()
         .next()
         .ok_or_else(|| RpcError::Invalid("Remote result datatype is not yet supported".into()))?;
-    if tag == "$brickcolor" {
-        let n = exact_integer(data, 0, 65535)? as u16;
-        let mut b = vec![18];
-        b.extend(n.to_le_bytes());
-        return Ok(b);
-    }
-    if tag == "$datetime" {
-        let n = exact_integer(data, -17_987_443_200_000, 253_402_300_799_999)? as i64;
-        let mut b = vec![48];
-        b.extend(n.to_le_bytes());
-        return Ok(b);
-    }
-    if tag == "$buffer_hex" {
-        let bytes = hex_decode(
-            data.as_str()
-                .ok_or_else(|| RpcError::Invalid("Invalid remote buffer".into()))?,
-        )?;
-        let mut b = vec![56, 0];
-        b.extend(varuint(bytes.len() as u64));
-        b.extend(bytes);
-        return Ok(b);
-    }
-    if tag == "$udim" {
-        let a = data
-            .as_array()
-            .filter(|a| a.len() == 2)
-            .ok_or_else(|| RpcError::Invalid("Invalid remote datatype components".into()))?;
-        let scale = a[0]
-            .as_f64()
-            .filter(|x| x.is_finite())
-            .ok_or_else(|| RpcError::Invalid("Invalid remote datatype components".into()))?
-            as f32;
-        let offset = exact_integer(&a[1], i32::MIN as i64, i32::MAX as i64)? as i32;
-        let mut b = vec![13];
-        b.extend(scale.to_le_bytes());
-        b.extend(offset.to_le_bytes());
-        return Ok(b);
-    }
-    if tag == "$udim2" || tag == "$rect" {
-        let a = data
-            .as_array()
-            .filter(|a| a.len() == 2)
-            .ok_or_else(|| RpcError::Invalid("Invalid paired remote datatype".into()))?;
-        let inner = if tag == "$udim2" { "$udim" } else { "$vector2" };
-        let mut b = vec![if tag == "$udim2" { 14 } else { 40 }];
-        for v in a {
-            let o = v
+    match tag.as_str() {
+        "$brickcolor" => {
+            let n = exact_integer(data, 0, 65535)? as u16;
+            let mut b = vec![18];
+            b.extend(n.to_le_bytes());
+            Ok(b)
+        }
+        "$datetime" => {
+            let n = exact_integer(data, -17_987_443_200_000, 253_402_300_799_999)? as i64;
+            let mut b = vec![48];
+            b.extend(n.to_le_bytes());
+            Ok(b)
+        }
+        "$buffer_hex" => {
+            let bytes = hex_decode(
+                data.as_str()
+                    .ok_or_else(|| RpcError::Invalid("Invalid remote buffer".into()))?,
+            )?;
+            let mut b = vec![56, 0];
+            b.extend(varuint(bytes.len() as u64));
+            b.extend(bytes);
+            Ok(b)
+        }
+        "$udim" => {
+            let (scale, offset) = extract_udim_components(data)?;
+            let mut b = vec![13];
+            b.extend(scale.to_le_bytes());
+            b.extend(offset.to_le_bytes());
+            Ok(b)
+        }
+        "$udim2" => {
+            let a = data
+                .as_array()
+                .filter(|a| a.len() == 2)
+                .ok_or_else(|| RpcError::Invalid("Invalid paired remote datatype".into()))?;
+            let mut b = Vec::with_capacity(17);
+            b.push(14);
+            for v in a {
+                let inner = v
+                    .as_object()
+                    .filter(|o| o.len() == 1)
+                    .and_then(|o| o.get("$udim"))
+                    .ok_or_else(|| RpcError::Invalid("Invalid nested remote datatype".into()))?;
+                let (scale, offset) = extract_udim_components(inner)?;
+                b.extend(scale.to_le_bytes());
+                b.extend(offset.to_le_bytes());
+            }
+            Ok(b)
+        }
+        "$rect" => {
+            let a = data
+                .as_array()
+                .filter(|a| a.len() == 2)
+                .ok_or_else(|| RpcError::Invalid("Invalid paired remote datatype".into()))?;
+            let p0 = extract_vec2_components(&a[0])?;
+            let p1 = extract_vec2_components(&a[1])?;
+            let mut b = Vec::with_capacity(17);
+            b.push(40);
+            for f in [p0[0], p0[1], p1[0], p1[1]] {
+                b.extend(f.to_le_bytes());
+            }
+            Ok(b)
+        }
+        "$ray" | "$region3" => {
+            let a = data
+                .as_array()
+                .filter(|a| a.len() == 2)
+                .ok_or_else(|| RpcError::Invalid("Invalid paired remote datatype".into()))?;
+            let p0 = extract_vec3_components(&a[0])?;
+            let p1 = extract_vec3_components(&a[1])?;
+            let mut b = Vec::with_capacity(25);
+            b.push(if tag == "$ray" { 15 } else { 42 });
+            for f in [p0[0], p0[1], p0[2], p1[0], p1[1], p1[2]] {
+                b.extend(f.to_le_bytes());
+            }
+            Ok(b)
+        }
+        "$faces" => {
+            let bits = i32::from(parse_faces_bits(data)?);
+            let mut b = Vec::with_capacity(5);
+            b.push(16);
+            b.extend(bits.to_le_bytes());
+            Ok(b)
+        }
+        "$axes" => {
+            let bits = i32::from(parse_axes_bits(data)?);
+            let mut b = Vec::with_capacity(5);
+            b.push(17);
+            b.extend(bits.to_le_bytes());
+            Ok(b)
+        }
+        "$vector2int16" => {
+            let a = data
+                .as_array()
+                .filter(|a| a.len() == 2)
+                .ok_or_else(|| RpcError::Invalid("Invalid remote Vector2int16".into()))?;
+            let mut b = Vec::with_capacity(5);
+            b.push(24);
+            for v in a {
+                let n = exact_integer(v, i16::MIN as i64, i16::MAX as i64)? as i16;
+                b.extend(n.to_le_bytes());
+            }
+            Ok(b)
+        }
+        "$vector3int16" => {
+            let p = extract_vec3int16_components(data)?;
+            let mut b = Vec::with_capacity(7);
+            b.push(25);
+            for n in p {
+                b.extend(n.to_le_bytes());
+            }
+            Ok(b)
+        }
+        "$region3int16" => {
+            let a = data
+                .as_array()
+                .filter(|a| a.len() == 2)
+                .ok_or_else(|| RpcError::Invalid("Invalid remote Region3int16".into()))?;
+            let p0 = extract_vec3int16_components(&a[0])?;
+            let p1 = extract_vec3int16_components(&a[1])?;
+            let mut b = Vec::with_capacity(13);
+            b.push(43);
+            for n in [p0[0], p0[1], p0[2], p1[0], p1[1], p1[2]] {
+                b.extend(n.to_le_bytes());
+            }
+            Ok(b)
+        }
+        "$number_keypoint" => {
+            let kp = data
+                .as_array()
+                .filter(|a| a.len() == 3)
+                .ok_or_else(|| RpcError::Invalid("Invalid NumberSequenceKeypoint".into()))?;
+            let mut b = Vec::with_capacity(13);
+            b.push(36);
+            for v in kp {
+                b.extend(extract_f32(v)?.to_le_bytes());
+            }
+            Ok(b)
+        }
+        "$color_keypoint" => {
+            let kp = data
+                .as_array()
+                .filter(|a| a.len() == 2)
+                .ok_or_else(|| RpcError::Invalid("Invalid ColorSequenceKeypoint".into()))?;
+            let t = extract_f32(&kp[0])?;
+            let rgb = extract_color3_components(&kp[1])?;
+            let mut b = Vec::with_capacity(21);
+            b.push(39);
+            for f in [t, rgb[0], rgb[1], rgb[2], 0.0f32] {
+                b.extend(f.to_le_bytes());
+            }
+            Ok(b)
+        }
+        "$number_sequence" => {
+            let points = data
+                .as_array()
+                .filter(|a| (2..=4096).contains(&a.len()))
+                .ok_or_else(|| RpcError::Invalid("Invalid remote NumberSequence".into()))?;
+            if points.len() > *budget {
+                return Err(RpcError::Invalid(
+                    "Remote value nesting or item limit exceeded".into(),
+                ));
+            }
+            *budget -= points.len();
+            let mut b = Vec::with_capacity(5 + points.len() * 12);
+            b.push(35);
+            b.extend((points.len() as u32).to_le_bytes());
+            for pt in points {
+                let inner = if let Some(inner) = pt
+                    .as_object()
+                    .filter(|o| o.len() == 1)
+                    .and_then(|o| o.get("$number_keypoint"))
+                {
+                    inner
+                } else {
+                    pt
+                };
+                let kp = inner
+                    .as_array()
+                    .filter(|a| a.len() == 3)
+                    .ok_or_else(|| RpcError::Invalid("Invalid NumberSequenceKeypoint".into()))?;
+                for v in kp {
+                    b.extend(extract_f32(v)?.to_le_bytes());
+                }
+            }
+            Ok(b)
+        }
+        "$color_sequence" => {
+            let points = data
+                .as_array()
+                .filter(|a| (2..=4096).contains(&a.len()))
+                .ok_or_else(|| RpcError::Invalid("Invalid remote ColorSequence".into()))?;
+            if points.len() > *budget {
+                return Err(RpcError::Invalid(
+                    "Remote value nesting or item limit exceeded".into(),
+                ));
+            }
+            *budget -= points.len();
+            let mut b = Vec::with_capacity(5 + points.len() * 20);
+            b.push(38);
+            b.extend((points.len() as u32).to_le_bytes());
+            for pt in points {
+                let inner = if let Some(inner) = pt
+                    .as_object()
+                    .filter(|o| o.len() == 1)
+                    .and_then(|o| o.get("$color_keypoint"))
+                {
+                    inner
+                } else {
+                    pt
+                };
+                let kp = inner
+                    .as_array()
+                    .filter(|a| a.len() == 2)
+                    .ok_or_else(|| RpcError::Invalid("Invalid ColorSequenceKeypoint".into()))?;
+                let t = extract_f32(&kp[0])?;
+                let rgb = extract_color3_components(&kp[1])?;
+                for f in [t, rgb[0], rgb[1], rgb[2], 0.0f32] {
+                    b.extend(f.to_le_bytes());
+                }
+            }
+            Ok(b)
+        }
+        "$physical_properties" => {
+            let mut b = Vec::with_capacity(26);
+            b.push(41);
+            b.extend(encode_physical_properties_body(data)?);
+            Ok(b)
+        }
+        "$unique_id" => {
+            let map = data
                 .as_object()
-                .filter(|o| o.len() == 1 && o.contains_key(inner))
-                .ok_or_else(|| RpcError::Invalid("Invalid nested remote datatype".into()))?;
-            let encoded = engine_variant(o)?;
-            b.extend_from_slice(&encoded[1..]);
+                .filter(|o| o.len() == 3)
+                .ok_or_else(|| RpcError::Invalid("Invalid remote UniqueId".into()))?;
+            let index = exact_integer(
+                map.get("index")
+                    .ok_or_else(|| RpcError::Invalid("Invalid remote UniqueId".into()))?,
+                0,
+                u32::MAX as i64,
+            )? as u32;
+            let time = exact_integer(
+                map.get("time")
+                    .ok_or_else(|| RpcError::Invalid("Invalid remote UniqueId".into()))?,
+                0,
+                u32::MAX as i64,
+            )? as u32;
+            let random = exact_u64(
+                map.get("random")
+                    .ok_or_else(|| RpcError::Invalid("Invalid remote UniqueId".into()))?,
+            )?;
+            let mut b = Vec::with_capacity(17);
+            b.push(52);
+            b.extend(random.to_le_bytes());
+            b.extend(time.to_le_bytes());
+            b.extend(index.to_le_bytes());
+            Ok(b)
         }
-        return Ok(b);
-    }
-    if tag == "$cframe" {
-        return encode_cframe(data);
-    }
-    let (kind, count) = match tag.as_str() {
-        "$color3" => (19, 3),
-        "$vector2" => (21, 2),
-        "$vector3" => (22, 3),
-        "$number_range" => (37, 2),
-        _ => {
-            return Err(RpcError::Invalid(
-                "Remote result datatype is not yet supported".into(),
-            ))
+        "$path_waypoint" => {
+            let map = data
+                .as_object()
+                .ok_or_else(|| RpcError::Invalid("Invalid remote PathWaypoint".into()))?;
+            for k in map.keys() {
+                if !matches!(k.as_str(), "position" | "action" | "label") {
+                    return Err(RpcError::Invalid("Invalid remote PathWaypoint".into()));
+                }
+            }
+            let pos = extract_vec3_components(
+                map.get("position")
+                    .ok_or_else(|| RpcError::Invalid("Invalid remote PathWaypoint".into()))?,
+            )?;
+            let action = exact_integer(
+                map.get("action")
+                    .ok_or_else(|| RpcError::Invalid("Invalid remote PathWaypoint".into()))?,
+                0,
+                2,
+            )? as u8;
+            let label = match map.get("label") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(v) => text_or_bytes(v, "Invalid remote PathWaypoint label")?,
+            };
+            if label.len() > 65_536 {
+                return Err(RpcError::Invalid("Remote string exceeds limit".into()));
+            }
+            let mut b = Vec::with_capacity(18 + label.len());
+            b.push(53);
+            for f in pos {
+                b.extend(f.to_le_bytes());
+            }
+            b.push(action);
+            b.extend((label.len() as u32).to_le_bytes());
+            b.extend(label);
+            Ok(b)
         }
-    };
-    let values = data
-        .as_array()
-        .filter(|a| a.len() == count)
+        "$font" => {
+            let (weight, style, mut family, cached) = parse_font(data)?;
+            if weight >= 1001 || style > 1 {
+                return Err(RpcError::Invalid("Invalid remote Font".into()));
+            }
+            for byte in &mut family {
+                if *byte == b'\\' {
+                    *byte = b'/';
+                }
+            }
+            let mut b = Vec::with_capacity(12 + family.len() + cached.len());
+            b.push(54);
+            b.extend(weight.to_le_bytes());
+            b.push(style);
+            b.extend((family.len() as u32).to_le_bytes());
+            b.extend(family);
+            b.extend((cached.len() as u32).to_le_bytes());
+            b.extend(cached);
+            Ok(b)
+        }
+        "$tween_info" => {
+            let obj = data
+                .as_object()
+                .ok_or_else(|| RpcError::Invalid("Invalid remote TweenInfo".into()))?;
+            let needs_v2 = obj.contains_key("params")
+                || obj.contains_key("curve")
+                || obj
+                    .get("easing_style")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|s| s >= 11);
+            let mut b = Vec::with_capacity(24);
+            b.push(if needs_v2 { 71 } else { 70 });
+            b.extend(encode_tween_info_body(data, needs_v2)?);
+            Ok(b)
+        }
+        "$cframe" => encode_cframe(data),
+        "$color3" | "$vector2" | "$vector3" | "$number_range" => {
+            let (kind, count) = match tag.as_str() {
+                "$color3" => (19, 3),
+                "$vector2" => (21, 2),
+                "$vector3" => (22, 3),
+                _ => (37, 2),
+            };
+            let values = data
+                .as_array()
+                .filter(|a| a.len() == count)
+                .ok_or_else(|| RpcError::Invalid("Invalid remote datatype components".into()))?;
+            let mut out = Vec::with_capacity(1 + count * 4);
+            out.push(kind);
+            for v in values {
+                out.extend(extract_f32(v)?.to_le_bytes());
+            }
+            Ok(out)
+        }
+        _ => Err(RpcError::Invalid(
+            "Remote result datatype is not yet supported".into(),
+        )),
+    }
+}
+
+fn extract_f32(v: &Value) -> Result<f32, RpcError> {
+    let n = v
+        .as_f64()
+        .filter(|f| f.is_finite())
         .ok_or_else(|| RpcError::Invalid("Invalid remote datatype components".into()))?;
-    let mut out = vec![kind];
-    for v in values {
-        let f = v
-            .as_f64()
-            .filter(|f| f.is_finite())
-            .ok_or_else(|| RpcError::Invalid("Invalid remote datatype components".into()))?
-            as f32;
-        if !f.is_finite() {
+    let f = n as f32;
+    if !f.is_finite() {
+        return Err(RpcError::Invalid(
+            "Remote datatype component outside wire range".into(),
+        ));
+    }
+    Ok(f)
+}
+
+fn extract_udim_components(data: &Value) -> Result<(f32, i32), RpcError> {
+    let a = data
+        .as_array()
+        .filter(|a| a.len() == 2)
+        .ok_or_else(|| RpcError::Invalid("Invalid remote datatype components".into()))?;
+    let scale = extract_f32(&a[0])?;
+    let offset = exact_integer(&a[1], i32::MIN as i64, i32::MAX as i64)? as i32;
+    Ok((scale, offset))
+}
+
+fn extract_vec2_components(value: &Value) -> Result<[f32; 2], RpcError> {
+    let inner = if let Some(inner) = value
+        .as_object()
+        .filter(|o| o.len() == 1)
+        .and_then(|o| o.get("$vector2"))
+    {
+        inner
+    } else {
+        value
+    };
+    let a = inner
+        .as_array()
+        .filter(|a| a.len() == 2)
+        .ok_or_else(|| RpcError::Invalid("Invalid nested remote datatype".into()))?;
+    Ok([extract_f32(&a[0])?, extract_f32(&a[1])?])
+}
+
+fn extract_vec3_components(value: &Value) -> Result<[f32; 3], RpcError> {
+    let inner = if let Some(inner) = value
+        .as_object()
+        .filter(|o| o.len() == 1)
+        .and_then(|o| o.get("$vector3"))
+    {
+        inner
+    } else {
+        value
+    };
+    let a = inner
+        .as_array()
+        .filter(|a| a.len() == 3)
+        .ok_or_else(|| RpcError::Invalid("Invalid nested remote datatype".into()))?;
+    Ok([
+        extract_f32(&a[0])?,
+        extract_f32(&a[1])?,
+        extract_f32(&a[2])?,
+    ])
+}
+
+fn extract_color3_components(value: &Value) -> Result<[f32; 3], RpcError> {
+    let inner = if let Some(inner) = value
+        .as_object()
+        .filter(|o| o.len() == 1)
+        .and_then(|o| o.get("$color3"))
+    {
+        inner
+    } else {
+        value
+    };
+    let a = inner
+        .as_array()
+        .filter(|a| a.len() == 3)
+        .ok_or_else(|| RpcError::Invalid("Invalid ColorSequenceKeypoint color".into()))?;
+    Ok([
+        extract_f32(&a[0])?,
+        extract_f32(&a[1])?,
+        extract_f32(&a[2])?,
+    ])
+}
+
+fn extract_vec3int16_components(value: &Value) -> Result<[i16; 3], RpcError> {
+    let inner = if let Some(inner) = value
+        .as_object()
+        .filter(|o| o.len() == 1)
+        .and_then(|o| o.get("$vector3int16"))
+    {
+        inner
+    } else {
+        value
+    };
+    let a = inner
+        .as_array()
+        .filter(|a| a.len() == 3)
+        .ok_or_else(|| RpcError::Invalid("Invalid remote Vector3int16".into()))?;
+    Ok([
+        exact_integer(&a[0], i16::MIN as i64, i16::MAX as i64)? as i16,
+        exact_integer(&a[1], i16::MIN as i64, i16::MAX as i64)? as i16,
+        exact_integer(&a[2], i16::MIN as i64, i16::MAX as i64)? as i16,
+    ])
+}
+
+fn parse_enum(data: &Value, schema: Option<&Schema>) -> Result<(u16, u64), RpcError> {
+    if data.is_number() {
+        let val = exact_integer(data, 0, u32::MAX as i64)? as u64;
+        return Ok((u16::MAX, val));
+    }
+    let obj = data
+        .as_object()
+        .ok_or_else(|| RpcError::Invalid("Invalid remote EnumItem".into()))?;
+    for key in obj.keys() {
+        if !matches!(key.as_str(), "type" | "name" | "value" | "enum_id") {
+            return Err(RpcError::Invalid("Invalid remote EnumItem".into()));
+        }
+    }
+    if obj.get("type").is_some_and(|t| !t.is_string())
+        || obj.get("name").is_some_and(|n| !n.is_string())
+    {
+        return Err(RpcError::Invalid("Invalid remote EnumItem".into()));
+    }
+    let raw_value = obj
+        .get("value")
+        .ok_or_else(|| RpcError::Invalid("Invalid remote EnumItem".into()))?;
+    let val = exact_integer(raw_value, 0, u32::MAX as i64)? as u64;
+    let enum_id = if let Some(id_val) = obj.get("enum_id") {
+        exact_integer(id_val, 0, u16::MAX as i64)? as u16
+    } else if let (Some(schema), Some(type_name)) =
+        (schema, obj.get("type").and_then(Value::as_str))
+    {
+        schema
+            .enums
+            .iter()
+            .find(|e| e.name == type_name)
+            .and_then(|e| u16::try_from(e.id).ok())
+            .unwrap_or(u16::MAX)
+    } else {
+        u16::MAX
+    };
+    Ok((enum_id, val))
+}
+
+fn parse_faces_bits(data: &Value) -> Result<u8, RpcError> {
+    if data.is_number() {
+        return Ok(exact_integer(data, 0, 63)? as u8);
+    }
+    if let Some(arr) = data.as_array() {
+        if arr.len() != 6 {
+            return Err(RpcError::Invalid("Invalid remote Faces".into()));
+        }
+        let mut bits = 0u8;
+        for (i, item) in arr.iter().enumerate() {
+            let b = item
+                .as_bool()
+                .ok_or_else(|| RpcError::Invalid("Invalid remote Faces".into()))?;
+            if b {
+                bits |= 1 << i;
+            }
+        }
+        return Ok(bits);
+    }
+    if let Some(map) = data.as_object() {
+        let mut bits = 0u8;
+        for (k, v) in map {
+            let b = v
+                .as_bool()
+                .ok_or_else(|| RpcError::Invalid("Invalid remote Faces".into()))?;
+            let bit = match k.as_str() {
+                "Right" | "right" => 0,
+                "Top" | "top" => 1,
+                "Back" | "back" => 2,
+                "Left" | "left" => 3,
+                "Bottom" | "bottom" => 4,
+                "Front" | "front" => 5,
+                _ => return Err(RpcError::Invalid("Invalid remote Faces".into())),
+            };
+            if b {
+                bits |= 1 << bit;
+            }
+        }
+        return Ok(bits);
+    }
+    Err(RpcError::Invalid("Invalid remote Faces".into()))
+}
+
+fn parse_axes_bits(data: &Value) -> Result<u8, RpcError> {
+    if data.is_number() {
+        return Ok(exact_integer(data, 0, 7)? as u8);
+    }
+    if let Some(arr) = data.as_array() {
+        if arr.len() != 3 {
+            return Err(RpcError::Invalid("Invalid remote Axes".into()));
+        }
+        let mut bits = 0u8;
+        for (i, item) in arr.iter().enumerate() {
+            let b = item
+                .as_bool()
+                .ok_or_else(|| RpcError::Invalid("Invalid remote Axes".into()))?;
+            if b {
+                bits |= 1 << i;
+            }
+        }
+        return Ok(bits);
+    }
+    if let Some(map) = data.as_object() {
+        let mut bits = 0u8;
+        for (k, v) in map {
+            let b = v
+                .as_bool()
+                .ok_or_else(|| RpcError::Invalid("Invalid remote Axes".into()))?;
+            let bit = match k.as_str() {
+                "X" | "x" => 0,
+                "Y" | "y" => 1,
+                "Z" | "z" => 2,
+                _ => return Err(RpcError::Invalid("Invalid remote Axes".into())),
+            };
+            if b {
+                bits |= 1 << bit;
+            }
+        }
+        return Ok(bits);
+    }
+    Err(RpcError::Invalid("Invalid remote Axes".into()))
+}
+
+fn encode_physical_properties_body(data: &Value) -> Result<Vec<u8>, RpcError> {
+    if data.is_null() {
+        return Ok(vec![0]);
+    }
+    if let Some(arr) = data.as_array() {
+        if arr.len() != 5 && arr.len() != 6 {
             return Err(RpcError::Invalid(
-                "Remote datatype component outside wire range".into(),
+                "Invalid remote PhysicalProperties".into(),
             ));
         }
-        out.extend(f.to_le_bytes());
+        let mut vals = Vec::with_capacity(arr.len());
+        for v in arr {
+            vals.push(extract_f32(v)?);
+        }
+        let with_acoustic = vals.len() == 6 && vals[5] != 0.0;
+        let width = if with_acoustic { 6 } else { 5 };
+        let mut out = Vec::with_capacity(1 + width * 4);
+        out.push(if with_acoustic { 3 } else { 1 });
+        for f in &vals[..width] {
+            out.extend(f.to_le_bytes());
+        }
+        return Ok(out);
+    }
+    if let Some(map) = data.as_object() {
+        for k in map.keys() {
+            if !matches!(
+                k.as_str(),
+                "density"
+                    | "Density"
+                    | "friction"
+                    | "Friction"
+                    | "elasticity"
+                    | "Elasticity"
+                    | "friction_weight"
+                    | "FrictionWeight"
+                    | "elasticity_weight"
+                    | "ElasticityWeight"
+                    | "acoustic_absorption"
+                    | "AcousticAbsorption"
+            ) {
+                return Err(RpcError::Invalid(
+                    "Invalid remote PhysicalProperties".into(),
+                ));
+            }
+        }
+        let get_field = |lo: &str, hi: &str| -> Result<f32, RpcError> {
+            let v = map
+                .get(lo)
+                .or_else(|| map.get(hi))
+                .ok_or_else(|| RpcError::Invalid("Invalid remote PhysicalProperties".into()))?;
+            extract_f32(v)
+        };
+        let d = get_field("density", "Density")?;
+        let f = get_field("friction", "Friction")?;
+        let e = get_field("elasticity", "Elasticity")?;
+        let fw = get_field("friction_weight", "FrictionWeight")?;
+        let ew = get_field("elasticity_weight", "ElasticityWeight")?;
+        let aa = match map
+            .get("acoustic_absorption")
+            .or_else(|| map.get("AcousticAbsorption"))
+        {
+            Some(v) => extract_f32(v)?,
+            None => 0.0,
+        };
+        if aa != 0.0 {
+            let mut out = Vec::with_capacity(25);
+            out.push(3);
+            for x in [d, f, e, fw, ew, aa] {
+                out.extend(x.to_le_bytes());
+            }
+            return Ok(out);
+        }
+        let mut out = Vec::with_capacity(21);
+        out.push(1);
+        for x in [d, f, e, fw, ew] {
+            out.extend(x.to_le_bytes());
+        }
+        return Ok(out);
+    }
+    Err(RpcError::Invalid(
+        "Invalid remote PhysicalProperties".into(),
+    ))
+}
+
+fn parse_font(data: &Value) -> Result<(u16, u8, Vec<u8>, Vec<u8>), RpcError> {
+    let map = data
+        .as_object()
+        .ok_or_else(|| RpcError::Invalid("Invalid remote Font".into()))?;
+    for k in map.keys() {
+        if !matches!(
+            k.as_str(),
+            "family" | "weight" | "style" | "cached_face_id" | "bold"
+        ) {
+            return Err(RpcError::Invalid("Invalid remote Font".into()));
+        }
+    }
+    if map.get("bold").is_some_and(|b| !b.is_boolean()) {
+        return Err(RpcError::Invalid("Invalid remote Font".into()));
+    }
+    let family_val = map
+        .get("family")
+        .ok_or_else(|| RpcError::Invalid("Invalid remote Font family".into()))?;
+    let family = text_or_bytes(family_val, "Invalid remote Font family")?;
+    if family.len() > 65_536 {
+        return Err(RpcError::Invalid("Remote string exceeds limit".into()));
+    }
+    let weight_val = map
+        .get("weight")
+        .ok_or_else(|| RpcError::Invalid("Invalid remote Font weight".into()))?;
+    let weight = if weight_val.is_number() {
+        exact_integer(weight_val, 0, u16::MAX as i64)? as u16
+    } else if let Some(s) = weight_val.as_str() {
+        match s {
+            "Thin" | "thin" => 100,
+            "ExtraLight" | "extralight" => 200,
+            "Light" | "light" => 300,
+            "Regular" | "regular" | "Normal" | "normal" => 400,
+            "Medium" | "medium" => 500,
+            "SemiBold" | "semibold" => 600,
+            "Bold" | "bold" => 700,
+            "ExtraBold" | "extrabold" => 800,
+            "Heavy" | "heavy" => 900,
+            _ => return Err(RpcError::Invalid("Invalid remote Font weight".into())),
+        }
+    } else if let Some(inner) = weight_val
+        .as_object()
+        .filter(|o| o.len() == 1)
+        .and_then(|o| o.get("$enum"))
+    {
+        let (_, v) = parse_enum(inner, None)?;
+        u16::try_from(v).map_err(|_| RpcError::Invalid("Invalid remote Font weight".into()))?
+    } else {
+        return Err(RpcError::Invalid("Invalid remote Font weight".into()));
+    };
+    let style_val = map
+        .get("style")
+        .ok_or_else(|| RpcError::Invalid("Invalid remote Font style".into()))?;
+    let style = if style_val.is_number() {
+        exact_integer(style_val, 0, u8::MAX as i64)? as u8
+    } else if let Some(s) = style_val.as_str() {
+        match s {
+            "Normal" | "normal" => 0,
+            "Italic" | "italic" => 1,
+            _ => return Err(RpcError::Invalid("Invalid remote Font style".into())),
+        }
+    } else if let Some(inner) = style_val
+        .as_object()
+        .filter(|o| o.len() == 1)
+        .and_then(|o| o.get("$enum"))
+    {
+        let (_, v) = parse_enum(inner, None)?;
+        u8::try_from(v).map_err(|_| RpcError::Invalid("Invalid remote Font style".into()))?
+    } else {
+        return Err(RpcError::Invalid("Invalid remote Font style".into()));
+    };
+    let cached = match map.get("cached_face_id") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(v) => text_or_bytes(v, "Invalid remote Font cached_face_id")?,
+    };
+    if cached.len() > 65_536 {
+        return Err(RpcError::Invalid("Remote string exceeds limit".into()));
+    }
+    Ok((weight, style, family, cached))
+}
+
+fn text_or_bytes(value: &Value, err_msg: &'static str) -> Result<Vec<u8>, RpcError> {
+    if let Some(s) = value.as_str() {
+        return Ok(s.as_bytes().to_vec());
+    }
+    if let Some(hex) = value
+        .as_object()
+        .filter(|o| o.len() == 1)
+        .and_then(|o| o.get("$bytes_hex"))
+        .and_then(Value::as_str)
+    {
+        return hex_decode(hex);
+    }
+    Err(RpcError::Invalid(err_msg.into()))
+}
+
+fn compressed_content_id(schema: &Schema, bytes: &[u8]) -> Result<Vec<u8>, RpcError> {
+    if bytes.len() > 65_536 {
+        return Err(RpcError::Invalid("Remote string exceeds limit".into()));
+    }
+    let mut best: Option<(usize, usize)> = None;
+    for (idx, prefix) in schema.strings.iter().take(128).enumerate() {
+        let p = prefix.as_bytes();
+        if bytes.starts_with(p) && best.is_none_or(|(_, best_len)| p.len() > best_len) {
+            best = Some((idx, p.len()));
+        }
+    }
+    if let Some((idx, prefix_len)) = best {
+        let suffix = &bytes[prefix_len..];
+        let mut out = Vec::with_capacity(2 + suffix.len());
+        out.push((idx as u8) << 1);
+        out.extend(string_bytes(suffix)?);
+        Ok(out)
+    } else {
+        string_bytes(bytes)
+    }
+}
+
+fn encode_content_signal_body(
+    schema: &Schema,
+    value: &Value,
+    view: &WorldView,
+) -> Result<Vec<u8>, RpcError> {
+    if value.is_null() {
+        return Ok(vec![0]);
+    }
+    if value.is_string()
+        || value
+            .as_object()
+            .is_some_and(|o| o.len() == 1 && o.contains_key("$bytes_hex"))
+    {
+        let bytes = text_or_bytes(value, "Expected remote Content URI")?;
+        let mut out = vec![1];
+        out.extend(compressed_content_id(schema, &bytes)?);
+        return Ok(out);
+    }
+    if let Some(ref_val) = value
+        .as_object()
+        .filter(|o| o.len() == 1)
+        .and_then(|o| o.get("$ref"))
+    {
+        if ref_val.is_null() {
+            return Ok(vec![2, 0]);
+        }
+        let text = ref_val.as_str().ok_or_else(|| {
+            RpcError::Invalid("Remote reference must be a received instance ID".into())
+        })?;
+        if !view.contains(text) {
+            return Err(RpcError::Invalid(
+                "Remote result reference was not received in this session".into(),
+            ));
+        }
+        let mut out = vec![2];
+        out.extend(guid(Some(parse_guid(text)?))?);
+        return Ok(out);
+    }
+    Err(RpcError::Invalid(
+        "Signal argument does not match received signature".into(),
+    ))
+}
+
+fn encode_tween_info_body(data: &Value, v2: bool) -> Result<Vec<u8>, RpcError> {
+    let obj = data
+        .as_object()
+        .ok_or_else(|| RpcError::Invalid("Invalid remote TweenInfo".into()))?;
+    for k in obj.keys() {
+        if !matches!(
+            k.as_str(),
+            "time"
+                | "delay_time"
+                | "repeat_count"
+                | "easing_style"
+                | "easing_direction"
+                | "reverses"
+                | "params"
+                | "curve"
+        ) {
+            return Err(RpcError::Invalid("Invalid remote TweenInfo".into()));
+        }
+    }
+    let time = extract_f32(
+        obj.get("time")
+            .ok_or_else(|| RpcError::Invalid("Invalid remote TweenInfo".into()))?,
+    )?;
+    let delay_time = extract_f32(
+        obj.get("delay_time")
+            .ok_or_else(|| RpcError::Invalid("Invalid remote TweenInfo".into()))?,
+    )?;
+    let repeat_count = exact_integer(
+        obj.get("repeat_count")
+            .ok_or_else(|| RpcError::Invalid("Invalid remote TweenInfo".into()))?,
+        i32::MIN as i64,
+        i32::MAX as i64,
+    )? as i32;
+    let max_style = if v2 { 12 } else { 10 };
+    let easing_style = exact_integer(
+        obj.get("easing_style")
+            .ok_or_else(|| RpcError::Invalid("Invalid remote TweenInfo".into()))?,
+        0,
+        max_style,
+    )? as u8;
+    let easing_direction = exact_integer(
+        obj.get("easing_direction")
+            .ok_or_else(|| RpcError::Invalid("Invalid remote TweenInfo".into()))?,
+        0,
+        2,
+    )? as u8;
+    let reverses = obj
+        .get("reverses")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| RpcError::Invalid("Invalid remote TweenInfo".into()))?;
+
+    let mut out = Vec::with_capacity(24);
+    out.extend(time.to_le_bytes());
+    out.extend(delay_time.to_le_bytes());
+    out.extend(repeat_count.to_le_bytes());
+    out.push(easing_style);
+    out.push(easing_direction);
+    out.push(u8::from(reverses));
+    if v2 {
+        if easing_style == 12 {
+            let params = obj
+                .get("params")
+                .and_then(Value::as_array)
+                .filter(|a| a.len() == 2)
+                .ok_or_else(|| RpcError::Invalid("Invalid remote TweenInfo params".into()))?;
+            out.extend(extract_f32(&params[0])?.to_le_bytes());
+            out.extend(extract_f32(&params[1])?.to_le_bytes());
+        } else if easing_style == 11 {
+            let curve = obj
+                .get("curve")
+                .and_then(Value::as_array)
+                .filter(|a| a.len() <= 255)
+                .ok_or_else(|| RpcError::Invalid("Invalid remote TweenInfo curve".into()))?;
+            out.push(curve.len() as u8);
+            for pt in curve {
+                let pair = pt
+                    .as_array()
+                    .filter(|a| a.len() == 2)
+                    .ok_or_else(|| RpcError::Invalid("Invalid remote TweenInfo curve".into()))?;
+                out.extend(extract_f32(&pair[0])?.to_le_bytes());
+                out.extend(extract_f32(&pair[1])?.to_le_bytes());
+            }
+        }
     }
     Ok(out)
 }
 
-fn encode_cframe(value: &Value) -> Result<Vec<u8>, RpcError> {
+fn validate_and_select_cframe(value: &Value) -> Result<([f32; 3], u8, [f32; 9]), RpcError> {
     let object = value
         .as_object()
         .filter(|o| o.len() == 2 && o.contains_key("position") && o.contains_key("rotation"))
@@ -1249,20 +2219,59 @@ fn encode_cframe(value: &Value) -> Result<Vec<u8>, RpcError> {
             break;
         }
     }
-    let mut out = vec![27];
-    for p in &position {
-        let f = *p as f32;
-        if !f.is_finite() {
+    let mut pos_f32 = [0.0f32; 3];
+    for (slot, p) in pos_f32.iter_mut().zip(&position) {
+        let fv = *p as f32;
+        if !fv.is_finite() {
             return Err(RpcError::Invalid(
                 "Remote datatype component outside wire range".into(),
             ));
         }
-        out.extend(f.to_le_bytes());
+        *slot = fv;
+    }
+    let mat_f32 = [a, b, c, d, e, f, g, h, i].map(|n| n as f32);
+    Ok((pos_f32, selector, mat_f32))
+}
+
+fn encode_cframe_matrix_body(value: &Value) -> Result<Vec<u8>, RpcError> {
+    let (pos, selector, mat) = validate_and_select_cframe(value)?;
+    let mut out = Vec::with_capacity(if selector == 0 { 49 } else { 13 });
+    for p in pos {
+        out.extend(p.to_le_bytes());
     }
     out.push(selector);
     if selector == 0 {
-        let matrix: Vec<f32> = rotation.iter().map(|n| *n as f32).collect();
-        let q = matrix_quaternion(&matrix)?;
+        for m in mat {
+            out.extend(m.to_le_bytes());
+        }
+    }
+    Ok(out)
+}
+
+fn encode_optional_cframe_matrix_body(value: &Value) -> Result<Vec<u8>, RpcError> {
+    let (pos, selector, mat) = validate_and_select_cframe(value)?;
+    let mut out = Vec::with_capacity(if selector == 0 { 49 } else { 13 });
+    out.push(0x80 | selector);
+    if selector == 0 {
+        for m in mat {
+            out.extend(m.to_le_bytes());
+        }
+    }
+    for p in pos {
+        out.extend(p.to_le_bytes());
+    }
+    Ok(out)
+}
+
+fn encode_cframe(value: &Value) -> Result<Vec<u8>, RpcError> {
+    let (pos, selector, mat) = validate_and_select_cframe(value)?;
+    let mut out = vec![27];
+    for p in pos {
+        out.extend(p.to_le_bytes());
+    }
+    out.push(selector);
+    if selector == 0 {
+        let q = matrix_quaternion(&mat)?;
         out.extend(pack_quaternion(q)?);
     }
     Ok(out)
@@ -1468,11 +2477,44 @@ fn pack_quaternion(mut q: [f32; 4]) -> Result<[u8; 6], RpcError> {
 }
 
 fn exact_integer(value: &Value, low: i64, high: i64) -> Result<i64, RpcError> {
+    if let Some(i) = value.as_i64() {
+        return (low..=high)
+            .contains(&i)
+            .then_some(i)
+            .ok_or_else(|| RpcError::Invalid("Invalid remote datatype integer".into()));
+    }
+    if let Some(u) = value.as_u64() {
+        return i64::try_from(u)
+            .ok()
+            .filter(|i| (low..=high).contains(i))
+            .ok_or_else(|| RpcError::Invalid("Invalid remote datatype integer".into()));
+    }
     let n = value
         .as_f64()
-        .filter(|n| n.is_finite() && n.fract() == 0.0 && *n >= low as f64 && *n <= high as f64)
+        .filter(|n| {
+            n.is_finite()
+                && n.fract() == 0.0
+                && n.abs() <= 9_007_199_254_740_992.0
+                && *n >= low as f64
+                && *n <= high as f64
+        })
         .ok_or_else(|| RpcError::Invalid("Invalid remote datatype integer".into()))?;
     Ok(n as i64)
+}
+
+fn exact_u64(value: &Value) -> Result<u64, RpcError> {
+    if let Some(u) = value.as_u64() {
+        return Ok(u);
+    }
+    if let Some(i) = value.as_i64() {
+        return u64::try_from(i)
+            .map_err(|_| RpcError::Invalid("Invalid remote datatype integer".into()));
+    }
+    let n = value
+        .as_f64()
+        .filter(|n| n.is_finite() && n.fract() == 0.0 && (0.0..=9_007_199_254_740_992.0).contains(n))
+        .ok_or_else(|| RpcError::Invalid("Invalid remote datatype integer".into()))?;
+    Ok(n as u64)
 }
 
 fn parse_guid(text: &str) -> Result<Guid, RpcError> {
@@ -2119,6 +3161,557 @@ mod tests {
             }
         )
         .is_err());
+    }
+
+    fn assert_packet_round_trip(
+        decoder: &crate::replication::ReplicationDecoder,
+        payload: &[u8],
+    ) -> Option<crate::replication::PacketTransaction> {
+        match decoder.packet(payload) {
+            Ok(tx) => Some(tx),
+            Err(err)
+                if err.to_string().starts_with("Unsupported property type ")
+                    || err.to_string() == "Sequence too long" =>
+            {
+                None
+            }
+            Err(err) => panic!("unexpected ReplicationDecoder failure: {err}"),
+        }
+    }
+
+    #[test]
+    fn outbound_engine_variants_encode_and_round_trip_cleanly() {
+        use crate::wire::Reader;
+
+        let mut schema = test_schema();
+        schema.enums.push(EnumDesc {
+            id: 42,
+            name: "Material".into(),
+            bits: 16,
+        });
+        let view = remote_event_world("RemoteEvent");
+        let decoder = crate::replication::ReplicationDecoder::new(schema.clone());
+
+        // $enum without schema uses 0xffff; with schema resolves enum_id = 42.
+        let mut budget = MAX_VALUE_ITEMS;
+        let enum_v = json!({"$enum": {"type": "Material", "name": "Plastic", "value": 256}});
+        assert_eq!(
+            variant(&enum_v, &view, 0, &mut budget).unwrap(),
+            vec![7, 0xff, 0xff, 0x80, 0x02]
+        );
+        let mut budget = MAX_VALUE_ITEMS;
+        assert_eq!(
+            variant(&json!({"$enum": 12}), &view, 0, &mut budget).unwrap(),
+            vec![7, 0xff, 0xff, 12]
+        );
+        let (_, enum_pkt) = encode_server_event(
+            &schema,
+            &view,
+            &ServerEvent {
+                node: "1:3".into(),
+                arguments: vec![enum_v.clone()],
+                unreliable: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            enum_pkt,
+            vec![0x83, 0x07, 1, 3, 0, 0, 0, 4, 0, 1, 7, 42, 0, 0x80, 0x02, 0]
+        );
+        let tx = decoder.packet(&enum_pkt).unwrap();
+        assert_eq!(tx.events[0]["arguments"][0], json!([256]));
+        assert!(variant(
+            &json!({"$enum": {"type": "Material", "value": -1}}),
+            &view,
+            0,
+            &mut MAX_VALUE_ITEMS.clone()
+        )
+        .is_err());
+
+        // $ray (type 15): both nested $vector3 and bare array forms.
+        let ray_tagged = json!({"$ray": [{"$vector3": [1.0, 2.0, 3.0]}, {"$vector3": [0.0, -1.0, 0.5]}]});
+        let ray_plain = json!({"$ray": [[1.0, 2.0, 3.0], [0.0, -1.0, 0.5]]});
+        let ray_bytes = variant(&ray_tagged, &view, 0, &mut MAX_VALUE_ITEMS.clone()).unwrap();
+        assert_eq!(
+            ray_bytes,
+            variant(&ray_plain, &view, 0, &mut MAX_VALUE_ITEMS.clone()).unwrap()
+        );
+        assert_eq!(ray_bytes.len(), 25);
+        assert_eq!(ray_bytes[0], 15);
+        let mut r = Reader::new(&ray_bytes[1..]);
+        assert_eq!(
+            [
+                r.f32().unwrap(),
+                r.f32().unwrap(),
+                r.f32().unwrap(),
+                r.f32().unwrap(),
+                r.f32().unwrap(),
+                r.f32().unwrap()
+            ],
+            [1.0, 2.0, 3.0, 0.0, -1.0, 0.5]
+        );
+        r.finish().unwrap();
+
+        // $faces (type 16, i32 LE) and $axes (type 17, i32 LE).
+        let faces_int = variant(&json!({"$faces": 45}), &view, 0, &mut MAX_VALUE_ITEMS.clone()).unwrap();
+        let faces_arr = variant(
+            &json!({"$faces": [true, false, true, true, false, true]}),
+            &view,
+            0,
+            &mut MAX_VALUE_ITEMS.clone(),
+        )
+        .unwrap();
+        let faces_obj = variant(
+            &json!({"$faces": {"Right": true, "Back": true, "Left": true, "Front": true}}),
+            &view,
+            0,
+            &mut MAX_VALUE_ITEMS.clone(),
+        )
+        .unwrap();
+        assert_eq!(faces_int, vec![16, 45, 0, 0, 0]);
+        assert_eq!(faces_arr, vec![16, 45, 0, 0, 0]);
+        assert_eq!(faces_obj, vec![16, 45, 0, 0, 0]);
+        assert!(variant(&json!({"$faces": 64}), &view, 0, &mut MAX_VALUE_ITEMS.clone()).is_err());
+
+        let axes_int = variant(&json!({"$axes": 5}), &view, 0, &mut MAX_VALUE_ITEMS.clone()).unwrap();
+        let axes_arr = variant(
+            &json!({"$axes": [true, false, true]}),
+            &view,
+            0,
+            &mut MAX_VALUE_ITEMS.clone(),
+        )
+        .unwrap();
+        let axes_obj = variant(
+            &json!({"$axes": {"X": true, "Z": true}}),
+            &view,
+            0,
+            &mut MAX_VALUE_ITEMS.clone(),
+        )
+        .unwrap();
+        assert_eq!(axes_int, vec![17, 5, 0, 0, 0]);
+        assert_eq!(axes_arr, vec![17, 5, 0, 0, 0]);
+        assert_eq!(axes_obj, vec![17, 5, 0, 0, 0]);
+        assert!(variant(&json!({"$axes": 8}), &view, 0, &mut MAX_VALUE_ITEMS.clone()).is_err());
+
+        // $vector2int16 (type 24) and $vector3int16 (type 25).
+        let v2i = variant(
+            &json!({"$vector2int16": [-32768, 32767]}),
+            &view,
+            0,
+            &mut MAX_VALUE_ITEMS.clone(),
+        )
+        .unwrap();
+        assert_eq!(v2i, vec![24, 0x00, 0x80, 0xff, 0x7f]);
+        assert!(variant(
+            &json!({"$vector2int16": [32768, 0]}),
+            &view,
+            0,
+            &mut MAX_VALUE_ITEMS.clone()
+        )
+        .is_err());
+
+        let v3i = variant(
+            &json!({"$vector3int16": [-100, 0, 2048]}),
+            &view,
+            0,
+            &mut MAX_VALUE_ITEMS.clone(),
+        )
+        .unwrap();
+        assert_eq!(v3i, vec![25, 0x9c, 0xff, 0x00, 0x00, 0x00, 0x08]);
+        assert!(variant(
+            &json!({"$vector3int16": [0, 0, -32769]}),
+            &view,
+            0,
+            &mut MAX_VALUE_ITEMS.clone()
+        )
+        .is_err());
+
+        // $region3 (type 42) and $region3int16 (type 43): both nested and bare forms.
+        let reg3_tagged =
+            json!({"$region3": [{"$vector3": [-4.0, 0.0, -2.0]}, {"$vector3": [4.0, 8.0, 2.0]}]});
+        let reg3_plain = json!({"$region3": [[-4.0, 0.0, -2.0], [4.0, 8.0, 2.0]]});
+        let reg3_bytes =
+            variant(&reg3_tagged, &view, 0, &mut MAX_VALUE_ITEMS.clone()).unwrap();
+        assert_eq!(
+            reg3_bytes,
+            variant(&reg3_plain, &view, 0, &mut MAX_VALUE_ITEMS.clone()).unwrap()
+        );
+        assert_eq!(reg3_bytes.len(), 25);
+        assert_eq!(reg3_bytes[0], 42);
+
+        let reg3i_tagged = json!({"$region3int16": [{"$vector3int16": [-10, -20, -30]}, {"$vector3int16": [10, 20, 30]}]});
+        let reg3i_plain = json!({"$region3int16": [[-10, -20, -30], [10, 20, 30]]});
+        let reg3i_bytes =
+            variant(&reg3i_tagged, &view, 0, &mut MAX_VALUE_ITEMS.clone()).unwrap();
+        assert_eq!(
+            reg3i_bytes,
+            variant(&reg3i_plain, &view, 0, &mut MAX_VALUE_ITEMS.clone()).unwrap()
+        );
+        assert_eq!(reg3i_bytes.len(), 13);
+        assert_eq!(reg3i_bytes[0], 43);
+        let mut r = Reader::new(&reg3i_bytes[1..]);
+        let mut decoded_i16 = [0i16; 6];
+        for slot in &mut decoded_i16 {
+            *slot = i16::from_le_bytes(r.take(2).unwrap().try_into().unwrap());
+        }
+        r.finish().unwrap();
+        assert_eq!(decoded_i16, [-10, -20, -30, 10, 20, 30]);
+
+        // $number_sequence (type 35) and $color_sequence (type 38), including >20 keypoints.
+        let num_seq = json!({"$number_sequence": [
+            {"$number_keypoint": [0.0, 1.5, 0.25]},
+            {"$number_keypoint": [1.0, 3.0, 0.0]}
+        ]});
+        let num_seq_bytes =
+            variant(&num_seq, &view, 0, &mut MAX_VALUE_ITEMS.clone()).unwrap();
+        assert_eq!(num_seq_bytes[0], 35);
+        assert_eq!(&num_seq_bytes[1..5], &2u32.to_le_bytes());
+        assert_eq!(num_seq_bytes.len(), 5 + 2 * 12);
+        assert!(variant(
+            &json!({"$number_sequence": [{"$number_keypoint": [0.0, 1.0, 0.0]}]}),
+            &view,
+            0,
+            &mut MAX_VALUE_ITEMS.clone()
+        )
+        .is_err());
+        let long_num_seq = json!({"$number_sequence": (0..25)
+            .map(|i| json!({"$number_keypoint": [i as f32 / 24.0, 1.0, 0.0]}))
+            .collect::<Vec<_>>()});
+        let long_num_bytes =
+            variant(&long_num_seq, &view, 0, &mut MAX_VALUE_ITEMS.clone()).unwrap();
+        assert_eq!(long_num_bytes.len(), 5 + 25 * 12);
+
+        let col_seq = json!({"$color_sequence": [
+            {"$color_keypoint": [0.0, {"$color3": [1.0, 0.5, 0.0]}]},
+            {"$color_keypoint": [1.0, {"$color3": [0.0, 0.25, 1.0]}]}
+        ]});
+        let col_seq_bytes =
+            variant(&col_seq, &view, 0, &mut MAX_VALUE_ITEMS.clone()).unwrap();
+        assert_eq!(col_seq_bytes[0], 38);
+        assert_eq!(&col_seq_bytes[1..5], &2u32.to_le_bytes());
+        assert_eq!(col_seq_bytes.len(), 5 + 2 * 20);
+        assert_eq!(&col_seq_bytes[21..25], &0.0f32.to_le_bytes());
+
+        // $rect (type 40): both nested $vector2 and bare [[x0,y0],[x1,y1]] forms.
+        let rect_tagged = json!({"$rect": [{"$vector2": [1.0, 2.0]}, {"$vector2": [3.0, 4.0]}]});
+        let rect_plain = json!({"$rect": [[1.0, 2.0], [3.0, 4.0]]});
+        assert_eq!(
+            variant(&rect_tagged, &view, 0, &mut MAX_VALUE_ITEMS.clone()).unwrap(),
+            variant(&rect_plain, &view, 0, &mut MAX_VALUE_ITEMS.clone()).unwrap()
+        );
+
+        // $physical_properties (type 41): 5-array, 6-array (0 acoustic), object, and null.
+        let phys_5 = json!({"$physical_properties": [0.75, 0.5, 0.25, 1.0, 2.0]});
+        let phys_6_zero = json!({"$physical_properties": [0.75, 0.5, 0.25, 1.0, 2.0, 0.0]});
+        let phys_obj = json!({"$physical_properties": {
+            "density": 0.75,
+            "friction": 0.5,
+            "elasticity": 0.25,
+            "friction_weight": 1.0,
+            "elasticity_weight": 2.0
+        }});
+        let phys_bytes = variant(&phys_5, &view, 0, &mut MAX_VALUE_ITEMS.clone()).unwrap();
+        assert_eq!(&phys_bytes[..2], &[41, 1]);
+        assert_eq!(phys_bytes.len(), 22);
+        assert_eq!(
+            phys_bytes,
+            variant(&phys_6_zero, &view, 0, &mut MAX_VALUE_ITEMS.clone()).unwrap()
+        );
+        assert_eq!(
+            phys_bytes,
+            variant(&phys_obj, &view, 0, &mut MAX_VALUE_ITEMS.clone()).unwrap()
+        );
+        let phys_6_nonzero =
+            variant(&json!({"$physical_properties": [0.75, 0.5, 0.25, 1.0, 2.0, 0.5]}), &view, 0, &mut MAX_VALUE_ITEMS.clone()).unwrap();
+        assert_eq!(&phys_6_nonzero[..2], &[41, 3]);
+        assert_eq!(phys_6_nonzero.len(), 26);
+        assert_eq!(
+            variant(&json!({"$physical_properties": null}), &view, 0, &mut MAX_VALUE_ITEMS.clone()).unwrap(),
+            vec![41, 0]
+        );
+
+        // $font (type 54), $path_waypoint (type 53), $unique_id (type 52: random + time + index), and $tween_info (70/71).
+        let font_str_style = json!({"$font": {
+            "family": "rbxasset://fonts/families/GothamSSm.json",
+            "weight": 700,
+            "style": "Italic"
+        }});
+        let font_num_style = json!({"$font": {
+            "family": "rbxasset://fonts/families/GothamSSm.json",
+            "weight": 700,
+            "style": 1,
+            "cached_face_id": ""
+        }});
+        let font_bytes =
+            variant(&font_str_style, &view, 0, &mut MAX_VALUE_ITEMS.clone()).unwrap();
+        assert_eq!(
+            font_bytes,
+            variant(&font_num_style, &view, 0, &mut MAX_VALUE_ITEMS.clone()).unwrap()
+        );
+        assert_eq!(font_bytes[0], 54);
+        assert_eq!(&font_bytes[1..3], &700u16.to_le_bytes());
+        assert_eq!(font_bytes[3], 1);
+        assert_eq!(&font_bytes[4..8], &40u32.to_le_bytes());
+        assert_eq!(&font_bytes[font_bytes.len() - 4..], &0u32.to_le_bytes());
+
+        let uid_v = json!({"$unique_id": {"index": 7, "time": 1_700_000_000u32, "random": 0x0102_0304_0506_0708u64}});
+        let uid_bytes = variant(&uid_v, &view, 0, &mut MAX_VALUE_ITEMS.clone()).unwrap();
+        assert_eq!(uid_bytes.len(), 17);
+        assert_eq!(uid_bytes[0], 52);
+        assert_eq!(&uid_bytes[1..9], &0x0102_0304_0506_0708u64.to_le_bytes());
+        assert_eq!(&uid_bytes[9..13], &1_700_000_000u32.to_le_bytes());
+        assert_eq!(&uid_bytes[13..17], &7u32.to_le_bytes());
+
+        let waypoint_v = json!({"$path_waypoint": {"position": [1.0, 2.0, 3.0], "action": 1, "label": "jump"}});
+        let tween_v1 = json!({"$tween_info": {
+            "time": 1.0,
+            "delay_time": 0.5,
+            "repeat_count": 2,
+            "easing_style": 3,
+            "easing_direction": 1,
+            "reverses": true
+        }});
+        let num_kp = json!({"$number_keypoint": [0.5, 2.0, 0.25]});
+        let col_kp = json!({"$color_keypoint": [0.5, {"$color3": [1.0, 0.5, 0.25]}]});
+
+        // Full RemoteEvent packet round-trip through ReplicationDecoder for ALL active wire types.
+        let (_, immediate_pkt) = encode_server_event(
+            &schema,
+            &view,
+            &ServerEvent {
+                node: "1:3".into(),
+                arguments: vec![
+                    enum_v,
+                    json!({"$faces": 45}),
+                    json!({"$axes": 5}),
+                    num_seq.clone(),
+                    col_seq.clone(),
+                    rect_plain,
+                    phys_5,
+                ],
+                unreliable: false,
+            },
+        )
+        .unwrap();
+        let decoded = decoder.packet(&immediate_pkt).unwrap();
+        let args = decoded.events[0]["arguments"][0].as_array().unwrap();
+        assert_eq!(args[0], json!(256));
+        assert_eq!(args[1], json!({"$faces": 45}));
+        assert_eq!(args[2], json!({"$axes": 5}));
+        assert_eq!(args[3], num_seq);
+        assert_eq!(args[4], col_seq);
+        assert_eq!(args[5], json!({"$rect": [[1.0, 2.0], [3.0, 4.0]]}));
+        assert_eq!(args[6], json!([0.75, 0.5, 0.25, 1.0, 2.0]));
+
+        for (candidate, expected) in [
+            (ray_tagged.clone(), ray_tagged),
+            (json!({"$vector2int16": [-12, 34]}), json!({"$vector2int16": [-12, 34]})),
+            (json!({"$vector3int16": [-100, 0, 2048]}), json!({"$vector3int16": [-100, 0, 2048]})),
+            (reg3_tagged.clone(), reg3_tagged),
+            (reg3i_tagged.clone(), reg3i_tagged),
+            (font_num_style.clone(), font_num_style),
+            (uid_v.clone(), uid_v),
+            (waypoint_v.clone(), waypoint_v),
+            (tween_v1.clone(), tween_v1),
+            (num_kp.clone(), num_kp),
+            (col_kp.clone(), col_kp),
+            (long_num_seq.clone(), long_num_seq),
+        ] {
+            let (_, pkt) = encode_server_event(
+                &schema,
+                &view,
+                &ServerEvent {
+                    node: "1:3".into(),
+                    arguments: vec![candidate],
+                    unreliable: false,
+                },
+            )
+            .unwrap();
+            let rt = assert_packet_round_trip(&decoder, &pkt).expect("must round-trip cleanly");
+            assert_eq!(rt.events[0]["arguments"][0][0], expected);
+        }
+    }
+
+    #[test]
+    fn reflected_signals_encode_and_round_trip_explicit_wire_types() {
+        let mut schema = test_schema();
+        schema.strings = vec!["".into(), "rbxasset://fonts/families/".into()];
+        schema.classes.push(ClassDesc {
+            id: 5,
+            name: "Part".into(),
+            properties: vec![],
+            events: vec![6, 7],
+            isr_properties: vec![],
+            unknown_u16: 0,
+        });
+        let base_types = vec![7u8, 8, 16, 17, 22, 28, 33, 35, 38, 40, 41, 44];
+        schema.events.push(EventDesc {
+            id: 6,
+            class: 5,
+            name: "BaseTypedSignal".into(),
+            arguments: base_types
+                .iter()
+                .map(|&type_id| EventArgument {
+                    type_id,
+                    enum_id: 0,
+                })
+                .collect(),
+        });
+        let ext_types = vec![15u8, 24, 25, 26, 42, 43, 50, 50, 52, 53, 54, 70];
+        schema.events.push(EventDesc {
+            id: 7,
+            class: 5,
+            name: "ExtendedTypedSignal".into(),
+            arguments: ext_types
+                .iter()
+                .map(|&type_id| EventArgument {
+                    type_id,
+                    enum_id: 0,
+                })
+                .collect(),
+        });
+
+        let view = crate::world::WorldStore::from_snapshot(&json!({
+            "version": 1,
+            "sequence": 1,
+            "nodes": [
+                {"id": "1:10", "class_name": "Part", "name": "Target", "parent": null, "properties": {}}
+            ]
+        }))
+        .unwrap()
+        .view();
+        let parents = HashMap::from([("Part".to_owned(), "BasePart".to_owned())]);
+        let decoder = crate::replication::ReplicationDecoder::new(schema.clone());
+
+        let num_seq = json!({"$number_sequence": [
+            {"$number_keypoint": [0.0, 0.5, 0.0]},
+            {"$number_keypoint": [1.0, 1.0, 0.25]}
+        ]});
+        let col_seq = json!({"$color_sequence": [
+            {"$color_keypoint": [0.0, {"$color3": [1.0, 0.0, 0.0]}]},
+            {"$color_keypoint": [1.0, {"$color3": [0.0, 1.0, 0.0]}]}
+        ]});
+
+        let pkt = encode_reflected_signal(
+            &schema,
+            &view,
+            &ReflectedSignal {
+                node: "1:10".into(),
+                name: "BaseTypedSignal".into(),
+                argument_types: base_types,
+                arguments: vec![
+                    json!({"$enum": {"type": "Material", "value": 256}}),
+                    json!("rbxasset://fonts/families/Roboto.json"),
+                    json!({"$faces": 63}),
+                    json!({"$axes": 5}),
+                    json!({"$vector3": [1.0, -2.0, 3.5]}),
+                    Value::Null,
+                    json!("rbxasset://fonts/families/Arimo.json"),
+                    num_seq.clone(),
+                    col_seq.clone(),
+                    json!({"$rect": [[0.0, 1.0], [2.0, 3.0]]}),
+                    json!({"$physical_properties": [1.0, 0.3, 0.5, 1.0, 1.0]}),
+                    json!(i64::MIN + 7),
+                ],
+            },
+            &parents,
+        )
+        .unwrap();
+
+        let tx = decoder.packet(&pkt).unwrap();
+        let args = tx.events[0]["arguments"].as_array().unwrap();
+        assert_eq!(args[0], json!(256));
+        assert_eq!(args[1], json!("rbxasset://fonts/families/Roboto.json"));
+        assert_eq!(args[2], json!({"$faces": 63}));
+        assert_eq!(args[3], json!({"$axes": 5}));
+        assert_eq!(args[4], json!({"$vector3": [1.0, -2.0, 3.5]}));
+        assert_eq!(args[5], Value::Null);
+        assert_eq!(args[6], json!("rbxasset://fonts/families/Arimo.json"));
+        assert_eq!(args[7], num_seq);
+        assert_eq!(args[8], col_seq);
+        assert_eq!(args[9], json!({"$rect": [[0.0, 1.0], [2.0, 3.0]]}));
+        assert_eq!(args[10], json!([1.0, 0.30000001192092896, 0.5, 1.0, 1.0]));
+        assert_eq!(args[11], json!(i64::MIN + 7));
+
+        let ident_cf = json!({"$cframe": {
+            "position": [3.0, 4.0, 5.0],
+            "rotation": [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+        }});
+        let ext_pkt = encode_reflected_signal(
+            &schema,
+            &view,
+            &ReflectedSignal {
+                node: "1:10".into(),
+                name: "ExtendedTypedSignal".into(),
+                argument_types: ext_types,
+                arguments: vec![
+                    json!({"$ray": [[0.0, 1.0, 2.0], [0.0, 0.0, -1.0]]}),
+                    json!({"$vector2int16": [-5, 10]}),
+                    json!({"$vector3int16": [1, -2, 3]}),
+                    ident_cf.clone(),
+                    json!({"$region3": [[-1.0, -2.0, -3.0], [1.0, 2.0, 3.0]]}),
+                    json!({"$region3int16": [[-1, -2, -3], [1, 2, 3]]}),
+                    Value::Null,
+                    ident_cf.clone(),
+                    json!({"$unique_id": {"index": 1, "time": 2, "random": 3}}),
+                    json!({"$path_waypoint": {"position": [1.0, 2.0, 3.0], "action": 2, "label": "wp"}}),
+                    json!({"$font": {
+                        "family": "rbxasset://fonts/families/SourceSansPro.json",
+                        "weight": 400,
+                        "style": 0
+                    }}),
+                    json!({"$tween_info": {
+                        "time": 2.0,
+                        "delay_time": 0.0,
+                        "repeat_count": 0,
+                        "easing_style": 1,
+                        "easing_direction": 2,
+                        "reverses": false
+                    }}),
+                ],
+            },
+            &parents,
+        )
+        .unwrap();
+        let ext_tx = decoder.packet(&ext_pkt).unwrap();
+        let ext_args = ext_tx.events[0]["arguments"].as_array().unwrap();
+        assert_eq!(
+            ext_args[0],
+            json!({"$ray": [{"$vector3": [0.0, 1.0, 2.0]}, {"$vector3": [0.0, 0.0, -1.0]}]})
+        );
+        assert_eq!(ext_args[1], json!({"$vector2int16": [-5, 10]}));
+        assert_eq!(ext_args[2], json!({"$vector3int16": [1, -2, 3]}));
+        assert_eq!(ext_args[3], ident_cf);
+        assert_eq!(
+            ext_args[4],
+            json!({"$region3": [{"$vector3": [-1.0, -2.0, -3.0]}, {"$vector3": [1.0, 2.0, 3.0]}]})
+        );
+        assert_eq!(
+            ext_args[5],
+            json!({"$region3int16": [{"$vector3int16": [-1, -2, -3]}, {"$vector3int16": [1, 2, 3]}]})
+        );
+        assert_eq!(ext_args[6], Value::Null);
+        assert_eq!(ext_args[7], ident_cf);
+        assert_eq!(
+            ext_args[8],
+            json!({"$unique_id": {"index": 1, "time": 2, "random": 3}})
+        );
+        assert_eq!(
+            ext_args[9],
+            json!({"$path_waypoint": {"position": [1.0, 2.0, 3.0], "action": 2, "label": "wp"}})
+        );
+        assert_eq!(
+            ext_args[10],
+            json!({
+                "$font": {
+                    "family": "rbxasset://fonts/families/SourceSansPro.json",
+                    "weight": 400,
+                    "style": 0,
+                    "cached_face_id": ""
+                }
+            })
+        );
+        assert_eq!(ext_args[11]["$tween_info"]["time"], json!(2.0));
     }
 }
 

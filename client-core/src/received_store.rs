@@ -2,7 +2,11 @@
 //! the compact blobs keep bytes, tuples, non-finite floats and missing fields intact.
 //! big records get compressed losslessly, and a read unpacks one record at a time.
 //! the host gets a small working cache, not another copy of the entire world.
-use std::{collections::{BTreeMap, HashMap}, panic::{catch_unwind, AssertUnwindSafe}, sync::Mutex};
+use std::{
+    collections::{BTreeMap, HashMap},
+    panic::{catch_unwind, AssertUnwindSafe},
+    sync::{Arc, Mutex},
+};
 
 const MAX_VALUE: usize = 32 * 1024 * 1024;
 const MAX_ROWS: usize = 100_000;
@@ -126,7 +130,18 @@ impl Row {
     }
 }
 #[derive(Default)]
-struct Space { rows: HashMap<Vec<u8>,Row>, order: BTreeMap<usize,Vec<u8>>, next_ordinal: usize }
+struct Space {
+    rows: HashMap<Arc<[u8]>, Row>,
+    order: BTreeMap<usize, Arc<[u8]>>,
+    next_ordinal: usize,
+}
+impl Space {
+    fn maybe_shrink_rows(&mut self) {
+        if self.rows.len().saturating_mul(4) < self.rows.capacity() {
+            self.rows.shrink_to_fit();
+        }
+    }
+}
 #[derive(Default)]
 pub struct ReceivedStore { spaces: [Space;4] }
 impl ReceivedStore {
@@ -135,7 +150,8 @@ impl ReceivedStore {
         if kind>=self.spaces.len() {return Err("unknown store namespace");}
         if op==0 {
             r.finish()?;
-            let mut out=vec![MAP]; var(&mut out,4);
+            let mut out=Vec::with_capacity(128);
+            out.push(MAP); var(&mut out,4);
             for (name, value) in [
                 ("rows",self.spaces.iter().map(|s|s.rows.len() as u64).sum()),
                 ("stored_payload_bytes",self.spaces.iter().flat_map(|s|s.rows.values()).map(|v|v.bytes.len() as u64).sum()),
@@ -148,29 +164,35 @@ impl ReceivedStore {
         let space=&mut self.spaces[kind];
         match op {
             1..=3|7 => {
-                let key=r.value(0)?.to_vec();
+                let key=r.value(0)?;
                 if key.len()>1024 {return Err("store key exceeds limit");}
                 if op==1 {
                     let data=r.value(0)?;r.finish()?;
-                    let existing=space.rows.get(&key);
-                    if existing.is_none() && space.rows.len()>=MAX_ROWS {return Err("store row limit exceeded");}
-                    let ordinal=existing.map(|v|v.ordinal).unwrap_or(space.next_ordinal);
-                    let row=Row::new(data,kind==0,ordinal)?;
-                    if existing.is_none() {
+                    if let Some(existing)=space.rows.get_mut(key) {
+                        *existing=Row::new(data,kind==0,existing.ordinal)?;
+                    } else {
+                        if space.rows.len()>=MAX_ROWS {return Err("store row limit exceeded");}
+                        let ordinal=space.next_ordinal;
+                        let row=Row::new(data,kind==0,ordinal)?;
                         let next=space.next_ordinal.checked_add(1).ok_or("store ordinal overflow")?;
-                        space.order.insert(ordinal,key.clone()); space.next_ordinal=next;
+                        let shared_key:Arc<[u8]>=Arc::from(key);
+                        space.order.insert(ordinal,Arc::clone(&shared_key));
+                        space.rows.insert(shared_key,row);
+                        space.next_ordinal=next;
                     }
-                    space.rows.insert(key,row);Ok(Some(vec![NONE]))
+                    Ok(Some(vec![NONE]))
                 } else {
                     r.finish()?;
-                    if op==7 {return Ok(Some(vec![if space.rows.contains_key(&key){TRUE}else{FALSE}]));}
-                    if op==2 {return space.rows.get(&key).map(Row::read).transpose();}
-                    if let Some(row)=space.rows.remove(&key) {
-                        space.order.remove(&row.ordinal);Ok(Some(row.read()?))
+                    if op==7 {return Ok(Some(vec![if space.rows.contains_key(key){TRUE}else{FALSE}]));}
+                    if op==2 {return space.rows.get(key).map(Row::read).transpose();}
+                    if let Some(row)=space.rows.remove(key) {
+                        space.order.remove(&row.ordinal);
+                        space.maybe_shrink_rows();
+                        Ok(Some(row.read()?))
                     } else {Ok(None)}
                 }
             },
-            4|9 => {r.finish()?;let mut out=vec![];integer(&mut out,if op==4{space.rows.len()}else{space.next_ordinal} as u64);Ok(Some(out))},
+            4|9 => {r.finish()?;let mut out=Vec::with_capacity(12);integer(&mut out,if op==4{space.rows.len()}else{space.next_ordinal} as u64);Ok(Some(out))},
             5 => {
                 let start=usize::try_from(r.var()?).map_err(|_|"invalid store cursor")?;
                 let stop=usize::try_from(r.var()?).map_err(|_|"invalid store cursor")?.min(space.next_ordinal);
@@ -178,9 +200,10 @@ impl ReceivedStore {
                 if limit==0||limit>1024||start>stop {return Err("invalid store page");}
                 let rows:Vec<_>=space.order.range(start..stop).take(limit).collect();
                 let at=if rows.len()<limit {stop} else {rows.last().map(|(i,_)|**i+1).unwrap_or(stop)};
-                let keys:Vec<_>=rows.iter().map(|(_,key)|*key).collect();
-                let mut out=vec![TUPLE,2];integer(&mut out,at as u64);sequence(&mut out,keys.len());
-                for key in keys {out.extend_from_slice(key);}
+                let key_bytes:usize=rows.iter().map(|(_,key)|key.len()).sum();
+                let mut out=Vec::with_capacity(24+key_bytes);
+                out.extend_from_slice(&[TUPLE,2]);integer(&mut out,at as u64);sequence(&mut out,rows.len());
+                for (_,key) in rows {out.extend_from_slice(key);}
                 Ok(Some(out))
             },
             6 => {
@@ -188,8 +211,10 @@ impl ReceivedStore {
                 let count=r.count()?;if count>4096{return Err("class query exceeds limit");}
                 let mut classes=Vec::with_capacity(count);for _ in 0..count {classes.push(r.var()?);}r.finish()?;
                 let keys:Vec<_>=space.order.values().filter(|key|
-                    space.rows.get(*key).and_then(|row|row.class).is_some_and(|id|classes.contains(&id))).collect();
-                let mut out=vec![];sequence(&mut out,keys.len());for key in keys {out.extend_from_slice(key);}Ok(Some(out))
+                    space.rows.get(key.as_ref()).and_then(|row|row.class).is_some_and(|id|classes.contains(&id))).collect();
+                let key_bytes:usize=keys.iter().map(|key|key.len()).sum();
+                let mut out=Vec::with_capacity(11+key_bytes);
+                sequence(&mut out,keys.len());for key in keys {out.extend_from_slice(key);}Ok(Some(out))
             },
             8 => {r.finish()?;*space=Space::default();Ok(Some(vec![NONE]))},
             _ => Err("unknown store operation"),
@@ -248,10 +273,82 @@ mod tests {
         let mut store=ReceivedStore::default();let key=vec![INT,0,1];
         let mut value=vec![MAP,1];text(&mut value,"payload");value.push(BYTES);var(&mut value,10000);value.extend(vec![42;10000]);
         put(&mut store,&key,&value).unwrap();
-        assert!(store.spaces[0].rows[&key].bytes.len()<1000);
+        assert!(store.spaces[0].rows[key.as_slice()].bytes.len()<1000);
         assert!(put(&mut store,&key,&[MAP,1,NONE]).is_err());
         let mut request=vec![2,0];request.extend_from_slice(&key);
         assert_eq!(store.execute(&request).unwrap(),Some(value));
+    }
+    #[test]
+    fn shared_arc_keys_slice_lookups_and_capacity_shrink_on_delete() {
+        let mut store = ReceivedStore::default();
+        for index in 0u64..128 {
+            let mut key = Vec::new();
+            integer(&mut key, index);
+            let mut value = vec![MAP, 1];
+            text(&mut value, "class");
+            integer(&mut value, index % 4);
+            put(&mut store, &key, &value).unwrap();
+        }
+        let space = &store.spaces[0];
+        assert_eq!(space.rows.len(), 128);
+        assert_eq!(space.order.len(), 128);
+        for ordered_key in space.order.values() {
+            let (row_key, _) = space.rows.get_key_value(ordered_key.as_ref()).unwrap();
+            assert!(Arc::ptr_eq(row_key, ordered_key));
+            assert_eq!(Arc::strong_count(ordered_key), 2);
+        }
+
+        // Overwriting an existing row keeps sharing the same Arc<[u8]> key.
+        let mut first_key = Vec::new();
+        integer(&mut first_key, 0);
+        let mut updated = vec![MAP, 1];
+        text(&mut updated, "class");
+        integer(&mut updated, 9);
+        put(&mut store, &first_key, &updated).unwrap();
+        let (row_key, _) = store.spaces[0].rows.get_key_value(first_key.as_slice()).unwrap();
+        let order_key = &store.spaces[0].order[&0];
+        assert!(Arc::ptr_eq(row_key, order_key));
+        assert_eq!(Arc::strong_count(order_key), 2);
+
+        // Slice-based contains (op 7) and read (op 2) work for hits and misses.
+        let mut has_req = vec![7, 0];
+        has_req.extend_from_slice(&first_key);
+        assert_eq!(store.execute(&has_req).unwrap(), Some(vec![TRUE]));
+        let mut missing_key = Vec::new();
+        integer(&mut missing_key, 999);
+        let mut missing_has = vec![7, 0];
+        missing_has.extend_from_slice(&missing_key);
+        assert_eq!(store.execute(&missing_has).unwrap(), Some(vec![FALSE]));
+        let mut missing_get = vec![2, 0];
+        missing_get.extend_from_slice(&missing_key);
+        assert_eq!(store.execute(&missing_get).unwrap(), None);
+
+        let peak_capacity = store.spaces[0].rows.capacity();
+        assert!(peak_capacity >= 128);
+
+        // Delete down to 16 rows (< peak_capacity / 4) and verify capacity shrinks.
+        for index in 16u64..128 {
+            let mut del_req = vec![3, 0];
+            integer(&mut del_req, index);
+            assert!(store.execute(&del_req).unwrap().is_some());
+        }
+        assert_eq!(store.spaces[0].rows.len(), 16);
+        let shrunk_capacity = store.spaces[0].rows.capacity();
+        assert!(shrunk_capacity < peak_capacity / 2);
+        assert!(store.spaces[0].rows.len() * 4 >= shrunk_capacity);
+
+        for index in 0u64..16 {
+            let mut get_req = vec![2, 0];
+            integer(&mut get_req, index);
+            assert!(store.execute(&get_req).unwrap().is_some());
+        }
+        for index in 0u64..16 {
+            let mut del_req = vec![3, 0];
+            integer(&mut del_req, index);
+            assert!(store.execute(&del_req).unwrap().is_some());
+        }
+        assert_eq!(store.spaces[0].rows.len(), 0);
+        assert_eq!(store.spaces[0].rows.capacity(), 0);
     }
     #[test]
     fn deletion_and_recreation_preserve_insertion_order() {

@@ -64,12 +64,19 @@ impl ManualNanos {
         self.0.store(nanos, Ordering::SeqCst);
     }
     pub fn advance(&self, nanos: u64) -> Result<(), TimingError> {
-        self.0
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
-                current.checked_add(nanos)
-            })
-            .map(|_| ())
-            .map_err(|_| TimingError("monotonic test clock overflow"))
+        let mut current = self.0.load(Ordering::SeqCst);
+        loop {
+            let next = current
+                .checked_add(nanos)
+                .ok_or(TimingError("monotonic test clock overflow"))?;
+            match self
+                .0
+                .compare_exchange_weak(current, next, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => return Ok(()),
+                Err(observed) => current = observed,
+            }
+        }
     }
 }
 impl MonotonicSource for ManualNanos {

@@ -82,6 +82,11 @@ impl<'a> Reader<'a> {
             self.take(2)?.try_into().expect("fixed-size read"),
         ))
     }
+    pub fn i16(&mut self) -> Result<i16, WireError> {
+        Ok(i16::from_le_bytes(
+            self.take(2)?.try_into().expect("fixed-size read"),
+        ))
+    }
     pub fn u32(&mut self) -> Result<u32, WireError> {
         Ok(u32::from_le_bytes(
             self.take(4)?.try_into().expect("fixed-size read"),
@@ -94,6 +99,11 @@ impl<'a> Reader<'a> {
     }
     pub fn u64(&mut self) -> Result<u64, WireError> {
         Ok(u64::from_le_bytes(
+            self.take(8)?.try_into().expect("fixed-size read"),
+        ))
+    }
+    pub fn i64(&mut self) -> Result<i64, WireError> {
+        Ok(i64::from_le_bytes(
             self.take(8)?.try_into().expect("fixed-size read"),
         ))
     }
@@ -270,12 +280,29 @@ mod tests {
 
     #[test]
     fn reads_signed_little_endian_fields_and_rejects_truncation() {
-        let mut reader = Reader::new(&[0x80, 0x00, 0x00, 0x00, 0x80]);
+        let mut reader = Reader::new(&[
+            0x80,
+            0x00, 0x80,
+            0x00, 0x00, 0x00, 0x80,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80,
+            0xff, 0x7f,
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f,
+        ]);
         assert_eq!(reader.i8().unwrap(), i8::MIN);
+        assert_eq!(reader.i16().unwrap(), i16::MIN);
         assert_eq!(reader.i32().unwrap(), i32::MIN);
+        assert_eq!(reader.i64().unwrap(), i64::MIN);
+        assert_eq!(reader.i16().unwrap(), i16::MAX);
+        assert_eq!(reader.i64().unwrap(), i64::MAX);
         reader.finish().unwrap();
         assert!(Reader::new(&[]).i8().is_err());
+        let mut short_i16 = Reader::new(&[1]);
+        assert!(short_i16.i16().is_err());
+        assert_eq!(short_i16.position(), 0);
         assert!(Reader::new(&[1, 2, 3]).i32().is_err());
+        let mut short_i64 = Reader::new(&[1, 2, 3, 4, 5, 6, 7]);
+        assert!(short_i64.i64().is_err());
+        assert_eq!(short_i64.position(), 0);
     }
 
     #[test]

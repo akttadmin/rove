@@ -5,7 +5,7 @@
 
 use mlua::{
     AnyUserData, Error, Lua, MetaMethod, Result, UserData, UserDataFields, UserDataMethods, Value,
-    Variadic,
+    Variadic, Vector,
 };
 use serde_json::{json, Value as Json};
 
@@ -96,6 +96,107 @@ fn tagged_payload<'a>(value: &'a Json, key: &str) -> Result<&'a Json> {
         .ok_or_else(|| err(format!("invalid {key} value")))
 }
 
+fn borrow_udim(value: &Value, message: &str) -> Result<UDim> {
+    let Value::UserData(ud) = value else {
+        return Err(err(message));
+    };
+    ud.borrow::<UDim>().map(|v| *v).map_err(|_| err(message))
+}
+fn borrow_udim2(value: &Value, message: &str) -> Result<UDim2> {
+    let Value::UserData(ud) = value else {
+        return Err(err(message));
+    };
+    ud.borrow::<UDim2>().map(|v| *v).map_err(|_| err(message))
+}
+fn checked_vec3(value: &Value) -> Result<[f32; 3]> {
+    match value {
+        Value::Vector(v) => {
+            let c = [v.x(), v.y(), v.z()];
+            if c.iter().any(|x| !x.is_finite()) {
+                return Err(err("Vector3 components must be finite"));
+            }
+            Ok(c)
+        }
+        _ => Err(err("Vector3 expected")),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FallbackRegion3 {
+    min: [f32; 3],
+    max: [f32; 3],
+}
+
+impl UserData for FallbackRegion3 {
+    fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
+        fields.add_meta_field("__type", "Region3");
+        fields.add_field_method_get("Size", |_, v| {
+            Ok(Vector::new(
+                v.max[0] - v.min[0],
+                v.max[1] - v.min[1],
+                v.max[2] - v.min[2],
+            ))
+        });
+        fields.add_field_method_get("CFrame", |lua, v| {
+            lua.create_userdata(super::cframe::CFrameValue::new(
+                [
+                    (v.min[0] as f64 + v.max[0] as f64) * 0.5,
+                    (v.min[1] as f64 + v.max[1] as f64) * 0.5,
+                    (v.min[2] as f64 + v.max[2] as f64) * 0.5,
+                ],
+                [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+            ))
+        });
+    }
+    fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
+        methods.add_meta_method(
+            MetaMethod::NewIndex,
+            |_, _, (k, _): (Value, Value)| -> Result<()> {
+                Err(err(format!("Region3 values are immutable ({k:?})")))
+            },
+        );
+        methods.add_meta_method(MetaMethod::Eq, |_, a, b: Value| {
+            Ok(matches!(
+                b,
+                Value::UserData(ud) if ud.borrow::<Self>().map(|b| a == &*b).unwrap_or(false)
+            ))
+        });
+        methods.add_meta_method(MetaMethod::ToString, |_, v, ()| {
+            Ok(format!(
+                "{{{:.6}, {:.6}, {:.6}}}, {{{:.6}, {:.6}, {:.6}}}",
+                v.min[0], v.min[1], v.min[2], v.max[0], v.max[1], v.max[2]
+            ))
+        });
+        methods.add_method("ExpandToGrid", |lua, v, args: Variadic<Value>| {
+            if args.len() != 1 {
+                return Err(err("Region3:ExpandToGrid expects one resolution number"));
+            }
+            let r = checked_float(number(&args[0])?, "resolution")?;
+            if r <= 0.0 {
+                return Err(err("positive resolution expected"));
+            }
+            let mut lo = [0.0f32; 3];
+            let mut hi = [0.0f32; 3];
+            for i in 0..3 {
+                if v.min[i] > v.max[i] {
+                    return Err(err(
+                        "ExpandToGrid requires nonnegative Region3 size components",
+                    ));
+                }
+                lo[i] = checked_float(
+                    (v.min[i] as f64 / r as f64).floor() * r as f64,
+                    "expanded minimum",
+                )?;
+                hi[i] = checked_float(
+                    (v.max[i] as f64 / r as f64).ceil() * r as f64,
+                    "expanded maximum",
+                )?;
+            }
+            lua.create_userdata(Self { min: lo, max: hi })
+        });
+    }
+}
+
 impl UserData for UDim {
     fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
         fields.add_meta_field("__type", "UDim");
@@ -103,16 +204,22 @@ impl UserData for UDim {
         fields.add_field_method_get("Offset", |_, s| Ok(s.offset));
     }
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
-        methods.add_meta_method("__add", |_, a, b: mlua::AnyUserData| {
-            let b = *b.borrow::<UDim>()?;
+        methods.add_meta_method("__add", |_, a, b: Value| {
+            let b = borrow_udim(&b, "UDim addition requires two UDim values")?;
             checked_udim(a.scale + b.scale, a.offset as f64 + b.offset as f64)
         });
-        methods.add_meta_method("__sub", |_, a, b: mlua::AnyUserData| {
-            let b = *b.borrow::<UDim>()?;
+        methods.add_meta_method("__sub", |_, a, b: Value| {
+            let b = borrow_udim(&b, "UDim subtraction requires two UDim values")?;
             checked_udim(a.scale - b.scale, a.offset as f64 - b.offset as f64)
         });
-        methods.add_meta_method("__eq", |_, a, b: mlua::AnyUserData| {
-            Ok(b.borrow::<UDim>().map(|b| a == &*b).unwrap_or(false))
+        methods.add_meta_method(MetaMethod::Unm, |_, a, ()| {
+            checked_udim(0.0 - a.scale, -(a.offset as f64))
+        });
+        methods.add_meta_method("__eq", |_, a, b: Value| {
+            Ok(matches!(
+                b,
+                Value::UserData(ud) if ud.borrow::<UDim>().map(|b| a == &*b).unwrap_or(false)
+            ))
         });
         methods.add_meta_method("__tostring", |_, a, ()| {
             Ok(format!("{}, {}", a.scale, a.offset))
@@ -135,22 +242,31 @@ impl UserData for UDim2 {
         fields.add_field_method_get("Height", |lua, s| lua.create_userdata(s.y));
     }
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
-        methods.add_meta_method("__add", |_, a, b: mlua::AnyUserData| {
-            let b = *b.borrow::<UDim2>()?;
+        methods.add_meta_method("__add", |_, a, b: Value| {
+            let b = borrow_udim2(&b, "UDim2 addition requires two UDim2 values")?;
             Ok(UDim2 {
                 x: checked_udim(a.x.scale + b.x.scale, a.x.offset as f64 + b.x.offset as f64)?,
                 y: checked_udim(a.y.scale + b.y.scale, a.y.offset as f64 + b.y.offset as f64)?,
             })
         });
-        methods.add_meta_method("__sub", |_, a, b: mlua::AnyUserData| {
-            let b = *b.borrow::<UDim2>()?;
+        methods.add_meta_method("__sub", |_, a, b: Value| {
+            let b = borrow_udim2(&b, "UDim2 subtraction requires two UDim2 values")?;
             Ok(UDim2 {
                 x: checked_udim(a.x.scale - b.x.scale, a.x.offset as f64 - b.x.offset as f64)?,
                 y: checked_udim(a.y.scale - b.y.scale, a.y.offset as f64 - b.y.offset as f64)?,
             })
         });
-        methods.add_meta_method("__eq", |_, a, b: mlua::AnyUserData| {
-            Ok(b.borrow::<UDim2>().map(|b| a == &*b).unwrap_or(false))
+        methods.add_meta_method(MetaMethod::Unm, |_, a, ()| {
+            Ok(UDim2 {
+                x: checked_udim(0.0 - a.x.scale, -(a.x.offset as f64))?,
+                y: checked_udim(0.0 - a.y.scale, -(a.y.offset as f64))?,
+            })
+        });
+        methods.add_meta_method("__eq", |_, a, b: Value| {
+            Ok(matches!(
+                b,
+                Value::UserData(ud) if ud.borrow::<UDim2>().map(|b| a == &*b).unwrap_or(false)
+            ))
         });
         methods.add_meta_method("__tostring", |_, a, ()| {
             Ok(format!(
@@ -164,8 +280,12 @@ impl UserData for UDim2 {
                 Err(err(format!("UDim2 values are immutable ({key:?})")))
             },
         );
-        methods.add_method("Lerp", |lua, a, (goal, alpha): (mlua::AnyUserData, f64)| {
-            let goal = *goal.borrow::<UDim2>()?;
+        methods.add_method("Lerp", |lua, a, args: Variadic<Value>| {
+            if args.len() != 2 {
+                return Err(err("UDim2:Lerp expects a goal UDim2 and finite alpha"));
+            }
+            let goal = borrow_udim2(&args[0], "UDim2:Lerp expects a goal UDim2")?;
+            let alpha = number(&args[1])?;
             if !alpha.is_finite() || alpha.abs() > MAX_COMPONENT {
                 return Err(err("UDim2:Lerp alpha must be finite and bounded"));
             }
@@ -337,6 +457,134 @@ fn encode_rect(ud: &AnyUserData) -> Result<Option<Json>> {
     ))
 }
 
+fn decode_fallback_region3(lua: &Lua, value: &Json) -> Result<Value> {
+    let a = tagged_payload(value, "$region3")?
+        .as_array()
+        .filter(|x| x.len() == 2)
+        .ok_or_else(|| err("invalid Region3 component count"))?;
+    let part = |j: &Json| -> Result<[f32; 3]> {
+        let v = j
+            .as_array()
+            .filter(|x| x.len() == 3)
+            .ok_or_else(|| err("invalid Region3 vector"))?;
+        Ok([
+            checked_float(
+                v[0].as_f64().ok_or_else(|| err("number expected"))?,
+                "component",
+            )?,
+            checked_float(
+                v[1].as_f64().ok_or_else(|| err("number expected"))?,
+                "component",
+            )?,
+            checked_float(
+                v[2].as_f64().ok_or_else(|| err("number expected"))?,
+                "component",
+            )?,
+        ])
+    };
+    Ok(Value::UserData(lua.create_userdata(FallbackRegion3 {
+        min: part(&a[0])?,
+        max: part(&a[1])?,
+    })?))
+}
+fn encode_fallback_region3(ud: &AnyUserData) -> Result<Option<Json>> {
+    let Ok(v) = ud.borrow::<FallbackRegion3>() else {
+        return Ok(None);
+    };
+    Ok(Some(json!({"$region3":[v.min,v.max]})))
+}
+fn decode_fallback_ray(lua: &Lua, value: &Json) -> Result<Value> {
+    let a = tagged_payload(value, "$ray")?
+        .as_array()
+        .filter(|x| x.len() == 2)
+        .ok_or_else(|| err("invalid Ray"))?;
+    let part = |j: &Json| -> Result<[f32; 3]> {
+        let v = j
+            .as_array()
+            .filter(|x| x.len() == 3)
+            .ok_or_else(|| err("invalid Ray vector"))?;
+        Ok([
+            checked_float(
+                v[0].as_f64().ok_or_else(|| err("number expected"))?,
+                "component",
+            )?,
+            checked_float(
+                v[1].as_f64().ok_or_else(|| err("number expected"))?,
+                "component",
+            )?,
+            checked_float(
+                v[2].as_f64().ok_or_else(|| err("number expected"))?,
+                "component",
+            )?,
+        ])
+    };
+    Ok(Value::UserData(lua.create_userdata(
+        super::misc_values::Ray {
+            origin: part(&a[0])?,
+            direction: part(&a[1])?,
+        },
+    )?))
+}
+fn encode_fallback_ray(ud: &AnyUserData) -> Result<Option<Json>> {
+    let Ok(v) = ud.borrow::<super::misc_values::Ray>() else {
+        return Ok(None);
+    };
+    Ok(Some(json!({"$ray":[v.origin,v.direction]})))
+}
+
+fn extend_color3(lua: &Lua) -> Result<()> {
+    let Value::Table(col) = lua.globals().get::<Value>("Color3")? else {
+        return Ok(());
+    };
+    col.set_readonly(false);
+    col.set(
+        "fromHex",
+        lua.create_function(|lua, args: Variadic<Value>| {
+            if args.len() != 1 {
+                return Err(err("Color3.fromHex expects one hexadecimal string"));
+            }
+            let Value::String(s) = &args[0] else {
+                return Err(err("Color3.fromHex expects a string"));
+            };
+            let bytes = s.as_bytes();
+            let bare = bytes.strip_prefix(b"#").unwrap_or(&bytes);
+            if bare.len() != 3 && bare.len() != 6 {
+                return Err(err("Color3.fromHex expects three or six hexadecimal digits"));
+            }
+            let value = crate::engine_color3::from_hex(&bytes)
+                .ok_or_else(|| err("Color3.fromHex expects hexadecimal digits"))?;
+            lua.create_userdata(super::numeric::Color3 {
+                r: value.r,
+                g: value.g,
+                b: value.b,
+            })
+        })?,
+    )?;
+    col.set(
+        "toHSV",
+        lua.create_function(|_, args: Variadic<Value>| {
+            if args.len() != 1 {
+                return Err(err("Color3.toHSV expects one Color3 value"));
+            }
+            let Value::UserData(ud) = &args[0] else {
+                return Err(err("Color3.toHSV expects a Color3 value"));
+            };
+            let c = *ud
+                .borrow::<super::numeric::Color3>()
+                .map_err(|_| err("Color3.toHSV expects a Color3 value"))?;
+            let hsv = crate::engine_color3::to_hsv(crate::engine_color3::Color3Value {
+                r: c.r,
+                g: c.g,
+                b: c.b,
+            })
+            .ok_or_else(|| err("Color3 components must be finite"))?;
+            Ok((hsv.h, hsv.s, hsv.v))
+        })?,
+    )?;
+    col.set_readonly(true);
+    Ok(())
+}
+
 fn make_ctor(
     lua: &Lua,
     global: &str,
@@ -344,6 +592,7 @@ fn make_ctor(
 ) -> Result<()> {
     let table = lua.create_table()?;
     table.set("new", lua.create_function(func)?)?;
+    table.set_readonly(true);
     lua.globals().set(global, table)?;
     Ok(())
 }
@@ -412,54 +661,61 @@ pub fn install(lua: &Lua) -> Result<()> {
             lua.create_userdata(checked_udim(scale, offset)?)?,
         ))
     })?;
-    make_ctor(lua, "UDim2", |lua, args| {
-        let v = match args.len() {
-            0 => UDim2 {
-                x: UDim {
-                    scale: 0.0,
-                    offset: 0,
+    let udim2 = lua.create_table()?;
+    udim2.set(
+        "new",
+        lua.create_function(|lua, args: Variadic<Value>| {
+            let v = match args.len() {
+                0 => UDim2 {
+                    x: UDim {
+                        scale: 0.0,
+                        offset: 0,
+                    },
+                    y: UDim {
+                        scale: 0.0,
+                        offset: 0,
+                    },
                 },
-                y: UDim {
-                    scale: 0.0,
-                    offset: 0,
-                },
-            },
-            2 if args[0]
-                .as_userdata()
-                .and_then(|u| u.borrow::<UDim>().ok())
-                .is_some()
-                && args[1]
+                2 if args[0]
                     .as_userdata()
                     .and_then(|u| u.borrow::<UDim>().ok())
-                    .is_some() =>
-            {
-                UDim2 {
-                    x: *args[0].as_userdata().unwrap().borrow::<UDim>()?,
-                    y: *args[1].as_userdata().unwrap().borrow::<UDim>()?,
+                    .is_some()
+                    && args[1]
+                        .as_userdata()
+                        .and_then(|u| u.borrow::<UDim>().ok())
+                        .is_some() =>
+                {
+                    UDim2 {
+                        x: *args[0].as_userdata().unwrap().borrow::<UDim>()?,
+                        y: *args[1].as_userdata().unwrap().borrow::<UDim>()?,
+                    }
                 }
-            }
-            1..=4 => {
-                let mut c = [0.0; 4];
-                for (i, x) in args.iter().enumerate() {
-                    c[i] = number(x)?;
+                1..=4 => {
+                    let mut c = [0.0; 4];
+                    for (i, x) in args.iter().enumerate() {
+                        c[i] = number(x)?;
+                    }
+                    UDim2 {
+                        x: checked_udim(c[0], c[1])?,
+                        y: checked_udim(c[2], c[3])?,
+                    }
                 }
-                UDim2 {
-                    x: checked_udim(c[0], c[1])?,
-                    y: checked_udim(c[2], c[3])?,
+                _ => {
+                    return Err(err(
+                        "UDim2.new accepts zero, two UDim values, or up to four numbers",
+                    ))
                 }
-            }
-            _ => {
-                return Err(err(
-                    "UDim2.new accepts zero, two UDim values, or up to four numbers",
-                ))
-            }
-        };
-        Ok(Value::UserData(lua.create_userdata(v)?))
-    })?;
-    let udim2 = lua.globals().get::<mlua::Table>("UDim2")?;
+            };
+            Ok(Value::UserData(lua.create_userdata(v)?))
+        })?,
+    )?;
     udim2.set(
         "fromScale",
-        lua.create_function(|lua, (x, y): (f64, f64)| {
+        lua.create_function(|lua, args: Variadic<Value>| {
+            if args.len() != 2 {
+                return Err(err("UDim2.fromScale expects two finite numbers"));
+            }
+            let (x, y) = (number(&args[0])?, number(&args[1])?);
             Ok(lua.create_userdata(UDim2 {
                 x: checked_udim(x, 0.0)?,
                 y: checked_udim(y, 0.0)?,
@@ -468,13 +724,19 @@ pub fn install(lua: &Lua) -> Result<()> {
     )?;
     udim2.set(
         "fromOffset",
-        lua.create_function(|lua, (x, y): (f64, f64)| {
+        lua.create_function(|lua, args: Variadic<Value>| {
+            if args.len() != 2 {
+                return Err(err("UDim2.fromOffset expects two bounded numbers"));
+            }
+            let (x, y) = (number(&args[0])?, number(&args[1])?);
             Ok(lua.create_userdata(UDim2 {
                 x: checked_udim(0.0, x)?,
                 y: checked_udim(0.0, y)?,
             })?)
         })?,
     )?;
+    udim2.set_readonly(true);
+    lua.globals().set("UDim2", udim2)?;
     make_ctor(lua, "NumberRange", |lua, args| {
         if !(1..=2).contains(&args.len()) {
             return Err(err("NumberRange.new expects one or two numbers"));
@@ -557,6 +819,49 @@ pub fn install(lua: &Lua) -> Result<()> {
         })?;
         lua.create_userdata(p).map(Value::UserData)
     })?;
+    extend_color3(lua)?;
+    if matches!(lua.globals().get::<Value>("Ray")?, Value::Nil) {
+        values::register_codec(
+            lua,
+            Codec {
+                key: "$ray",
+                type_name: "Ray",
+                decode: decode_fallback_ray,
+                encode: encode_fallback_ray,
+            },
+        )?;
+        make_ctor(lua, "Ray", |lua, args| {
+            if args.len() != 2 {
+                return Err(err("Ray.new expects origin and direction Vector3 values"));
+            }
+            Ok(Value::UserData(lua.create_userdata(
+                super::misc_values::Ray {
+                    origin: checked_vec3(&args[0])?,
+                    direction: checked_vec3(&args[1])?,
+                },
+            )?))
+        })?;
+    }
+    if matches!(lua.globals().get::<Value>("Region3")?, Value::Nil) {
+        values::register_codec(
+            lua,
+            Codec {
+                key: "$region3",
+                type_name: "Region3",
+                decode: decode_fallback_region3,
+                encode: encode_fallback_region3,
+            },
+        )?;
+        make_ctor(lua, "Region3", |lua, args| {
+            if args.len() != 2 {
+                return Err(err("Region3.new expects minimum and maximum Vector3 values"));
+            }
+            Ok(Value::UserData(lua.create_userdata(FallbackRegion3 {
+                min: checked_vec3(&args[0])?,
+                max: checked_vec3(&args[1])?,
+            })?))
+        })?;
+    }
     Ok(())
 }
 

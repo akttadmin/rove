@@ -84,3 +84,48 @@ fn observed_clock_offset_is_negated_and_reserved_values_are_rejected() {
         assert!(packet_with_offset(77,&records,Some(reserved)).is_err());
     }
 }
+
+#[test]
+fn isr_sender_reuses_caller_buffers_and_clears_on_error() {
+    let schema = schema(65, 64);
+    let max_id = ((u32::MAX - 1) as u64) << 32 | u32::MAX as u64;
+    let store = WorldStore::from_snapshot(&json!({"version":1,"nodes":[
+        {"id":"1234:42","class_name":"Part","properties":{}},
+        {"id":format!("{}:{}", u32::MAX - 1, u32::MAX),"class_name":"Part","properties":{}}
+    ]}))
+    .unwrap();
+    let view = store.view();
+    let mut f = frame(&fixtures()[0]);
+    let mut rec_buf = Vec::with_capacity(128);
+    let mut pkt_buf = Vec::with_capacity(256);
+    let rec_cap = rec_buf.capacity();
+    let pkt_cap = pkt_buf.capacity();
+
+    for step in 0..16u32 {
+        f.id = if step % 2 == 0 { 1234u64 << 32 | 42 } else { max_id };
+        f.position[0] = step as f64;
+        record_into(&mut rec_buf, &schema, &view, &f).unwrap();
+        assert_eq!(rec_buf, record(&schema, &view, &f).unwrap());
+        assert_eq!(rec_buf.capacity(), rec_cap);
+
+        packet_with_offset_into(&mut pkt_buf, step, &[rec_buf.as_slice()], Some(12)).unwrap();
+        assert_eq!(
+            pkt_buf,
+            packet_with_offset(step, &[rec_buf.clone()], Some(12)).unwrap()
+        );
+        assert_eq!(pkt_buf.capacity(), pkt_cap);
+    }
+
+    let mut invalid = f.clone();
+    invalid.position = [f64::NAN; 3];
+    assert_eq!(
+        record_into(&mut rec_buf, &schema, &view, &invalid),
+        Err("isr-position-invalid")
+    );
+    assert!(rec_buf.is_empty());
+    assert_eq!(
+        packet_with_offset_into(&mut pkt_buf, 1, &[&[][..]], None),
+        Err("isr-packet-batch-invalid")
+    );
+    assert!(pkt_buf.is_empty());
+}

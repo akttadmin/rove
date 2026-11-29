@@ -223,3 +223,200 @@ fn scriptability_overrides_do_not_cross_lua_sessions() {
         .unwrap();
     assert!(hidden);
 }
+
+#[test]
+fn isnetworkowner_checks_anchored_received_peer_and_character_assembly_honestly() {
+    let snapshot = json!({
+        "version": 1,
+        "sequence": 1,
+        "services": { "Workspace": "ws", "Players": "players" },
+        "nodes": [
+            {"id":"game","class_name":"DataModel","name":"game","parent":null,"properties":{},"server_owned":true},
+            {"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game","properties":{},"server_owned":true},
+            {"id":"terrain","class_name":"Terrain","name":"Terrain","parent":"ws","properties":{"Anchored":true,"NetworkOwnerV3":1},"server_owned":true},
+            {"id":"players","class_name":"Players","name":"Players","parent":"game","properties":{"LocalPlayer":{"$ref":"local_plr"}},"server_owned":true},
+            {"id":"local_plr","class_name":"Player","name":"LocalTester","parent":"players","properties":{"UserId":101,"Character":{"$ref":"local_char"},"SimulationRadius":128},"server_owned":true},
+            {"id":"remote_plr","class_name":"Player","name":"RemoteTester","parent":"players","properties":{"UserId":202,"Character":{"$ref":"remote_char"}},"server_owned":true},
+            {"id":"local_char","class_name":"Model","name":"LocalTester","parent":"ws","properties":{"PrimaryPart":{"$ref":"local_hrp"}},"server_owned":true},
+            {"id":"local_hrp","class_name":"Part","name":"HumanoidRootPart","parent":"local_char","properties":{"Anchored":false,"NetworkOwnerV3":7,"Size":{"$vector3":[2,2,1]}},"server_owned":true},
+            {"id":"local_head","class_name":"Part","name":"Head","parent":"local_char","properties":{"Anchored":false,"Size":{"$vector3":[1,1,1]}},"server_owned":true},
+            {"id":"neck","class_name":"Motor6D","name":"Neck","parent":"local_hrp","properties":{"Part0":{"$ref":"local_hrp"},"Part1":{"$ref":"local_head"},"Enabled":true},"server_owned":true},
+            {"id":"local_hat","class_name":"Part","name":"Handle","parent":"local_char","properties":{"Anchored":false,"AssemblyRootPart":{"$ref":"local_hrp"},"Size":{"$vector3":[1,1,1]}},"server_owned":true},
+            {"id":"remote_char","class_name":"Model","name":"RemoteTester","parent":"ws","properties":{"PrimaryPart":{"$ref":"remote_hrp"}},"server_owned":true},
+            {"id":"remote_hrp","class_name":"Part","name":"HumanoidRootPart","parent":"remote_char","properties":{"Anchored":false,"NetworkOwnerV3":8,"Size":{"$vector3":[2,2,1]}},"server_owned":true},
+            {"id":"owned_loose","class_name":"Part","name":"OwnedLoose","parent":"ws","properties":{"Anchored":false,"NetworkOwnerV3":7},"server_owned":true},
+            {"id":"remote_loose","class_name":"Part","name":"RemoteLoose","parent":"ws","properties":{"Anchored":false,"NetworkOwnerV3":8},"server_owned":true},
+            {"id":"server_loose","class_name":"Part","name":"ServerLoose","parent":"ws","properties":{"Anchored":false,"NetworkOwnerV3":1},"server_owned":true},
+            {"id":"anchored_owned_tag","class_name":"Part","name":"AnchoredWithPeer","parent":"ws","properties":{"Anchored":true,"NetworkOwnerV3":7},"server_owned":true},
+            {"id":"unknown_owner","class_name":"Part","name":"UnknownOwner","parent":"ws","properties":{"Anchored":false},"server_owned":true}
+        ]
+    });
+    let world = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
+    let lua = Lua::new();
+    super::enums::install(&lua).unwrap();
+    super::numeric::install(&lua).unwrap();
+    super::cframe::install(&lua).unwrap();
+    signals::install(&lua, &world).unwrap();
+    world::install(&lua, &world).unwrap();
+    super::geometry::install(&lua, &world).unwrap();
+    super::joint_graph::install(&world);
+    bindables::install(&lua, &world).unwrap();
+    remotes::install(&lua, &world).unwrap();
+    instance_helpers::install(&lua, &world).unwrap();
+
+    let ok: bool = lua
+        .load(
+            r#"
+        local local_char = workspace:FindFirstChild("LocalTester")
+        local hrp = local_char:FindFirstChild("HumanoidRootPart")
+        local head = local_char:FindFirstChild("Head")
+        local hat = local_char:FindFirstChild("Handle")
+        local remote_hrp = workspace:FindFirstChild("RemoteTester"):FindFirstChild("HumanoidRootPart")
+        local owned_loose = workspace:FindFirstChild("OwnedLoose")
+        local remote_loose = workspace:FindFirstChild("RemoteLoose")
+        local server_loose = workspace:FindFirstChild("ServerLoose")
+        local anchored_peer = workspace:FindFirstChild("AnchoredWithPeer")
+        local unknown_owner = workspace:FindFirstChild("UnknownOwner")
+        local terrain = workspace:FindFirstChild("Terrain")
+
+        -- Owned parts and local character assembly parts return true.
+        assert(isnetworkowner(hrp) == true and getnetworkowner(hrp) == true)
+        assert(isnetworkowner(head) == true)
+        assert(isnetworkowner(hat) == true)
+        assert(isnetworkowner(owned_loose) == true)
+
+        -- Server, remote player, Terrain, anchored, and unknown-owner parts return false.
+        assert(isnetworkowner(remote_hrp) == false)
+        assert(isnetworkowner(remote_loose) == false)
+        assert(isnetworkowner(server_loose) == false)
+        assert(isnetworkowner(terrain) == false)
+        assert(isnetworkowner(anchored_peer) == false)
+        assert(isnetworkowner(unknown_owner) == false)
+
+        -- Local Instance.new("Part") has no replicated server ownership; must not fabricate true.
+        local local_part = Instance.new("Part")
+        local_part.Parent = workspace
+        assert(isnetworkowner(local_part) == false)
+
+        -- Locally anchoring an owned part makes isnetworkowner false; locally unanchoring
+        -- a server-anchored part must not fabricate ownership.
+        owned_loose.Anchored = true
+        assert(isnetworkowner(owned_loose) == false)
+        owned_loose.Anchored = false
+        assert(isnetworkowner(owned_loose) == true)
+        anchored_peer.Anchored = false
+        assert(isnetworkowner(anchored_peer) == false)
+
+        -- Welding an owned assembly to an anchored part grounds the assembly.
+        local anchor_block = Instance.new("Part")
+        anchor_block.Anchored = true
+        anchor_block.Size = Vector3.new(2, 2, 2)
+        anchor_block.Parent = workspace
+        local weld = Instance.new("WeldConstraint")
+        weld.Part0 = owned_loose
+        weld.Part1 = anchor_block
+        weld.Parent = workspace
+        assert(isnetworkowner(owned_loose) == false)
+        weld:Destroy()
+        assert(isnetworkowner(owned_loose) == true)
+
+        -- NetworkOwnerV3 cannot be forged from Lua even after setscriptable(..., true).
+        setscriptable(unknown_owner, "NetworkOwnerV3", true)
+        assert(not pcall(function() unknown_owner.NetworkOwnerV3 = 7 end))
+        assert(isnetworkowner(unknown_owner) == false)
+
+        -- Validation errors for non-Instances, non-BaseParts, wrong arity, and destroyed parts.
+        assert(not pcall(function() isnetworkowner() end))
+        assert(not pcall(function() isnetworkowner(owned_loose, owned_loose) end))
+        assert(not pcall(function() isnetworkowner(nil) end))
+        assert(not pcall(function() isnetworkowner(123) end))
+        assert(not pcall(function() isnetworkowner(game) end))
+        assert(not pcall(function() isnetworkowner(local_char) end))
+        local temp = Instance.new("Part")
+        temp:Destroy()
+        assert(not pcall(function() isnetworkowner(temp) end))
+        return true
+    "#,
+        )
+        .eval()
+        .unwrap();
+    assert!(ok);
+
+    // Instance from another world must be rejected.
+    let other_world = Rc::new(RefCell::new(
+        World::from_snapshot(
+            &json!({"version":1,"sequence":1,"services":{},"nodes":[
+                {"id":"foreign","class_name":"Part","name":"Foreign","parent":null,"properties":{"Anchored":false,"NetworkOwnerV3":7},"server_owned":true}
+            ]}),
+            None,
+        )
+        .unwrap(),
+    ));
+    let foreign = world::instance(&lua, &other_world, "foreign").unwrap();
+    lua.globals().set("foreign_part", foreign).unwrap();
+    assert!(lua
+        .load("return isnetworkowner(foreign_part)")
+        .eval::<bool>()
+        .is_err());
+}
+
+#[test]
+fn instance_helper_closures_are_marked_and_excluded_from_renv() {
+    let (lua, world) = setup();
+    super::integrity::install(&lua).unwrap();
+    super::scheduler::install(
+        &lua,
+        &Rc::new(RefCell::new(super::scheduler::Scheduler::new())),
+    )
+    .unwrap();
+    super::closures::install(&lua).unwrap();
+    super::source_helpers::install(&lua, &world).unwrap();
+    instance_helpers::install(&lua, &world).unwrap();
+    super::lifecycle::install(&lua, &world).unwrap();
+
+    let ok: bool = lua
+        .load(
+            r#"
+        local executor_fns = {
+            cloneref, clonereference, compareinstances,
+            gethiddenproperty, sethiddenproperty, isscriptable, setscriptable,
+            getcallbackvalue, getcallbackfunction, getcallbackmember,
+            setcallbackvalue, setcallbackfunction, setcallbackmember,
+            getcallbackthread, setcallbackthread,
+            getinstancelist, getinstancecache,
+            getnetworkowner, isnetworkowner,
+            getsimulationradius, getsimradius,
+            getinstances, getnilinstances, getscripts,
+            cache.invalidate, cache.iscached, cache.cached,
+            cache.replace, cache.cloneref, cache.compareinstances,
+        }
+        for index, fn_val in ipairs(executor_fns) do
+            assert(type(fn_val) == "function", "missing function at " .. tostring(index))
+            assert(isexecutorclosure(fn_val), "expected executor closure at " .. tostring(index))
+        end
+
+        assert(not isexecutorclosure(Instance.new))
+        assert(not isexecutorclosure(typeof))
+        assert(not isexecutorclosure(rawequal))
+
+        local renv = getrenv()
+        for _, forbidden in ipairs({
+            "cloneref", "clonereference", "compareinstances",
+            "gethiddenproperty", "sethiddenproperty", "isscriptable", "setscriptable",
+            "getcallbackvalue", "getcallbackfunction", "getcallbackmember",
+            "setcallbackvalue", "setcallbackfunction", "setcallbackmember",
+            "getcallbackthread", "setcallbackthread",
+            "getinstancelist", "getinstancecache",
+            "getnetworkowner", "isnetworkowner",
+            "getsimulationradius", "getsimradius",
+            "getinstances", "getnilinstances", "getscripts", "cache",
+        }) do
+            assert(renv[forbidden] == nil, "leaked into getrenv: " .. forbidden)
+        end
+        return true
+    "#,
+        )
+        .eval()
+        .unwrap();
+    assert!(ok);
+}

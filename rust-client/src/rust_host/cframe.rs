@@ -42,21 +42,31 @@ impl CFrameValue {
 fn err(s: impl Into<String>) -> mlua::Error {
     mlua::Error::RuntimeError(s.into())
 }
-fn frame(v: &Value) -> mlua::Result<CFrameValue> {
+const IDENTITY_ROT: [f64; 9] = [1., 0., 0., 0., 1., 0., 0., 0., 1.];
+
+#[inline]
+fn frame_pose(v: &Value) -> mlua::Result<([f64; 3], [f64; 9])> {
     match v {
-        Value::UserData(u) => Ok(u.borrow::<CFrameValue>()?.clone()),
+        Value::UserData(u) => {
+            let c = u.borrow::<CFrameValue>()?;
+            require_rotation(&c)?;
+            Ok((c.position, c.rotation))
+        }
         _ => Err(err("CFrame expected")),
     }
 }
+#[inline]
 fn vector(v: &Value) -> mlua::Result<[f64; 3]> {
     match v {
         Value::Vector(v) => Ok([v.x() as f64, v.y() as f64, v.z() as f64]),
         _ => Err(err("Vector3 expected")),
     }
 }
+#[inline]
 fn native(v: [f64; 3]) -> Value {
     Value::Vector(Vector::new(v[0] as f32, v[1] as f32, v[2] as f32))
 }
+#[inline]
 fn require_rotation(c: &CFrameValue) -> mlua::Result<()> {
     if c.rotation_known {
         Ok(())
@@ -64,6 +74,7 @@ fn require_rotation(c: &CFrameValue) -> mlua::Result<()> {
         Err(err("CFrame rotation metadata is unavailable"))
     }
 }
+#[inline]
 fn rotate(r: [f64; 9], p: [f64; 3]) -> [f64; 3] {
     [
         r[0] * p[0] + r[1] * p[1] + r[2] * p[2],
@@ -71,54 +82,54 @@ fn rotate(r: [f64; 9], p: [f64; 3]) -> [f64; 3] {
         r[6] * p[0] + r[7] * p[1] + r[8] * p[2],
     ]
 }
+#[inline]
+fn transpose(r: [f64; 9]) -> [f64; 9] {
+    [r[0], r[3], r[6], r[1], r[4], r[7], r[2], r[5], r[8]]
+}
+#[inline]
 fn product(a: [f64; 9], b: [f64; 9]) -> [f64; 9] {
-    let mut o = [0.; 9];
-    for i in 0..3 {
-        for j in 0..3 {
-            for k in 0..3 {
-                o[i * 3 + j] += a[i * 3 + k] * b[k * 3 + j];
-            }
-        }
-    }
-    o
+    [
+        a[0] * b[0] + a[1] * b[3] + a[2] * b[6],
+        a[0] * b[1] + a[1] * b[4] + a[2] * b[7],
+        a[0] * b[2] + a[1] * b[5] + a[2] * b[8],
+        a[3] * b[0] + a[4] * b[3] + a[5] * b[6],
+        a[3] * b[1] + a[4] * b[4] + a[5] * b[7],
+        a[3] * b[2] + a[4] * b[5] + a[5] * b[8],
+        a[6] * b[0] + a[7] * b[3] + a[8] * b[6],
+        a[6] * b[1] + a[7] * b[4] + a[8] * b[7],
+        a[6] * b[2] + a[7] * b[5] + a[8] * b[8],
+    ]
 }
+#[inline]
+fn compose_pose(ap: [f64; 3], ar: [f64; 9], bp: [f64; 3], br: [f64; 9]) -> CFrameValue {
+    let q = rotate(ar, bp);
+    CFrameValue::new([q[0] + ap[0], q[1] + ap[1], q[2] + ap[2]], product(ar, br))
+}
+#[cfg(test)]
 fn compose(a: &CFrameValue, b: &CFrameValue) -> CFrameValue {
-    let q = rotate(a.rotation, b.position);
-    CFrameValue::new(
-        [
-            q[0] + a.position[0],
-            q[1] + a.position[1],
-            q[2] + a.position[2],
-        ],
-        product(a.rotation, b.rotation),
-    )
+    compose_pose(a.position, a.rotation, b.position, b.rotation)
 }
+#[inline]
+fn inverse_pose(pos: [f64; 3], rot: [f64; 9]) -> ([f64; 3], [f64; 9]) {
+    let r = transpose(rot);
+    let p = rotate(r, pos);
+    ([-p[0], -p[1], -p[2]], r)
+}
+#[inline]
 fn inverse(c: &CFrameValue) -> mlua::Result<CFrameValue> {
     require_rotation(c)?;
-    let r = [
-        c.rotation[0],
-        c.rotation[3],
-        c.rotation[6],
-        c.rotation[1],
-        c.rotation[4],
-        c.rotation[7],
-        c.rotation[2],
-        c.rotation[5],
-        c.rotation[8],
-    ];
-    let mut p = rotate(r, c.position);
-    for x in &mut p {
-        *x = -*x;
-    }
+    let (p, r) = inverse_pose(c.position, c.rotation);
     Ok(CFrameValue::new(p, r))
 }
+#[inline]
 fn finite(a: [f64; 3], what: &str) -> mlua::Result<[f64; 3]> {
-    if a.iter().all(|x| x.is_finite()) {
+    if a[0].is_finite() && a[1].is_finite() && a[2].is_finite() {
         Ok(a)
     } else {
         Err(err(format!("{what} must be finite")))
     }
 }
+#[inline]
 fn unit(a: [f64; 3], what: &str) -> mlua::Result<[f64; 3]> {
     finite(a, what)?;
     let n = a[0].hypot(a[1]).hypot(a[2]);
@@ -127,6 +138,7 @@ fn unit(a: [f64; 3], what: &str) -> mlua::Result<[f64; 3]> {
     }
     Ok([a[0] / n, a[1] / n, a[2] / n])
 }
+#[inline]
 fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [
         a[1] * b[2] - a[2] * b[1],
@@ -134,33 +146,47 @@ fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
         a[0] * b[1] - a[1] * b[0],
     ]
 }
+#[inline]
 fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
+#[inline]
 fn columns(x: [f64; 3], y: [f64; 3], z: [f64; 3]) -> [f64; 9] {
     [x[0], y[0], z[0], x[1], y[1], z[1], x[2], y[2], z[2]]
 }
 fn euler(x: f64, y: f64, z: f64, yxz: bool) -> mlua::Result<CFrameValue> {
-    if ![x, y, z].iter().all(|v| v.is_finite()) {
+    if !(x.is_finite() && y.is_finite() && z.is_finite()) {
         return Err(err("CFrame angle must be finite"));
     }
-    let (cx, sx) = (x.cos(), x.sin());
-    let (cy, sy) = (y.cos(), y.sin());
-    let (cz, sz) = (z.cos(), z.sin());
-    let rx = [1., 0., 0., 0., cx, -sx, 0., sx, cx];
-    let ry = [cy, 0., sy, 0., 1., 0., -sy, 0., cy];
-    let rz = [cz, -sz, 0., sz, cz, 0., 0., 0., 1.];
-    Ok(CFrameValue::new(
-        [0.; 3],
-        product(
-            if yxz {
-                product(ry, rx)
-            } else {
-                product(rx, ry)
-            },
-            rz,
-        ),
-    ))
+    let (sx, cx) = x.sin_cos();
+    let (sy, cy) = y.sin_cos();
+    let (sz, cz) = z.sin_cos();
+    let rot = if yxz {
+        [
+            cy * cz + sy * sx * sz,
+            -cy * sz + sy * sx * cz,
+            sy * cx,
+            cx * sz,
+            cx * cz,
+            -sx,
+            -sy * cz + cy * sx * sz,
+            sy * sz + cy * sx * cz,
+            cy * cx,
+        ]
+    } else {
+        [
+            cy * cz,
+            -cy * sz,
+            sy,
+            sx * sy * cz + cx * sz,
+            -sx * sy * sz + cx * cz,
+            -sx * cy,
+            -cx * sy * cz + sx * sz,
+            cx * sy * sz + sx * cz,
+            cx * cy,
+        ]
+    };
+    Ok(CFrameValue::new([0.; 3], rot))
 }
 pub(crate) fn quat_unit(mut q: [f64; 4]) -> mlua::Result<[f64; 4]> {
     if !q.iter().all(|v| v.is_finite()) {
@@ -315,10 +341,10 @@ fn rotation_axes(order: usize) -> mlua::Result<[usize; 3]> {
         _ => Err(err("invalid Enum.RotationOrder")),
     }
 }
-fn order_value(value: Option<AnyUserData>) -> mlua::Result<usize> {
+fn order_value(value: Option<Value>) -> mlua::Result<usize> {
     match value {
-        None => Ok(0),
-        Some(v) => {
+        None | Some(Value::Nil) => Ok(0),
+        Some(Value::UserData(v)) => {
             if !super::enums::enum_item_matches(&v, "RotationOrder")? {
                 return Err(err("expected Enum.RotationOrder item"));
             }
@@ -329,7 +355,72 @@ fn order_value(value: Option<AnyUserData>) -> mlua::Result<usize> {
                 Err(err("expected Enum.RotationOrder item"))
             }
         }
+        Some(_) => Err(err("expected Enum.RotationOrder item")),
     }
+}
+fn opt_vector(value: Option<Value>) -> mlua::Result<Option<[f64; 3]>> {
+    match value {
+        None | Some(Value::Nil) => Ok(None),
+        Some(v) => vector(&v).map(Some),
+    }
+}
+fn fuzzy_component(current: f64, other: f64, eps: f64) -> bool {
+    let (a, b, e) = (current as f32, other as f32, eps.abs() as f32);
+    a == b || (a - b).abs() <= e * (1.0 + a.abs())
+}
+fn lerp_frame(lua: &Lua, c: &CFrameValue, other: AnyUserData, alpha: f64) -> mlua::Result<Value> {
+    let b = other.borrow::<CFrameValue>()?;
+    require_rotation(c)?;
+    require_rotation(&b)?;
+    if !alpha.is_finite() {
+        return Err(err("CFrame interpolation alpha must be finite"));
+    }
+    let mut p = [0.; 3];
+    for i in 0..3 {
+        p[i] = c.position[i] + alpha * (b.position[i] - c.position[i]);
+    }
+    make_userdata(
+        lua,
+        CFrameValue::new(p, slerp(c.rotation, b.rotation, alpha)?),
+    )
+}
+fn to_axis_angle(c: &CFrameValue) -> mlua::Result<(Value, f64)> {
+    require_rotation(c)?;
+    let mut q = matrix_quat(c.rotation)?;
+    if q[3] < 0. {
+        for v in &mut q {
+            *v = -*v;
+        }
+    }
+    let n = q[0].hypot(q[1]).hypot(q[2]);
+    let angle = 2. * n.atan2(q[3]);
+    Ok((
+        native(if n == 0. {
+            [1., 0., 0.]
+        } else {
+            [q[0] / n, q[1] / n, q[2] / n]
+        }),
+        angle,
+    ))
+}
+fn components_tuple(
+    c: &CFrameValue,
+) -> mlua::Result<(f64, f64, f64, f64, f64, f64, f64, f64, f64, f64, f64, f64)> {
+    require_rotation(c)?;
+    Ok((
+        c.position[0],
+        c.position[1],
+        c.position[2],
+        c.rotation[0],
+        c.rotation[1],
+        c.rotation[2],
+        c.rotation[3],
+        c.rotation[4],
+        c.rotation[5],
+        c.rotation[6],
+        c.rotation[7],
+        c.rotation[8],
+    ))
 }
 pub(crate) fn ordered_euler(x: f64, y: f64, z: f64, order: usize) -> mlua::Result<CFrameValue> {
     if ![x, y, z].iter().all(|v| v.is_finite()) {
@@ -407,6 +498,9 @@ impl UserData for CFrameValue {
         f.add_field_method_get("X", |_, c| Ok(c.position[0]));
         f.add_field_method_get("Y", |_, c| Ok(c.position[1]));
         f.add_field_method_get("Z", |_, c| Ok(c.position[2]));
+        f.add_field_method_get("x", |_, c| Ok(c.position[0]));
+        f.add_field_method_get("y", |_, c| Ok(c.position[1]));
+        f.add_field_method_get("z", |_, c| Ok(c.position[2]));
         f.add_field_method_get("Rotation", |lua, c| {
             require_rotation(c)?;
             make_userdata(lua, CFrameValue::new([0.; 3], c.rotation))
@@ -470,103 +564,85 @@ impl UserData for CFrameValue {
             },
         );
         m.add_meta_function(MetaMethod::Mul, |lua, (left, right): (Value, Value)| {
-            let a = frame(&left)?;
-            require_rotation(&a)?;
+            let (ap, ar) = frame_pose(&left)?;
             match right {
                 Value::Vector(v) => {
-                    let p = rotate(a.rotation, [v.x() as f64, v.y() as f64, v.z() as f64]);
-                    Ok(native([
-                        p[0] + a.position[0],
-                        p[1] + a.position[1],
-                        p[2] + a.position[2],
-                    ]))
+                    let p = rotate(ar, [v.x() as f64, v.y() as f64, v.z() as f64]);
+                    Ok(native([p[0] + ap[0], p[1] + ap[1], p[2] + ap[2]]))
                 }
                 other => {
-                    let b = frame(&other)?;
-                    require_rotation(&b)?;
-                    make_userdata(lua, compose(&a, &b))
+                    let (bp, br) = frame_pose(&other)?;
+                    make_userdata(lua, compose_pose(ap, ar, bp, br))
                 }
             }
         });
         for (meta, sign) in [(MetaMethod::Add, 1.), (MetaMethod::Sub, -1.)] {
             m.add_meta_function(meta, move |lua, (left, right): (Value, Value)| {
-                let a = frame(&left)?;
+                let Value::UserData(u) = &left else {
+                    return Err(err("CFrame expected"));
+                };
                 let o = vector(&right)?;
-                let mut c = a.clone();
-                for i in 0..3 {
-                    c.position[i] += sign * o[i];
-                }
-                if !c.rotation_known {
-                    c.source["position"] = json!(c.position.map(json_num_out));
-                }
+                let a = u.borrow::<CFrameValue>()?;
+                let pos = [
+                    a.position[0] + sign * o[0],
+                    a.position[1] + sign * o[1],
+                    a.position[2] + sign * o[2],
+                ];
+                let c = if a.rotation_known {
+                    CFrameValue::new(pos, a.rotation)
+                } else {
+                    let mut source = a.source.clone();
+                    source["position"] = json!(pos.map(json_num_out));
+                    CFrameValue {
+                        position: pos,
+                        rotation: a.rotation,
+                        rotation_known: false,
+                        source,
+                    }
+                };
+                drop(a);
                 make_userdata(lua, c)
             });
         }
         m.add_method("Inverse", |lua, c, ()| make_userdata(lua, inverse(c)?));
         m.add_method("inverse", |lua, c, ()| make_userdata(lua, inverse(c)?));
-        m.add_method("ToWorldSpace", |lua, c, args: MultiValue| {
-            require_rotation(c)?;
-            let mut out = MultiValue::new();
-            for v in args {
-                let b = frame(&v)?;
-                require_rotation(&b)?;
-                out.push_back(make_userdata(lua, compose(c, &b))?);
-            }
-            Ok(out)
-        });
-        m.add_method("ToObjectSpace", |lua, c, args: MultiValue| {
-            let i = inverse(c)?;
-            let mut out = MultiValue::new();
-            for v in args {
-                let b = frame(&v)?;
-                require_rotation(&b)?;
-                out.push_back(make_userdata(lua, compose(&i, &b))?);
-            }
-            Ok(out)
-        });
-        m.add_method("toWorldSpace", |lua, c, args: MultiValue| {
-            require_rotation(c)?;
-            let mut out = MultiValue::new();
-            for v in args {
-                let b = frame(&v)?;
-                require_rotation(&b)?;
-                out.push_back(make_userdata(lua, compose(c, &b))?);
-            }
-            Ok(out)
-        });
-        m.add_method("toObjectSpace", |lua, c, args: MultiValue| {
-            let i = inverse(c)?;
-            let mut out = MultiValue::new();
-            for v in args {
-                let b = frame(&v)?;
-                require_rotation(&b)?;
-                out.push_back(make_userdata(lua, compose(&i, &b))?);
-            }
-            Ok(out)
-        });
-        for (name, invert, translate) in [
-            ("PointToWorldSpace", false, true),
-            ("PointToObjectSpace", true, true),
-            ("VectorToWorldSpace", false, false),
-            ("VectorToObjectSpace", true, false),
-        ] {
-            m.add_method(name, move |_, c, args: MultiValue| {
+        for name in ["ToWorldSpace", "toWorldSpace"] {
+            m.add_method(name, |lua, c, args: MultiValue| {
                 require_rotation(c)?;
-                let basis = if invert { inverse(c)? } else { c.clone() };
-                let mut out = MultiValue::new();
-                for v in args {
-                    let mut p = rotate(basis.rotation, vector(&v)?);
-                    if translate {
-                        for i in 0..3 {
-                            p[i] += basis.position[i];
-                        }
-                    }
-                    out.push_back(native(p));
+                let (ap, ar) = (c.position, c.rotation);
+                let mut out = if args.len() > 4 {
+                    MultiValue::with_capacity(args.len())
+                } else {
+                    MultiValue::new()
+                };
+                for v in &args {
+                    let (bp, br) = frame_pose(v)?;
+                    out.push_back(make_userdata(lua, compose_pose(ap, ar, bp, br))?);
+                }
+                Ok(out)
+            });
+        }
+        for name in ["ToObjectSpace", "toObjectSpace"] {
+            m.add_method(name, |lua, c, args: MultiValue| {
+                require_rotation(c)?;
+                let (ip, ir) = inverse_pose(c.position, c.rotation);
+                let mut out = if args.len() > 4 {
+                    MultiValue::with_capacity(args.len())
+                } else {
+                    MultiValue::new()
+                };
+                for v in &args {
+                    let (bp, br) = frame_pose(v)?;
+                    out.push_back(make_userdata(lua, compose_pose(ip, ir, bp, br))?);
                 }
                 Ok(out)
             });
         }
         for (name, invert, translate) in [
+            ("PointToWorldSpace", false, true),
+            ("PointToObjectSpace", true, true),
+            ("VectorToWorldSpace", false, false),
+            ("VectorToObjectSpace", true, false),
             ("pointToWorldSpace", false, true),
             ("pointToObjectSpace", true, true),
             ("vectorToWorldSpace", false, false),
@@ -574,14 +650,22 @@ impl UserData for CFrameValue {
         ] {
             m.add_method(name, move |_, c, args: MultiValue| {
                 require_rotation(c)?;
-                let basis = if invert { inverse(c)? } else { c.clone() };
-                let mut out = MultiValue::new();
-                for v in args {
-                    let mut p = rotate(basis.rotation, vector(&v)?);
+                let (basis_pos, basis_rot) = match (invert, translate) {
+                    (false, _) => (c.position, c.rotation),
+                    (true, true) => inverse_pose(c.position, c.rotation),
+                    (true, false) => ([0.0; 3], transpose(c.rotation)),
+                };
+                let mut out = if args.len() > 4 {
+                    MultiValue::with_capacity(args.len())
+                } else {
+                    MultiValue::new()
+                };
+                for v in &args {
+                    let mut p = rotate(basis_rot, vector(v)?);
                     if translate {
-                        for i in 0..3 {
-                            p[i] += basis.position[i];
-                        }
+                        p[0] += basis_pos[0];
+                        p[1] += basis_pos[1];
+                        p[2] += basis_pos[2];
                     }
                     out.push_back(native(p));
                 }
@@ -589,65 +673,13 @@ impl UserData for CFrameValue {
             });
         }
         m.add_method("Lerp", |lua, c, (other, alpha): (AnyUserData, f64)| {
-            let b = other.borrow::<CFrameValue>()?;
-            require_rotation(c)?;
-            require_rotation(&b)?;
-            if !alpha.is_finite() {
-                return Err(err("CFrame interpolation alpha must be finite"));
-            }
-            let mut p = [0.; 3];
-            for i in 0..3 {
-                p[i] = c.position[i] + alpha * (b.position[i] - c.position[i]);
-            }
-            make_userdata(
-                lua,
-                CFrameValue::new(p, slerp(c.rotation, b.rotation, alpha)?),
-            )
+            lerp_frame(lua, c, other, alpha)
         });
         m.add_method("lerp", |lua, c, (other, alpha): (AnyUserData, f64)| {
-            let b = other.borrow::<CFrameValue>()?;
-            require_rotation(c)?;
-            require_rotation(&b)?;
-            if !alpha.is_finite() {
-                return Err(err("CFrame interpolation alpha must be finite"));
-            }
-            let mut p = [0.; 3];
-            for i in 0..3 {
-                p[i] = c.position[i] + alpha * (b.position[i] - c.position[i]);
-            }
-            make_userdata(
-                lua,
-                CFrameValue::new(p, slerp(c.rotation, b.rotation, alpha)?),
-            )
+            lerp_frame(lua, c, other, alpha)
         });
-        m.add_method("ToAxisAngle", |_, c, ()| {
-            require_rotation(c)?;
-            let q = matrix_quat(c.rotation)?;
-            let angle = 2. * q[0].hypot(q[1]).hypot(q[2]).atan2(q[3]);
-            let n = q[0].hypot(q[1]).hypot(q[2]);
-            Ok((
-                native(if n == 0. {
-                    [1., 0., 0.]
-                } else {
-                    [q[0] / n, q[1] / n, q[2] / n]
-                }),
-                angle,
-            ))
-        });
-        m.add_method("toAxisAngle", |_, c, ()| {
-            require_rotation(c)?;
-            let q = matrix_quat(c.rotation)?;
-            let angle = 2. * q[0].hypot(q[1]).hypot(q[2]).atan2(q[3]);
-            let n = q[0].hypot(q[1]).hypot(q[2]);
-            Ok((
-                native(if n == 0. {
-                    [1., 0., 0.]
-                } else {
-                    [q[0] / n, q[1] / n, q[2] / n]
-                }),
-                angle,
-            ))
-        });
+        m.add_method("ToAxisAngle", |_, c, ()| to_axis_angle(c));
+        m.add_method("toAxisAngle", |_, c, ()| to_axis_angle(c));
         m.add_method("AngleBetween", |_, c, other: AnyUserData| {
             let b = other.borrow::<CFrameValue>()?;
             require_rotation(c)?;
@@ -655,30 +687,47 @@ impl UserData for CFrameValue {
             rotation_angle(c.rotation, b.rotation)
         });
         m.add_method("ToEulerAnglesXYZ", |_, c, ()| {
+            require_rotation(c)?;
             euler_angles(c.rotation, false)
         });
         m.add_method("toEulerAnglesXYZ", |_, c, ()| {
+            require_rotation(c)?;
             euler_angles(c.rotation, false)
         });
         m.add_method("ToEulerAnglesYXZ", |_, c, ()| {
+            require_rotation(c)?;
             euler_angles(c.rotation, true)
         });
         m.add_method("toEulerAnglesYXZ", |_, c, ()| {
+            require_rotation(c)?;
             euler_angles(c.rotation, true)
         });
-        m.add_method("ToOrientation", |_, c, ()| euler_angles(c.rotation, true));
-        m.add_method("ToEulerAngles", |_, c, order: Option<AnyUserData>| {
+        m.add_method("ToOrientation", |_, c, ()| {
+            require_rotation(c)?;
+            euler_angles(c.rotation, true)
+        });
+        m.add_method("toOrientation", |_, c, ()| {
+            require_rotation(c)?;
+            euler_angles(c.rotation, true)
+        });
+        m.add_method("ToEulerAngles", |_, c, order: Option<Value>| {
             require_rotation(c)?;
             ordered_euler_result(c.rotation, order_value(order)?)
         });
-        m.add_method("Orthonormalize", |lua, c, ()| {
+        m.add_method("toEulerAngles", |_, c, order: Option<Value>| {
             require_rotation(c)?;
-            let x = unit([c.rotation[0], c.rotation[3], c.rotation[6]], "CFrame axis")?;
-            let y0 = [c.rotation[1], c.rotation[4], c.rotation[7]];
-            let z = unit(cross(x, y0), "CFrame axis")?;
-            let y = cross(z, x);
-            make_userdata(lua, CFrameValue::new(c.position, columns(x, y, z)))
+            ordered_euler_result(c.rotation, order_value(order)?)
         });
+        for name in ["Orthonormalize", "orthonormalize"] {
+            m.add_method(name, |lua, c, ()| {
+                require_rotation(c)?;
+                let x = unit([c.rotation[0], c.rotation[3], c.rotation[6]], "CFrame axis")?;
+                let y0 = [c.rotation[1], c.rotation[4], c.rotation[7]];
+                let z = unit(cross(x, y0), "CFrame axis")?;
+                let y = cross(z, x);
+                make_userdata(lua, CFrameValue::new(c.position, columns(x, y, z)))
+            });
+        }
         m.add_method("FuzzyEq", |_, c, (b, eps): (AnyUserData, Option<f64>)| {
             let b = b.borrow::<CFrameValue>()?;
             require_rotation(c)?;
@@ -689,45 +738,13 @@ impl UserData for CFrameValue {
                     "The eps value provided to FuzzyEq should be a small positive value <= 0.1",
                 ));
             }
-            Ok((0..3).all(|i| {
-                (c.position[i] - b.position[i]).abs()
-                    <= eps.abs() * (1. + c.position[i].abs().max(b.position[i].abs()))
-            }) && rotation_angle(c.rotation, b.rotation)? <= eps.abs() * (1. + 1e-12))
+            Ok((0..3).all(|i| fuzzy_component(c.position[i], b.position[i], eps))
+                && (c.rotation == b.rotation
+                    || rotation_angle(c.rotation, b.rotation)? <= eps.abs() * (1. + 1e-12)))
         });
-        m.add_method("GetComponents", |_, c, ()| {
-            require_rotation(c)?;
-            Ok((
-                c.position[0],
-                c.position[1],
-                c.position[2],
-                c.rotation[0],
-                c.rotation[1],
-                c.rotation[2],
-                c.rotation[3],
-                c.rotation[4],
-                c.rotation[5],
-                c.rotation[6],
-                c.rotation[7],
-                c.rotation[8],
-            ))
-        });
-        m.add_method("components", |_, c, ()| {
-            require_rotation(c)?;
-            Ok((
-                c.position[0],
-                c.position[1],
-                c.position[2],
-                c.rotation[0],
-                c.rotation[1],
-                c.rotation[2],
-                c.rotation[3],
-                c.rotation[4],
-                c.rotation[5],
-                c.rotation[6],
-                c.rotation[7],
-                c.rotation[8],
-            ))
-        });
+        for name in ["GetComponents", "getComponents", "components"] {
+            m.add_method(name, |_, c, ()| components_tuple(c));
+        }
     }
 }
 
@@ -736,58 +753,60 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     t.set(
         "new",
         lua.create_function(|lua, args: MultiValue| {
-            let a: Vec<Value> = args.into_iter().collect();
-            let id = [1., 0., 0., 0., 1., 0., 0., 0., 1.];
-            let c = match a.as_slice() {
-                [] => CFrameValue::identity(),
-                [v] => CFrameValue::new(as_vec(Some(v))?, id),
-                [Value::Vector(p), Value::Vector(target)] => {
-                    let pos = [p.x() as f64, p.y() as f64, p.z() as f64];
-                    let dir = [
-                        target.x() as f64 - pos[0],
-                        target.y() as f64 - pos[1],
-                        target.z() as f64 - pos[2],
-                    ];
-                    look(pos, dir, [0., 1., 0.])?
-                }
-                [x, y, z] => CFrameValue::new(
+            let mut it = args.iter();
+            let c = match args.len() {
+                0 => CFrameValue::identity(),
+                1 => CFrameValue::new(as_vec(it.next())?, IDENTITY_ROT),
+                2 => match (it.next(), it.next()) {
+                    (Some(Value::Vector(p)), Some(Value::Vector(target))) => {
+                        let pos = [p.x() as f64, p.y() as f64, p.z() as f64];
+                        let dir = [
+                            target.x() as f64 - pos[0],
+                            target.y() as f64 - pos[1],
+                            target.z() as f64 - pos[2],
+                        ];
+                        look(pos, dir, [0., 1., 0.])?
+                    }
+                    _ => return Err(err("CFrame.new expects 0, 1, 2, 3, 7, or 12 arguments")),
+                },
+                3 => CFrameValue::new(
                     [
-                        finite_number(Some(x), "CFrame position")?,
-                        finite_number(Some(y), "CFrame position")?,
-                        finite_number(Some(z), "CFrame position")?,
+                        finite_number(it.next(), "CFrame position")?,
+                        finite_number(it.next(), "CFrame position")?,
+                        finite_number(it.next(), "CFrame position")?,
                     ],
-                    id,
+                    IDENTITY_ROT,
                 ),
-                [x, y, z, qx, qy, qz, qw] => {
+                7 => {
                     let p = [
-                        finite_number(Some(x), "CFrame position")?,
-                        finite_number(Some(y), "CFrame position")?,
-                        finite_number(Some(z), "CFrame position")?,
+                        finite_number(it.next(), "CFrame position")?,
+                        finite_number(it.next(), "CFrame position")?,
+                        finite_number(it.next(), "CFrame position")?,
                     ];
                     let q = [
-                        as_number(Some(qx))?,
-                        as_number(Some(qy))?,
-                        as_number(Some(qz))?,
-                        as_number(Some(qw))?,
+                        as_number(it.next())?,
+                        as_number(it.next())?,
+                        as_number(it.next())?,
+                        as_number(it.next())?,
                     ];
                     CFrameValue::new(p, quat_matrix(quat_unit(q)?))
                 }
-                [x, y, z, r0, r1, r2, r3, r4, r5, r6, r7, r8] => CFrameValue::new(
+                12 => CFrameValue::new(
                     [
-                        finite_number(Some(x), "CFrame position")?,
-                        finite_number(Some(y), "CFrame position")?,
-                        finite_number(Some(z), "CFrame position")?,
+                        finite_number(it.next(), "CFrame position")?,
+                        finite_number(it.next(), "CFrame position")?,
+                        finite_number(it.next(), "CFrame position")?,
                     ],
                     [
-                        finite_number(Some(r0), "CFrame component")?,
-                        finite_number(Some(r1), "CFrame component")?,
-                        finite_number(Some(r2), "CFrame component")?,
-                        finite_number(Some(r3), "CFrame component")?,
-                        finite_number(Some(r4), "CFrame component")?,
-                        finite_number(Some(r5), "CFrame component")?,
-                        finite_number(Some(r6), "CFrame component")?,
-                        finite_number(Some(r7), "CFrame component")?,
-                        finite_number(Some(r8), "CFrame component")?,
+                        finite_number(it.next(), "CFrame component")?,
+                        finite_number(it.next(), "CFrame component")?,
+                        finite_number(it.next(), "CFrame component")?,
+                        finite_number(it.next(), "CFrame component")?,
+                        finite_number(it.next(), "CFrame component")?,
+                        finite_number(it.next(), "CFrame component")?,
+                        finite_number(it.next(), "CFrame component")?,
+                        finite_number(it.next(), "CFrame component")?,
+                        finite_number(it.next(), "CFrame component")?,
                     ],
                 ),
                 _ => return Err(err("CFrame.new expects 0, 1, 2, 3, 7, or 12 arguments")),
@@ -799,7 +818,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     t.set(
         "fromEulerAngles",
         lua.create_function(
-            |lua, (x, y, z, order): (f64, f64, f64, Option<AnyUserData>)| {
+            |lua, (x, y, z, order): (f64, f64, f64, Option<Value>)| {
                 make_userdata(lua, ordered_euler(x, y, z, order_value(order)?)?)
             },
         )?,
@@ -817,7 +836,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 look(
                     p,
                     [target[0] - p[0], target[1] - p[1], target[2] - p[2]],
-                    up.as_ref().map(vector).transpose()?.unwrap_or([0., 1., 0.]),
+                    opt_vector(up)?.unwrap_or([0., 1., 0.]),
                 )?,
             )
         })?,
@@ -830,7 +849,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                 look(
                     vector(&p)?,
                     vector(&d)?,
-                    up.as_ref().map(vector).transpose()?.unwrap_or([0., 1., 0.]),
+                    opt_vector(up)?.unwrap_or([0., 1., 0.]),
                 )?,
             )
         })?,
@@ -841,8 +860,8 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
             let p = finite(vector(&p)?, "CFrame position")?;
             let x = finite(vector(&x)?, "CFrame xAxis")?;
             let y = finite(vector(&y)?, "CFrame yAxis")?;
-            let z = match z {
-                Some(v) => vector(&v)?,
+            let z = match opt_vector(z)? {
+                Some(v) => v,
                 None => unit(cross(x, y), "CFrame.fromMatrix basis")?,
             };
             let z = finite(z, "CFrame zAxis")?;
@@ -949,66 +968,174 @@ fn look(p: [f64; 3], dir: [f64; 3], up: [f64; 3]) -> mlua::Result<CFrameValue> {
     Ok(CFrameValue::new(p, columns(r, u, [-f[0], -f[1], -f[2]])))
 }
 fn decode(lua: &Lua, j: &Json) -> mlua::Result<Value> {
-    let raw = j.get("$cframe").unwrap_or(j);
-    let p = raw
-        .get("position")
-        .and_then(Json::as_array)
+    let raw = j
+        .as_object()
+        .and_then(|obj| {
+            if obj.len() == 1 {
+                obj.iter()
+                    .next()
+                    .and_then(|(k, v)| (k == "$cframe").then_some(v))
+            } else {
+                obj.get("$cframe")
+            }
+        })
+        .unwrap_or(j);
+    let raw_obj = raw
+        .as_object()
         .ok_or_else(|| err("CFrame position missing"))?;
+
+    let mut pos_arr = None;
+    let mut rot_arr = None;
+    for (k, v) in raw_obj {
+        match k.as_str() {
+            "position" => pos_arr = v.as_array(),
+            "rotation" => rot_arr = v.as_array(),
+            _ => {}
+        }
+    }
+
+    let p = pos_arr.ok_or_else(|| err("CFrame position missing"))?;
+    let Some([p0, p1, p2]) = p.as_slice().get(..3) else {
+        return Err(err("CFrame position must have 3 components"));
+    };
     if p.len() != 3 {
         return Err(err("CFrame position must have 3 components"));
     }
-    let mut pos = [0.; 3];
-    for i in 0..3 {
-        pos[i] = json_num(&p[i]).ok_or_else(|| err("invalid CFrame position"))?;
-    }
-    let mut c = CFrameValue::new(pos, [1., 0., 0., 0., 1., 0., 0., 0., 1.]);
-    if let Some(rot) = raw.get("rotation").and_then(Json::as_array) {
+    let pos = [
+        json_num(p0).ok_or_else(|| err("invalid CFrame position"))?,
+        json_num(p1).ok_or_else(|| err("invalid CFrame position"))?,
+        json_num(p2).ok_or_else(|| err("invalid CFrame position"))?,
+    ];
+
+    let c = if let Some(rot) = rot_arr {
+        let Some([r0, r1, r2, r3, r4, r5, r6, r7, r8]) = rot.as_slice().get(..9) else {
+            return Err(err("CFrame rotation must have 9 components"));
+        };
         if rot.len() != 9 {
             return Err(err("CFrame rotation must have 9 components"));
         }
-        for i in 0..9 {
-            c.rotation[i] = json_num(&rot[i]).ok_or_else(|| err("invalid CFrame rotation"))?;
-        }
+        let rotation = [
+            json_num(r0).ok_or_else(|| err("invalid CFrame rotation"))?,
+            json_num(r1).ok_or_else(|| err("invalid CFrame rotation"))?,
+            json_num(r2).ok_or_else(|| err("invalid CFrame rotation"))?,
+            json_num(r3).ok_or_else(|| err("invalid CFrame rotation"))?,
+            json_num(r4).ok_or_else(|| err("invalid CFrame rotation"))?,
+            json_num(r5).ok_or_else(|| err("invalid CFrame rotation"))?,
+            json_num(r6).ok_or_else(|| err("invalid CFrame rotation"))?,
+            json_num(r7).ok_or_else(|| err("invalid CFrame rotation"))?,
+            json_num(r8).ok_or_else(|| err("invalid CFrame rotation"))?,
+        ];
+        CFrameValue::new(pos, rotation)
     } else {
-        c.rotation_known = false;
-        c.source = raw.clone();
-    }
+        CFrameValue {
+            position: pos,
+            rotation: IDENTITY_ROT,
+            rotation_known: false,
+            source: raw.clone(),
+        }
+    };
     Ok(Value::UserData(lua.create_userdata(c)?))
 }
 fn encode(u: &AnyUserData) -> mlua::Result<Option<Json>> {
-    if !u.is::<CFrameValue>() {
+    let Ok(c) = u.borrow::<CFrameValue>() else {
         return Ok(None);
-    }
-    let c = u.borrow::<CFrameValue>()?;
+    };
     let raw = if c.rotation_known {
-        json!({"position":c.position.map(json_num_out),"rotation":c.rotation.map(json_num_out)})
+        let mut inner = serde_json::Map::new();
+        inner.insert(
+            "position".to_owned(),
+            Json::Array(c.position.map(json_num_out).to_vec()),
+        );
+        inner.insert(
+            "rotation".to_owned(),
+            Json::Array(c.rotation.map(json_num_out).to_vec()),
+        );
+        Json::Object(inner)
     } else {
         c.source.clone()
     };
-    Ok(Some(json!({"$cframe":raw})))
+    let mut outer = serde_json::Map::new();
+    outer.insert("$cframe".to_owned(), raw);
+    Ok(Some(Json::Object(outer)))
 }
 
+#[inline]
 fn json_num(v: &Json) -> Option<f64> {
-    v.as_f64()
-        .or_else(|| match v.get("$number").and_then(Json::as_str) {
-            Some("nan") => Some(f64::NAN),
-            Some("inf") => Some(f64::INFINITY),
-            Some("-inf") => Some(f64::NEG_INFINITY),
-            _ => None,
-        })
-}
-fn json_num_out(v: f64) -> Json {
-    if v.is_nan() {
-        json!({"$number":"nan"})
-    } else if v == f64::INFINITY {
-        json!({"$number":"inf"})
-    } else if v == f64::NEG_INFINITY {
-        json!({"$number":"-inf"})
+    if let Some(n) = v.as_f64() {
+        return Some(n);
+    }
+    let obj = v.as_object()?;
+    let tag_val = if obj.len() == 1 {
+        obj.iter()
+            .next()
+            .and_then(|(k, val)| (k == "$number").then_some(val))?
     } else {
-        json!(v)
+        obj.get("$number")?
+    };
+    match tag_val.as_str() {
+        Some("nan") => Some(f64::NAN),
+        Some("inf") => Some(f64::INFINITY),
+        Some("-inf") => Some(f64::NEG_INFINITY),
+        _ => None,
+    }
+}
+#[inline]
+fn json_num_out(v: f64) -> Json {
+    if v.is_finite() {
+        serde_json::Number::from_f64(v)
+            .map(Json::Number)
+            .unwrap_or(Json::Null)
+    } else {
+        let s = if v.is_nan() {
+            "nan"
+        } else if v.is_sign_positive() {
+            "inf"
+        } else {
+            "-inf"
+        };
+        let mut m = serde_json::Map::new();
+        m.insert("$number".to_owned(), Json::String(s.to_owned()));
+        Json::Object(m)
     }
 }
 
 #[cfg(test)]
 #[path = "cframe_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod fast_path_tests {
+    use super::*;
+
+    #[test]
+    fn stack_cframe_ctor_self_mul_and_variadic_space_transforms() {
+        let lua = Lua::new();
+        super::super::enums::install(&lua).unwrap();
+        super::super::numeric::install(&lua).unwrap();
+        install(&lua).unwrap();
+        lua.load(
+            r#"
+            local cf = CFrame.new(3, 4, 5) * CFrame.Angles(0.3, -0.4, 0.5)
+            local sq = cf * cf
+            assert(sq:FuzzyEq(cf:ToWorldSpace(cf)))
+            assert((cf:ToObjectSpace(cf)):FuzzyEq(CFrame.identity))
+            assert(not pcall(function() return CFrame.new(1, 2) end))
+            assert(not pcall(function() return CFrame.new(Vector3.zero, 5) end))
+
+            -- >4 variadic arguments exercise MultiValue::with_capacity fast path
+            local v1, v2, v3, v4, v5 =
+                Vector3.new(1,0,0), Vector3.new(0,2,0), Vector3.new(0,0,3),
+                Vector3.new(-1,2,-3), Vector3.new(4,-5,6)
+            local w1, w2, w3, w4, w5 = cf:PointToWorldSpace(v1, v2, v3, v4, v5)
+            local b1, b2, b3, b4, b5 = cf:PointToObjectSpace(w1, w2, w3, w4, w5)
+            assert(b1:FuzzyEq(v1) and b2:FuzzyEq(v2) and b3:FuzzyEq(v3) and b4:FuzzyEq(v4) and b5:FuzzyEq(v5))
+
+            local d1, d2, d3, d4, d5 = cf:VectorToWorldSpace(v1, v2, v3, v4, v5)
+            local r1, r2, r3, r4, r5 = cf:VectorToObjectSpace(d1, d2, d3, d4, d5)
+            assert(r1:FuzzyEq(v1) and r2:FuzzyEq(v2) and r3:FuzzyEq(v3) and r4:FuzzyEq(v4) and r5:FuzzyEq(v5))
+            "#,
+        )
+        .exec()
+        .unwrap();
+    }
+}

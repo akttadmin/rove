@@ -30,22 +30,48 @@ pub(crate) fn rigid_class(class: &str) -> bool {
     )
 }
 pub(crate) fn joint_class(class: &str) -> bool {
-    class == "WeldConstraint"
+    matches!(class, "WeldConstraint" | "NoCollisionConstraint")
         || world::class_chain(class)
             .iter()
             .any(|c| matches!(c.as_str(), "JointInstance" | "Constraint"))
 }
 fn part_endpoints(class: &str) -> bool {
+    matches!(class, "WeldConstraint" | "NoCollisionConstraint")
+        || world::class_chain(class)
+            .iter()
+            .any(|c| c == "JointInstance")
+}
+fn breakable_joint_class(class: &str) -> bool {
     class == "WeldConstraint"
         || world::class_chain(class)
             .iter()
             .any(|c| c == "JointInstance")
 }
 pub(crate) fn is_joint(ctx: &WorldRef, id: &str) -> bool {
-    ctx.borrow()
-        .nodes
-        .get(id)
-        .is_some_and(|n| joint_class(&n.class_name))
+    ctx.borrow().nodes.class_name(id).is_some_and(joint_class)
+}
+
+pub(crate) fn property_in_world(ctx: &world::World, id: &str, key: &str) -> mlua::Result<Json> {
+    if ctx.nodes.is_materialized(id) {
+        return world::get_property_from_world(ctx, id, key);
+    }
+    let Some(class) = ctx.nodes.class_name(id) else {
+        return Err(err("instance is not in this world"));
+    };
+    let Some(projected) = ctx.nodes.projected(id) else {
+        return world::get_property_from_world(ctx, id, key);
+    };
+    if let Some(value) = projected.property(key).map_err(mlua::Error::RuntimeError)? {
+        return Ok(value);
+    }
+    if projected.raw().record_field("received_creation_complete") == Some(json!(true)) {
+        if let Ok((value, _)) = world::constructor_default(class, key) {
+            return Ok(value);
+        }
+    }
+    Err(err(format!(
+        "property '{key}' unavailable in snapshot for {class} ({class})"
+    )))
 }
 
 /// Resolve a container without treating missing ancestry as a detached object.
@@ -72,15 +98,10 @@ fn container_in(
         if !seen.insert(id.clone()) || seen.len() > 100_000 {
             return Err(err("joint ancestry contains a cycle or exceeds its limit"));
         }
-        let (class, parent, destroyed) = {
-            let w = ctx;
-            let n = w
-                .nodes
-                .get(&id)
-                .ok_or_else(|| err("joint ancestry is unresolved"))?;
-            (n.class_name.clone(), n.parent.clone(), n.destroyed)
+        let Some(class) = ctx.nodes.class_name(&id) else {
+            return Err(err("joint ancestry is unresolved"));
         };
-        if destroyed {
+        if !ctx.nodes.is_live(&id) {
             return Ok(None);
         }
         if is_a_in(ctx, &id, "WorldRoot") {
@@ -89,7 +110,7 @@ fn container_in(
         if allow_service && class == "JointsService" {
             return Ok(Some("@JointsService".into()));
         }
-        current = parent;
+        current = ctx.nodes.parent(&id).flatten();
     }
     Ok(None)
 }
@@ -99,7 +120,7 @@ fn endpoint(
     key: &str,
     attachment: bool,
 ) -> mlua::Result<Option<String>> {
-    let value = world::get_property_from_world(ctx, joint, key)?;
+    let value = property_in_world(ctx, joint, key)?;
     if value.is_null() {
         return Ok(None);
     }
@@ -108,12 +129,10 @@ fn endpoint(
         .and_then(Json::as_str)
         .ok_or_else(|| err("invalid joint endpoint reference"))?
         .to_owned();
-    if ctx
-        .nodes
-        .get(&id)
-        .ok_or_else(|| err("joint endpoint is unresolved"))?
-        .destroyed
-    {
+    if !ctx.nodes.contains_key(&id) {
+        return Err(err("joint endpoint is unresolved"));
+    }
+    if !ctx.nodes.is_live(&id) {
         return Ok(None);
     }
     if !is_a_in(ctx, &id, if attachment { "Attachment" } else { "BasePart" }) {
@@ -129,16 +148,14 @@ fn endpoint(
                 "attachment endpoint ancestry contains a cycle or exceeds its limit",
             ));
         }
-        let Some(parent) = ctx.nodes.get(&id).and_then(|n| n.parent.clone()) else {
+        let Some(parent) = ctx.nodes.parent(&id).flatten() else {
             return Ok(None);
         };
         id = parent;
-        if ctx
-            .nodes
-            .get(&id)
-            .ok_or_else(|| err("attachment endpoint ancestor is unresolved"))?
-            .destroyed
-        {
+        if !ctx.nodes.contains_key(&id) {
+            return Err(err("attachment endpoint ancestor is unresolved"));
+        }
+        if !ctx.nodes.is_live(&id) {
             return Ok(None);
         }
         if is_a_in(ctx, &id, "BasePart") {
@@ -150,7 +167,7 @@ fn endpoint(
     }
 }
 fn enum_number(ctx: &world::World, id: &str, key: &str, kind: &str, max: i64) -> mlua::Result<i64> {
-    let value = world::get_property_from_world(ctx, id, key)?;
+    let value = property_in_world(ctx, id, key)?;
     let raw = if let Some(e) = value.get("$enum") {
         if e["type"] != kind {
             return Err(err("constraint mode has the wrong enum type"));
@@ -346,13 +363,11 @@ impl Graph {
         };
         let mut dsu = Dsu::default();
         for id in ids {
-            let class = {
-                let w = ctx;
-                let n = &w.nodes[&id];
-                if n.destroyed {
-                    continue;
-                }
-                n.class_name.clone()
+            if !ctx.nodes.is_live(&id) {
+                continue;
+            }
+            let Some(class) = ctx.nodes.class_name(&id).map(str::to_owned) else {
+                continue;
             };
             let parts = part_endpoints(&class);
             let mut edge = Edge {
@@ -392,12 +407,16 @@ impl Graph {
                 }
             }
             let eligibility = (|| -> mlua::Result<()> {
-                match world::get_property_from_world(ctx, &id, "Enabled")? {
+                match property_in_world(ctx, &id, "Enabled")? {
                     Json::Bool(false) => inactive = true,
                     Json::Bool(true) => {}
                     _ => return Err(err("joint Enabled state is unavailable")),
                 }
-                let root = container_in(ctx, &id, parts && class != "WeldConstraint")?;
+                let root = container_in(
+                    ctx,
+                    &id,
+                    parts && !matches!(class.as_str(), "WeldConstraint" | "NoCollisionConstraint"),
+                )?;
                 if root.is_none() {
                     inactive = true;
                 }
@@ -416,11 +435,10 @@ impl Graph {
                             inactive = true;
                         }
                         if root.as_deref() == Some("@JointsService") {
-                            if !first.as_ref().is_some_and(|id| {
-                                ctx.nodes
-                                    .get(id)
-                                    .is_some_and(|n| n.class_name == "Workspace")
-                            }) {
+                            if !first
+                                .as_deref()
+                                .is_some_and(|id| ctx.nodes.class_name(id) == Some("Workspace"))
+                            {
                                 inactive = true;
                             }
                         } else if root != first {
@@ -444,7 +462,7 @@ impl Graph {
                     let b = edge.b.as_deref().unwrap();
                     let flags = (|| -> mlua::Result<(bool, bool)> {
                         let read = |id| {
-                            world::get_property_from_world(ctx, id, "Anchored")?
+                            property_in_world(ctx, id, "Anchored")?
                                 .as_bool()
                                 .ok_or_else(|| err("joint endpoint Anchored state is unavailable"))
                         };
@@ -581,7 +599,7 @@ fn query(
         Some(Value::Boolean(v)) => *v,
         _ => return Err(err("recursive must be a boolean")),
     };
-    let list = if ctx.borrow().nodes.get(id).is_none_or(|n| n.destroyed) {
+    let list = if !ctx.borrow().nodes.is_live(id) {
         Vec::new()
     } else {
         let graph = Graph::build(ctx, if joints { Scope::All } else { Scope::Rigid })?;
@@ -604,12 +622,8 @@ fn set_endpoint(
     key: &str,
     value: Value,
 ) -> mlua::Result<bool> {
-    let parts = matches!(key, "Part0" | "Part1")
-        && ctx
-            .borrow()
-            .nodes
-            .get(id)
-            .is_some_and(|n| part_endpoints(&n.class_name));
+    let parts =
+        matches!(key, "Part0" | "Part1") && ctx.borrow().nodes.class_name(id).is_some_and(part_endpoints);
     let attachments =
         matches!(key, "Attachment0" | "Attachment1") && world::is_a(ctx, id, "Constraint");
     if !parts && !attachments {
@@ -626,26 +640,406 @@ fn set_endpoint(
     world::set_property(lua, ctx, id, key, values::to_json(lua, &value)?)?;
     Ok(true)
 }
+pub(crate) fn break_joints(
+    lua: &Lua,
+    ctx: &WorldRef,
+    id: &str,
+    args: MultiValue,
+) -> mlua::Result<MultiValue> {
+    if !args.is_empty() {
+        return Err(err("BreakJoints expects no arguments"));
+    }
+    let is_part = world::is_a(ctx, id, "BasePart");
+    let is_model = !is_part && world::is_a(ctx, id, "Model");
+    if !is_part && !is_model {
+        return Err(err("BreakJoints requires a BasePart or Model"));
+    }
+    if !ctx.borrow().nodes.is_live(id) {
+        return Ok(MultiValue::new());
+    }
+    let mut target_parts = HashSet::new();
+    if is_part {
+        target_parts.insert(id.to_owned());
+    } else {
+        for desc in world::descendants(ctx, id) {
+            if ctx.borrow().nodes.is_live(&desc) && world::is_a(ctx, &desc, "BasePart") {
+                target_parts.insert(desc);
+            }
+        }
+    }
+    if target_parts.is_empty() {
+        return Ok(MultiValue::new());
+    }
+    let to_destroy = {
+        let w = ctx.borrow();
+        let mut joints = Vec::new();
+        for jid in w.nodes.matching_class_ids(breakable_joint_class) {
+            if !w.nodes.is_live(jid) || w.nodes.live_parent(jid).is_none() {
+                continue;
+            }
+            let part_ref = |key: &str| {
+                property_in_world(&w, jid, key)
+                    .ok()
+                    .and_then(|v| v.get("$ref").and_then(Json::as_str).map(str::to_owned))
+            };
+            let hit = part_ref("Part0")
+                .as_deref()
+                .is_some_and(|p| target_parts.contains(p))
+                || part_ref("Part1")
+                    .as_deref()
+                    .is_some_and(|p| target_parts.contains(p));
+            if hit {
+                joints.push(jid.to_owned());
+            }
+        }
+        joints
+    };
+    if !to_destroy.is_empty() {
+        for jid in &to_destroy {
+            world::destroy_instance(lua, ctx, jid)?;
+        }
+        invalidate_cache(ctx);
+        world::refresh_derived_properties(lua)?;
+    }
+    Ok(MultiValue::new())
+}
+
+struct CollisionGroupRow {
+    id: u8,
+    mask: u32,
+    name: String,
+}
+
+fn next_group_byte(bytes: &[u8], cursor: &mut usize) -> mlua::Result<u8> {
+    let b = *bytes
+        .get(*cursor)
+        .ok_or_else(|| err("truncated CollisionGroupData"))?;
+    *cursor += 1;
+    Ok(b)
+}
+
+fn parse_collision_groups(world: &world::World, part_id: &str) -> mlua::Result<(Vec<CollisionGroupRow>, bool)> {
+    let mut candidate = Some(part_id.to_owned());
+    let mut resolved = None;
+    let mut hops = 0usize;
+    while let Some(cur) = candidate {
+        if is_a_in(world, &cur, "WorldRoot") {
+            resolved = Some(cur);
+            break;
+        }
+        hops += 1;
+        if hops > 100_000 {
+            break;
+        }
+        candidate = world.nodes.parent(&cur).flatten();
+    }
+    let workspace_id = world.services.get("Workspace").cloned();
+    let root = resolved
+        .unwrap_or_else(|| workspace_id.clone().unwrap_or_else(|| part_id.to_owned()));
+    let read_prop = |target: &str| {
+        if let Ok(v) = world::get_property_from_world(world, target, "CollisionGroupData") {
+            Some((v, false))
+        } else if let Ok(v) = world::get_property_from_world(world, target, "CollisionGroups") {
+            Some((v, true))
+        } else {
+            None
+        }
+    };
+    let Some((raw, legacy)) =
+        read_prop(&root).or_else(|| workspace_id.as_deref().and_then(read_prop))
+    else {
+        return Ok((
+            vec![CollisionGroupRow {
+                id: 0,
+                mask: u32::MAX,
+                name: "Default".into(),
+            }],
+            false,
+        ));
+    };
+    let mut rows = Vec::new();
+    if legacy {
+        let s = raw
+            .as_str()
+            .ok_or_else(|| err("malformed legacy CollisionGroups"))?;
+        if s.is_empty() {
+            rows.push(CollisionGroupRow {
+                id: 0,
+                mask: u32::MAX,
+                name: "Default".into(),
+            });
+        } else {
+            for entry in s.split('\\') {
+                let mut parts = entry.split('^');
+                let name = parts.next().unwrap_or("");
+                let gid = parts
+                    .next()
+                    .ok_or_else(|| err("malformed legacy CollisionGroups"))?
+                    .parse::<u8>()
+                    .map_err(|_| err("invalid collision group id"))?;
+                let mask = parts
+                    .next()
+                    .ok_or_else(|| err("malformed legacy CollisionGroups"))?
+                    .parse::<i64>()
+                    .map_err(|_| err("invalid collision mask"))?;
+                if parts.next().is_some()
+                    || gid >= 32
+                    || mask < i32::MIN as i64
+                    || mask > u32::MAX as i64
+                {
+                    return Err(err("invalid legacy CollisionGroups"));
+                }
+                rows.push(CollisionGroupRow {
+                    id: gid,
+                    mask: mask as u32,
+                    name: name.into(),
+                });
+            }
+        }
+    } else {
+        let bytes = if let Some(data) = raw.as_str() {
+            if data.len() > 4096 {
+                return Err(err("collision group data exceeds limit"));
+            }
+            data.as_bytes().to_vec()
+        } else {
+            let hex = raw
+                .get("$bytes_hex")
+                .and_then(Json::as_str)
+                .ok_or_else(|| err("CollisionGroupData requires bytes"))?;
+            if hex.len() % 2 != 0 || hex.len() > 8192 {
+                return Err(err("invalid CollisionGroupData bytes"));
+            }
+            hex.as_bytes()
+                .chunks_exact(2)
+                .map(|c| {
+                    u8::from_str_radix(std::str::from_utf8(c).unwrap_or(""), 16)
+                        .map_err(|_| err("invalid CollisionGroupData hex"))
+                })
+                .collect::<mlua::Result<Vec<_>>>()?
+        };
+        if bytes.is_empty() {
+            rows.push(CollisionGroupRow {
+                id: 0,
+                mask: u32::MAX,
+                name: "Default".into(),
+            });
+        } else {
+            let mut p = 0usize;
+            if next_group_byte(&bytes, &mut p)? != 1 {
+                return Err(err("unsupported CollisionGroupData version"));
+            }
+            let count = next_group_byte(&bytes, &mut p)? as usize;
+            if count == 0 || count > 32 {
+                return Err(err("invalid collision group count"));
+            }
+            for _ in 0..count {
+                let gid = next_group_byte(&bytes, &mut p)?;
+                if next_group_byte(&bytes, &mut p)? != 4 {
+                    return Err(err("unsupported collision mask width"));
+                }
+                let mut mask = 0u32;
+                for shift in (0..32).step_by(8) {
+                    mask |= (next_group_byte(&bytes, &mut p)? as u32) << shift;
+                }
+                let len = next_group_byte(&bytes, &mut p)? as usize;
+                let end = p + len;
+                if end > bytes.len() {
+                    return Err(err("truncated collision group name"));
+                }
+                let name = std::str::from_utf8(&bytes[p..end])
+                    .map_err(|_| err("collision group name must be UTF-8"))?
+                    .to_owned();
+                p = end;
+                rows.push(CollisionGroupRow { id: gid, mask, name });
+            }
+            if p != bytes.len() {
+                return Err(err("trailing CollisionGroupData bytes"));
+            }
+        }
+    }
+    let mut ids = 0u32;
+    let mut names = HashSet::new();
+    for r in &rows {
+        if r.id >= 32
+            || ids & (1 << r.id) != 0
+            || !names.insert(r.name.clone())
+            || (r.id == 0) != (r.name == "Default")
+        {
+            return Err(err("duplicate or out-of-range collision group ID/name"));
+        }
+        ids |= 1 << r.id;
+    }
+    if ids & 1 == 0 {
+        return Err(err("collision group data lacks Default"));
+    }
+    Ok((rows, true))
+}
+
+pub(crate) fn can_collide_with(
+    lua: &Lua,
+    ctx: &WorldRef,
+    id: &str,
+    args: MultiValue,
+) -> mlua::Result<MultiValue> {
+    let v = args
+        .into_iter()
+        .next()
+        .ok_or_else(|| err("CanCollideWith requires another BasePart"))?;
+    let Some(other) = world::instance_id(&v).filter(|_| world::instance_belongs_to(&v, ctx)) else {
+        return Err(err("CanCollideWith requires two live BaseParts"));
+    };
+    if !world::is_a(ctx, id, "BasePart")
+        || !world::is_a(ctx, &other, "BasePart")
+        || !ctx.borrow().nodes.is_live(id)
+        || !ctx.borrow().nodes.is_live(&other)
+    {
+        return Err(err("CanCollideWith requires two live BaseParts"));
+    }
+    let can_collide = |part_id: &str| -> mlua::Result<bool> {
+        let w = ctx.borrow();
+        match property_in_world(&w, part_id, "CanCollide") {
+            Ok(Json::Bool(b)) => Ok(b),
+            Ok(_) => Err(err("part CanCollide is unavailable")),
+            Err(_) => Ok(true),
+        }
+    };
+    if !can_collide(id)? || !can_collide(&other)? {
+        return Ok(MultiValue::from_vec(vec![Value::Boolean(false)]));
+    }
+    let blocked_by_ncc = {
+        let w = ctx.borrow();
+        let mut blocked = false;
+        for cid in w.nodes.matching_class_ids(|c| {
+            c == "NoCollisionConstraint"
+                || world::class_chain(c)
+                    .iter()
+                    .any(|b| b == "NoCollisionConstraint")
+        }) {
+            if !w.nodes.is_live(cid) || w.nodes.live_parent(cid).is_none() {
+                continue;
+            }
+            let enabled = property_in_world(&w, cid, "Enabled")
+                .ok()
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            if !enabled {
+                continue;
+            }
+            let p0 = property_in_world(&w, cid, "Part0")
+                .ok()
+                .and_then(|v| v.get("$ref").and_then(Json::as_str).map(str::to_owned));
+            let p1 = property_in_world(&w, cid, "Part1")
+                .ok()
+                .and_then(|v| v.get("$ref").and_then(Json::as_str).map(str::to_owned));
+            if (p0.as_deref() == Some(id) && p1.as_deref() == Some(other.as_str()))
+                || (p0.as_deref() == Some(other.as_str()) && p1.as_deref() == Some(id))
+            {
+                blocked = true;
+                break;
+            }
+        }
+        blocked
+    };
+    if blocked_by_ncc {
+        return Ok(MultiValue::from_vec(vec![Value::Boolean(false)]));
+    }
+    let group_of = |part_id: &str| {
+        let w = ctx.borrow();
+        world::get_property_from_world(&w, part_id, "CollisionGroup")
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Default".into())
+    };
+    let g1 = group_of(id);
+    let g2 = group_of(&other);
+    let (rows, complete) = {
+        let w = ctx.borrow();
+        parse_collision_groups(&w, id)?
+    };
+    if !complete {
+        let ps_id = {
+            let w = ctx.borrow();
+            w.services
+                .get("PhysicsService")
+                .filter(|pid| w.nodes.is_live(pid))
+                .cloned()
+        };
+        if let Some(ps_id) = ps_id {
+            let method = ctx
+                .borrow()
+                .methods
+                .get(&("PhysicsService", "CollisionGroupsAreCollidable"))
+                .cloned();
+            if let Some(method) = method {
+                let mut call_args = MultiValue::new();
+                call_args.push_back(Value::String(lua.create_string(&g1)?));
+                call_args.push_back(Value::String(lua.create_string(&g2)?));
+                if let Ok(res) = method(lua, ctx, &ps_id, call_args) {
+                    if let Some(Value::Boolean(collidable)) = res.front() {
+                        return Ok(MultiValue::from_vec(vec![Value::Boolean(*collidable)]));
+                    }
+                }
+            }
+        }
+        if g1 != "Default" || g2 != "Default" {
+            return Err(err("collision group matrix is unavailable"));
+        }
+        return Ok(MultiValue::from_vec(vec![Value::Boolean(true)]));
+    }
+    let default_row = rows.iter().find(|r| r.id == 0).unwrap();
+    let r1 = rows.iter().find(|r| r.name == g1).unwrap_or(default_row);
+    let r2 = rows.iter().find(|r| r.name == g2).unwrap_or(default_row);
+    let collidable = (r1.mask & (1u32 << r2.id) != 0) && (r2.mask & (1u32 << r1.id) != 0);
+    Ok(MultiValue::from_vec(vec![Value::Boolean(collidable)]))
+}
+
 pub(crate) fn install(ctx: &WorldRef) {
+    for class in [
+        "BasePart",
+        "Part",
+        "MeshPart",
+        "WedgePart",
+        "CornerWedgePart",
+        "TrussPart",
+        "UnionOperation",
+        "Seat",
+        "VehicleSeat",
+        "SpawnLocation",
+        "FlagStand",
+        "Platform",
+        "SkateboardPlatform",
+    ] {
+        world::register_method(ctx, class, "CanCollideWith", can_collide_with);
+    }
+    world::register_method(ctx, "BasePart", "BreakJoints", break_joints);
+    world::register_method(ctx, "Model", "BreakJoints", break_joints);
+    if ctx
+        .borrow()
+        .methods
+        .contains_key(&("BasePart", "GetConnectedParts"))
+    {
+        return;
+    }
     world::register_keyed_setter(ctx, "Parent", |_, ctx, _, _, _| {
         invalidate_cache(ctx);
         Ok(false)
     });
     for key in ["Mode", "RelativeTo"] {
         world::register_keyed_setter(ctx, key, |lua, ctx, id, key, value| {
-            let class = ctx
-                .borrow()
-                .nodes
-                .get(id)
-                .map(|n| n.class_name.clone())
-                .unwrap_or_default();
-            let kind = match (class.as_str(), key) {
-                ("VectorForce" | "Torque" | "LinearVelocity" | "AngularVelocity", "RelativeTo") => {
-                    "ActuatorRelativeTo"
+            let kind = {
+                let w = ctx.borrow();
+                let class = w.nodes.class_name(id).unwrap_or("");
+                match (class, key) {
+                    (
+                        "VectorForce" | "Torque" | "LinearVelocity" | "AngularVelocity",
+                        "RelativeTo",
+                    ) => "ActuatorRelativeTo",
+                    ("AlignPosition", "Mode") => "PositionAlignmentMode",
+                    ("AlignOrientation", "Mode") => "OrientationAlignmentMode",
+                    _ => return Ok(false),
                 }
-                ("AlignPosition", "Mode") => "PositionAlignmentMode",
-                ("AlignOrientation", "Mode") => "OrientationAlignmentMode",
-                _ => return Ok(false),
             };
             let Value::UserData(item) = &value else {
                 return Err(err(format!("{key} requires Enum.{kind}")));
@@ -683,15 +1077,30 @@ pub(crate) fn install(ctx: &WorldRef) {
             .filter_map(|v| world::instance_id(&v).map(|j| (v, j)))
         {
             let _ = part;
-            if let Some(other) = ctx
-                .borrow()
-                .nodes
-                .get(&joint)
-                .and_then(|n| n.properties.get("Part1").or_else(|| n.properties.get("Part0")))
-                .and_then(|v| v.get("$ref"))
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned)
-            {
+            let other = {
+                let w = ctx.borrow();
+                if w.nodes.class_name(&joint) == Some("NoCollisionConstraint") {
+                    None
+                } else if let Some(n) = w.nodes.peek(&joint) {
+                    n.properties
+                        .get("Part1")
+                        .or_else(|| n.properties.get("Part0"))
+                        .and_then(|v| v.get("$ref"))
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                } else {
+                    w.nodes
+                        .projected(&joint)
+                        .and_then(|p| {
+                            p.property("Part1")
+                                .ok()
+                                .flatten()
+                                .or_else(|| p.property("Part0").ok().flatten())
+                        })
+                        .and_then(|v| v.get("$ref").and_then(serde_json::Value::as_str).map(str::to_owned))
+                }
+            };
+            if let Some(other) = other {
                 if other != id && seen.insert(other.clone()) {
                     index += 1;
                     table.set(index, world::instance(lua, ctx, &other)?)?;
@@ -933,5 +1342,281 @@ mod graph_cache_tests {
         let after = Graph::build(&actor, Scope::Rigid).unwrap();
         assert!(!Rc::ptr_eq(&before, &after));
         assert_eq!(after.edges[0].b.as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn projected_graph_build_and_ancestry_queries_keep_stubs_unmaterialized() {
+        use crate::{
+            engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView,
+        };
+        use rove_client_core::{schema::Schema, world::WorldStore};
+
+        let snapshot = json!({
+            "version": 1,
+            "sequence": 1,
+            "services": { "Workspace": "ws", "JointsService": "js" },
+            "nodes": [
+                { "id": "game", "class_name": "DataModel", "name": "game" },
+                { "id": "ws", "class_name": "Workspace", "name": "Workspace", "parent": "game" },
+                { "id": "js", "class_name": "JointsService", "name": "JointsService", "parent": "game" },
+                { "id": "model", "class_name": "Model", "name": "Rig", "parent": "ws" },
+                { "id": "folder", "class_name": "Folder", "name": "Joints", "parent": "model" },
+                { "id": "a", "class_name": "Part", "name": "A", "parent": "model", "properties": { "Anchored": false } },
+                { "id": "b", "class_name": "Part", "name": "B", "parent": "model", "properties": { "Anchored": false } },
+                { "id": "c", "class_name": "Part", "name": "C", "parent": "model", "properties": { "Anchored": false } },
+                { "id": "att_folder", "class_name": "Folder", "name": "Atts", "parent": "a" },
+                { "id": "att0", "class_name": "Attachment", "name": "Att0", "parent": "att_folder" },
+                { "id": "att1", "class_name": "Attachment", "name": "Att1", "parent": "b" },
+                { "id": "weld", "class_name": "WeldConstraint", "name": "Weld", "parent": "folder",
+                  "properties": { "Part0": { "$ref": "a" }, "Part1": { "$ref": "b" }, "Enabled": true } },
+                { "id": "svc_weld", "class_name": "Weld", "name": "SvcWeld", "parent": "js",
+                  "properties": { "Part0": { "$ref": "b" }, "Part1": { "$ref": "c" }, "Enabled": true } },
+                { "id": "spring", "class_name": "SpringConstraint", "name": "Spring", "parent": "folder",
+                  "properties": { "Attachment0": { "$ref": "att0" }, "Attachment1": { "$ref": "att1" }, "Enabled": true } },
+                { "id": "force", "class_name": "VectorForce", "name": "Force", "parent": "folder",
+                  "properties": {
+                      "Attachment0": { "$ref": "att0" },
+                      "Enabled": true,
+                      "RelativeTo": { "$enum": { "type": "ActuatorRelativeTo", "value": 2 } }
+                  } }
+            ]
+        });
+        let store = WorldStore::from_snapshot(&snapshot).unwrap();
+        let schema = Schema {
+            version: 3,
+            flags: 0,
+            enums: vec![],
+            classes: vec![],
+            properties: vec![],
+            events: vec![],
+            strings: vec![],
+            names: vec![],
+            lr_types: vec![],
+            parent_property_id: 0,
+            decoded_bytes: 0,
+        };
+        let projection = ProjectionContext::new(&schema, HashMap::new()).unwrap();
+        let view = SharedWorldView::projected(store.view(), projection);
+        let ctx = Rc::new(RefCell::new(
+            World::from_snapshot(
+                &json!({ "version": 1, "sequence": 1, "services": { "Workspace": "ws", "JointsService": "js" }, "nodes": [] }),
+                Some(&view),
+            )
+            .unwrap(),
+        ));
+        let baseline = ctx.borrow().nodes.materialized_count();
+        assert!(baseline <= 1);
+        assert!(is_joint(&ctx, "weld"));
+        assert!(is_joint(&ctx, "spring"));
+        assert!(!is_joint(&ctx, "a"));
+        assert_eq!(container(&ctx, "weld", false).unwrap(), Some("ws".into()));
+        assert_eq!(
+            container(&ctx, "svc_weld", true).unwrap(),
+            Some("@JointsService".into())
+        );
+
+        let graph = Graph::build(&ctx, Scope::All).unwrap();
+        assert!(graph.active("weld").unwrap());
+        assert!(graph.active("svc_weld").unwrap());
+        assert!(graph.active("spring").unwrap());
+        assert!(graph.active("force").unwrap());
+        assert_eq!(graph.connected("a", true).unwrap(), vec!["b", "c"]);
+        assert_eq!(ctx.borrow().nodes.materialized_count(), baseline);
+        for id in [
+            "ws",
+            "js",
+            "model",
+            "folder",
+            "a",
+            "b",
+            "c",
+            "att_folder",
+            "att0",
+            "att1",
+            "weld",
+            "svc_weld",
+            "spring",
+            "force",
+        ] {
+            assert!(
+                ctx.borrow().nodes.peek(id).is_none(),
+                "{id} should remain an unmaterialized ProjectedNode stub"
+            );
+        }
+
+        // Preserve exact error strings for missing/invalid endpoints and ancestry.
+        let bad = World::from_snapshot(
+            &json!({
+                "version": 1,
+                "sequence": 1,
+                "nodes": [
+                    { "id": "ws", "class_name": "Workspace" },
+                    { "id": "f", "class_name": "Folder", "parent": "ws" },
+                    { "id": "p", "class_name": "Part", "parent": "missing_parent", "properties": { "Anchored": false } },
+                    { "id": "att", "class_name": "Attachment", "parent": "missing_att_parent" },
+                    { "id": "j_missing", "class_name": "WeldConstraint", "parent": "ws",
+                      "properties": { "Part0": { "$ref": "no_such" }, "Part1": { "$ref": "p" }, "Enabled": true } },
+                    { "id": "j_class", "class_name": "WeldConstraint", "parent": "ws",
+                      "properties": { "Part0": { "$ref": "f" }, "Part1": { "$ref": "p" }, "Enabled": true } },
+                    { "id": "j_anc", "class_name": "WeldConstraint", "parent": "missing_joint_parent",
+                      "properties": { "Part0": { "$ref": "p" }, "Part1": { "$ref": "p" }, "Enabled": true } },
+                    { "id": "c_att", "class_name": "SpringConstraint", "parent": "ws",
+                      "properties": { "Attachment0": { "$ref": "att" }, "Attachment1": { "$ref": "att" }, "Enabled": true } }
+                ]
+            }),
+            None,
+        )
+        .unwrap();
+        let bad_graph = Graph::build_in_world(&bad, Scope::All).unwrap();
+        assert!(bad_graph
+            .active("j_missing")
+            .unwrap_err()
+            .to_string()
+            .contains("joint endpoint is unresolved"));
+        assert!(bad_graph
+            .active("j_class")
+            .unwrap_err()
+            .to_string()
+            .contains("joint endpoint has incorrect class"));
+        assert!(bad_graph
+            .active("j_anc")
+            .unwrap_err()
+            .to_string()
+            .contains("joint ancestry is unresolved"));
+        assert!(bad_graph
+            .active("c_att")
+            .unwrap_err()
+            .to_string()
+            .contains("attachment endpoint ancestor is unresolved"));
+    }
+
+    #[test]
+    fn get_joints_break_joints_and_can_collide_with_honor_constraints_and_keep_stubs_lazy() {
+        use crate::{
+            engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView,
+        };
+        use rove_client_core::{schema::Schema, world::WorldStore};
+
+        let mut nodes = vec![
+            json!({ "id": "game", "class_name": "DataModel", "name": "game" }),
+            json!({ "id": "ws", "class_name": "Workspace", "name": "Workspace", "parent": "game",
+                    "properties": { "CollisionGroups": "Default^0^1\\Ghost^1^2" } }),
+            json!({ "id": "rig", "class_name": "Model", "name": "Rig", "parent": "ws" }),
+            json!({ "id": "a", "class_name": "Part", "name": "A", "parent": "rig",
+                    "properties": { "Anchored": false, "CanCollide": true } }),
+            json!({ "id": "b", "class_name": "Part", "name": "B", "parent": "rig",
+                    "properties": { "Anchored": false, "CanCollide": true } }),
+            json!({ "id": "c", "class_name": "Part", "name": "C", "parent": "ws",
+                    "properties": { "Anchored": false, "CanCollide": true, "CollisionGroup": "Ghost" } }),
+            json!({ "id": "ncc", "class_name": "NoCollisionConstraint", "name": "NCC", "parent": "rig",
+                    "properties": { "Part0": { "$ref": "a" }, "Part1": { "$ref": "b" }, "Enabled": true } }),
+        ];
+        for i in 0..200 {
+            nodes.push(json!({
+                "id": format!("bg_{i}"),
+                "class_name": "Part",
+                "name": "Background",
+                "parent": "ws",
+                "properties": { "Anchored": true, "CanCollide": true }
+            }));
+        }
+        let store = WorldStore::from_snapshot(&json!({
+            "version": 1,
+            "sequence": 1,
+            "services": { "Workspace": "ws" },
+            "nodes": nodes,
+        }))
+        .unwrap();
+        let schema = Schema {
+            version: 3,
+            flags: 0,
+            enums: vec![],
+            classes: vec![],
+            properties: vec![],
+            events: vec![],
+            strings: vec![],
+            names: vec![],
+            lr_types: vec![],
+            parent_property_id: 0,
+            decoded_bytes: 0,
+        };
+        let projection = ProjectionContext::new(&schema, HashMap::new()).unwrap();
+        let view = SharedWorldView::projected(store.view(), projection);
+        let ctx = Rc::new(RefCell::new(
+            World::from_snapshot(
+                &json!({ "version": 1, "sequence": 1, "services": { "Workspace": "ws" }, "nodes": [] }),
+                Some(&view),
+            )
+            .unwrap(),
+        ));
+        let lua = Lua::new();
+        crate::rust_host::install_bindings(&lua, &ctx).unwrap();
+
+        lua.load(
+            r#"
+            local a = workspace.Rig.A
+            local b = workspace.Rig.B
+            local c = workspace.C
+            local ncc = workspace.Rig.NCC
+
+            -- GetJoints includes NoCollisionConstraint without treating it as a rigid edge or touching part
+            local aj = a:GetJoints()
+            assert(#aj == 1 and aj[1] == ncc)
+            assert(#a:GetConnectedParts() == 0)
+            assert(#a:GetTouchingParts() == 0)
+
+            -- CanCollideWith honors NoCollisionConstraint and CollisionGroups
+            assert(a:CanCollideWith(b) == false)
+            assert(b:CanCollideWith(a) == false)
+            assert(a:CanCollideWith(c) == false) -- Default vs Ghost
+            assert(c:CanCollideWith(c) == true)  -- Ghost vs Ghost (mask bit 1 = 2)
+
+            ncc.Enabled = false
+            assert(#a:GetJoints() == 0)
+            assert(a:CanCollideWith(b) == true)
+            ncc.Enabled = true
+            assert(a:CanCollideWith(b) == false)
+
+            -- Add Weld, WeldConstraint, Motor6D, and SpringConstraint, then test BasePart:BreakJoints & Model:BreakJoints
+            local d = Instance.new("Part", workspace.Rig)
+            local w1 = Instance.new("Weld", a)
+            w1.Part0 = a; w1.Part1 = b
+            local wc = Instance.new("WeldConstraint", workspace.Rig)
+            wc.Part0 = b; wc.Part1 = d
+            local att0 = Instance.new("Attachment", a)
+            local att1 = Instance.new("Attachment", b)
+            local spring = Instance.new("SpringConstraint", workspace.Rig)
+            spring.Attachment0 = att0; spring.Attachment1 = att1
+
+            assert(#a:GetJoints() == 3)
+            assert(#a:GetConnectedParts(true) == 2)
+
+            a:BreakJoints()
+            assert(w1.Parent == nil)
+            assert(wc.Parent == workspace.Rig) -- incident to b & d, not a
+            assert(ncc.Parent == workspace.Rig and spring.Parent == workspace.Rig)
+            assert(#a:GetConnectedParts(true) == 0)
+            assert(#b:GetConnectedParts(true) == 1)
+
+            workspace.Rig:BreakJoints()
+            assert(wc.Parent == nil)
+            assert(#b:GetConnectedParts(true) == 0)
+            assert(ncc.Parent == workspace.Rig and spring.Parent == workspace.Rig)
+
+            local dead = Instance.new("Part")
+            dead:Destroy()
+            assert(not pcall(function() a:CanCollideWith(dead) end))
+            assert(not pcall(function() dead:CanCollideWith(a) end))
+            "#,
+        )
+        .exec()
+        .unwrap();
+
+        for i in 0..200 {
+            assert!(
+                ctx.borrow().nodes.peek(&format!("bg_{i}")).is_none(),
+                "bg_{i} should remain unmaterialized"
+            );
+        }
     }
 }

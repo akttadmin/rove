@@ -1,0 +1,12 @@
+[package]
+name = "defaults-gen"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+rbx_reflection_database = "=3.0.1"
+rbx_reflection = "=7.0.0"
+rbx_types = "=3.1.0"
+serde_json = "1"
+
+[workspace]

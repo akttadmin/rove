@@ -299,6 +299,9 @@ impl UserData for Font {
         });
     }
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
+        m.add_meta_method(MetaMethod::Index, |_, _, _: Value| -> Result<Value> {
+            Err(err("unknown Font member"))
+        });
         m.add_meta_method(MetaMethod::Eq, |_, a, b: AnyUserData| {
             Ok(b.borrow::<Self>().map(|b| a == &*b).unwrap_or(false))
         });
@@ -807,81 +810,188 @@ fn enc_content(u: &AnyUserData) -> Result<Option<Json>> {
     Ok(Some(json!({"$content":b})))
 }
 
-#[derive(Clone, Debug)]
-struct Catalog(Json);
-const CAT_FIELDS: &[(&str, &str)] = &[
-    ("SearchKeyword", "str"),
-    ("MinPrice", "num"),
-    ("MaxPrice", "num"),
-    ("SortType", "CatalogSortType"),
-    ("SortAggregation", "CatalogSortAggregation"),
-    ("CategoryFilter", "CatalogCategoryFilter"),
-    ("SalesTypeFilter", "SalesTypeFilter"),
-    ("BundleTypes", "BundleType[]"),
-    ("AssetTypes", "AvatarAssetType[]"),
-    ("IncludeOffSale", "bool"),
-    ("CreatorName", "str"),
-    ("CreatorType", "CreatorTypeFilter"),
-    ("CreatorId", "num"),
-    ("Limit", "num"),
+#[derive(Clone, Debug, PartialEq)]
+struct Catalog {
+    search_keyword: Vec<u8>,
+    min_price: f64,
+    max_price: f64,
+    sort_type: i32,
+    sort_aggregation: i32,
+    category_filter: i32,
+    sales_type_filter: i32,
+    bundle_types: Vec<i32>,
+    asset_types: Vec<i32>,
+    include_off_sale: bool,
+    creator_name: Vec<u8>,
+    creator_type: i32,
+    creator_id: f64,
+    limit: i32,
+}
+impl Default for Catalog {
+    fn default() -> Self {
+        Self {
+            search_keyword: Vec::new(),
+            min_price: 0.0,
+            max_price: i32::MAX as f64,
+            sort_type: 1,
+            sort_aggregation: 6,
+            category_filter: 1,
+            sales_type_filter: 1,
+            bundle_types: Vec::new(),
+            asset_types: Vec::new(),
+            include_off_sale: false,
+            creator_name: Vec::new(),
+            creator_type: 2,
+            creator_id: 0.0,
+            limit: 30,
+        }
+    }
+}
+const CAT_FIELDS: &[&str] = &[
+    "SearchKeyword",
+    "MinPrice",
+    "MaxPrice",
+    "SortType",
+    "SortAggregation",
+    "CategoryFilter",
+    "SalesTypeFilter",
+    "BundleTypes",
+    "AssetTypes",
+    "IncludeOffSale",
+    "CreatorName",
+    "CreatorType",
+    "CreatorId",
+    "Limit",
 ];
-fn catalog_default() -> Json {
-    json!({"SearchKeyword":{"hex":""},"MinPrice":0,"MaxPrice":2147483647,"SortType":1,"SortAggregation":6,"CategoryFilter":1,"SalesTypeFilter":1,"BundleTypes":[],"AssetTypes":[],"IncludeOffSale":false,"CreatorName":{"hex":""},"CreatorType":2,"CreatorId":0,"Limit":30})
+fn enum_list_table(lua: &Lua, ty: &str, items: &[i32]) -> Result<mlua::Table> {
+    let t = lua.create_table_with_capacity(items.len(), 0)?;
+    for (i, &n) in items.iter().enumerate() {
+        t.raw_set(i + 1, enum_value(lua, ty, n)?)?;
+    }
+    t.set_readonly(true);
+    Ok(t)
+}
+fn parse_dense_index(k: Value, max_len: usize, err_msg: &str) -> Result<usize> {
+    match k {
+        Value::Integer(i) if i >= 1 && (i as usize) <= max_len => Ok(i as usize),
+        Value::Number(n)
+            if n.is_finite() && n.fract() == 0.0 && n >= 1.0 && n <= max_len as f64 =>
+        {
+            Ok(n as usize)
+        }
+        _ => Err(err(err_msg)),
+    }
+}
+fn parse_enum_array(lua: &Lua, value: Value, ty: &str) -> Result<Vec<i32>> {
+    let Value::Table(t) = value else {
+        return Err(err("enum array expected"));
+    };
+    let mut pairs = Vec::new();
+    for pair in t.pairs::<Value, Value>() {
+        let (k, x) = pair?;
+        let idx = parse_dense_index(k, 4096, "dense enum array expected")?;
+        if pairs.len() >= 4096 {
+            return Err(err("dense enum array expected"));
+        }
+        pairs.push((idx, read_enum(lua, x, ty)?));
+    }
+    pairs.sort_unstable_by_key(|x| x.0);
+    if pairs.iter().enumerate().any(|(i, x)| x.0 != i + 1) {
+        return Err(err("dense enum array expected"));
+    }
+    Ok(pairs.into_iter().map(|x| x.1).collect())
+}
+fn finite_lua_number(value: Value, what: &str) -> Result<f64> {
+    let n = match value {
+        Value::Number(n) => n,
+        Value::Integer(n) => n as f64,
+        _ => return Err(err(format!("{what} expects a number"))),
+    };
+    if !n.is_finite() {
+        return Err(err(format!("{what} must be finite")));
+    }
+    Ok(n)
+}
+fn catalog_num_json(n: f64) -> Json {
+    if n.fract() == 0.0 && n >= i64::MIN as f64 && n < 9_223_372_036_854_775_808.0 {
+        json!(n as i64)
+    } else {
+        json!(n)
+    }
 }
 impl UserData for Catalog {
     fn add_fields<F: UserDataFields<Self>>(f: &mut F) {
         f.add_meta_field("__type", "CatalogSearchParams");
-        for &(name, kind) in CAT_FIELDS {
-            match kind {
-                "str" => f.add_field_method_get(name, move |lua, v| {
-                    let h = v.0[name].get("hex").and_then(Json::as_str).unwrap_or("");
-                    let bytes =
-                        decode_hex(h).map_err(|e| mlua::Error::RuntimeError(e.to_string()))?;
-                    Ok(Value::String(lua.create_string(bytes)?))
-                }),
-                "bool" => f.add_field_method_get(name, move |_, v| {
-                    Ok(v.0[name].as_bool().unwrap_or(false))
-                }),
-                k if k.ends_with("[]") => f.add_field_method_get(name, move |lua, v| {
-                    let ty = &k[..k.len() - 2];
-                    let a = v.0[name]
-                        .as_array()
-                        .ok_or_else(|| err("invalid enum list"))?;
-                    let t = lua.create_table()?;
-                    for (i, n) in a.iter().enumerate() {
-                        t.set(
-                            i + 1,
-                            enum_value(
-                                lua,
-                                ty,
-                                n.as_i64().ok_or_else(|| err("enum integer expected"))? as i32,
-                            )?,
-                        )?
-                    }
-                    t.set_readonly(true);
-                    Ok(t)
-                }),
-                k if k != "num" => f.add_field_method_get(name, move |lua, v| {
-                    enum_value(lua, k, v.0[name].as_i64().unwrap_or(0) as i32)
-                }),
-                _ => {
-                    f.add_field_method_get(name, move |_, v| Ok(v.0[name].as_f64().unwrap_or(0.0)))
-                }
-            }
-        }
+        f.add_field_method_get("SearchKeyword", |lua, v| {
+            Ok(Value::String(lua.create_string(&v.search_keyword)?))
+        });
+        f.add_field_method_get("MinPrice", |_, v| Ok(v.min_price));
+        f.add_field_method_get("MaxPrice", |_, v| Ok(v.max_price));
+        f.add_field_method_get("SortType", |lua, v| {
+            enum_value(lua, "CatalogSortType", v.sort_type)
+        });
+        f.add_field_method_get("SortAggregation", |lua, v| {
+            enum_value(lua, "CatalogSortAggregation", v.sort_aggregation)
+        });
+        f.add_field_method_get("CategoryFilter", |lua, v| {
+            enum_value(lua, "CatalogCategoryFilter", v.category_filter)
+        });
+        f.add_field_method_get("SalesTypeFilter", |lua, v| {
+            enum_value(lua, "SalesTypeFilter", v.sales_type_filter)
+        });
+        f.add_field_method_get("BundleTypes", |lua, v| {
+            enum_list_table(lua, "BundleType", &v.bundle_types)
+        });
+        f.add_field_method_get("AssetTypes", |lua, v| {
+            enum_list_table(lua, "AvatarAssetType", &v.asset_types)
+        });
+        f.add_field_method_get("IncludeOffSale", |_, v| Ok(v.include_off_sale));
+        f.add_field_method_get("CreatorName", |lua, v| {
+            Ok(Value::String(lua.create_string(&v.creator_name)?))
+        });
+        f.add_field_method_get("CreatorType", |lua, v| {
+            enum_value(lua, "CreatorTypeFilter", v.creator_type)
+        });
+        f.add_field_method_get("CreatorId", |_, v| Ok(v.creator_id));
+        f.add_field_method_get("Limit", |_, v| Ok(v.limit));
     }
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
+        m.add_meta_method(MetaMethod::Index, |_, _, _: Value| -> Result<Value> {
+            Err(err("unknown CatalogSearchParams member"))
+        });
+        m.add_meta_method(MetaMethod::Eq, |_, a, b: AnyUserData| {
+            Ok(b.borrow::<Self>().map(|b| a == &*b).unwrap_or(false))
+        });
+        m.add_meta_method(MetaMethod::ToString, |_, v, ()| {
+            Ok(format!(
+                "CatalogSearchParams{{SearchKeyword={}, MinPrice={}, MaxPrice={}, SortType={}, SortAggregation={}, CategoryFilter={}, SalesTypeFilter={}, BundleTypes={:?}, AssetTypes={:?}, IncludeOffSale={}, CreatorName={}, CreatorType={}, CreatorId={}, Limit={}}}",
+                String::from_utf8_lossy(&v.search_keyword),
+                v.min_price,
+                v.max_price,
+                v.sort_type,
+                v.sort_aggregation,
+                v.category_filter,
+                v.sales_type_filter,
+                v.bundle_types,
+                v.asset_types,
+                v.include_off_sale,
+                String::from_utf8_lossy(&v.creator_name),
+                v.creator_type,
+                v.creator_id,
+                v.limit,
+            ))
+        });
         m.add_meta_method_mut(
             MetaMethod::NewIndex,
-            |lua, v, (key, value): (String, Value)| {
-                let kind = CAT_FIELDS
-                    .iter()
-                    .find(|x| x.0 == key)
-                    .map(|x| x.1)
-                    .ok_or_else(|| err("unknown CatalogSearchParams member"))?;
-                let mut data = v.0.clone();
-                match kind {
-                    "str" => {
+            |lua, v, (key, value): (Value, Value)| {
+                let Value::String(key_str) = key else {
+                    return Err(err("unknown CatalogSearchParams member"));
+                };
+                let key = key_str
+                    .to_str()
+                    .map_err(|_| err("unknown CatalogSearchParams member"))?;
+                match &*key {
+                    "SearchKeyword" => {
                         let Value::String(text) = value else {
                             return Err(err("string expected"));
                         };
@@ -889,125 +999,146 @@ impl UserData for Catalog {
                         if b.len() > 1024 * 1024 {
                             return Err(err("catalog string exceeds host limit"));
                         }
-                        data[&key] = json!({"hex":hex(&b)})
+                        v.search_keyword = b.to_vec();
                     }
-                    "bool" => {
-                        if let Value::Boolean(x) = value {
-                            data[&key] = json!(x)
-                        } else {
+                    "CreatorName" => {
+                        let Value::String(text) = value else {
+                            return Err(err("string expected"));
+                        };
+                        let b = text.as_bytes();
+                        if b.len() > 1024 * 1024 {
+                            return Err(err("catalog string exceeds host limit"));
+                        }
+                        v.creator_name = b.to_vec();
+                    }
+                    "IncludeOffSale" => {
+                        let Value::Boolean(x) = value else {
                             return Err(err("boolean expected"));
-                        }
-                    }
-                    k if k.ends_with("[]") => {
-                        let t = match value {
-                            Value::Table(t) => t,
-                            _ => return Err(err("enum array expected")),
                         };
-                        let ty = &k[..k.len() - 2];
-                        let mut a = Vec::new();
-                        for pair in t.pairs::<i64, Value>() {
-                            let (i, x) = pair?;
-                            if i <= 0 || i as usize > 4096 {
-                                return Err(err("dense enum array expected"));
-                            }
-                            a.push((i, read_enum(&lua, x, ty)?))
-                        }
-                        a.sort_by_key(|x| x.0);
-                        if a.iter().enumerate().any(|(i, x)| x.0 as usize != i + 1) {
-                            return Err(err("dense enum array expected"));
-                        }
-                        data[&key] = json!(a.into_iter().map(|x| x.1).collect::<Vec<_>>())
+                        v.include_off_sale = x;
                     }
-                    k if k != "num" => data[&key] = json!(read_enum(&lua, value, k)?),
-                    _ => {
-                        let n = match value {
-                            Value::Number(n) => n,
-                            Value::Integer(n) => n as f64,
-                            _ => return Err(err("number expected")),
-                        };
-                        if !n.is_finite() {
-                            return Err(err("finite number expected"));
-                        }
-                        if key == "Limit" && ![10., 28., 30., 60., 120.].contains(&n) {
+                    "MinPrice" => v.min_price = finite_lua_number(value, "MinPrice")?,
+                    "MaxPrice" => v.max_price = finite_lua_number(value, "MaxPrice")?,
+                    "CreatorId" => v.creator_id = finite_lua_number(value, "CreatorId")?,
+                    "Limit" => {
+                        let n = finite_lua_number(value, "Limit")?;
+                        if ![10., 28., 30., 60., 120.].contains(&n) {
                             return Err(err("Limit must be 10, 28, 30, 60, or 120"));
                         }
-                        data[&key] = json!(n)
+                        v.limit = n as i32;
                     }
+                    "SortType" => v.sort_type = read_enum(lua, value, "CatalogSortType")?,
+                    "SortAggregation" => {
+                        v.sort_aggregation = read_enum(lua, value, "CatalogSortAggregation")?
+                    }
+                    "CategoryFilter" => {
+                        v.category_filter = read_enum(lua, value, "CatalogCategoryFilter")?
+                    }
+                    "SalesTypeFilter" => {
+                        v.sales_type_filter = read_enum(lua, value, "SalesTypeFilter")?
+                    }
+                    "CreatorType" => {
+                        v.creator_type = read_enum(lua, value, "CreatorTypeFilter")?
+                    }
+                    "BundleTypes" => v.bundle_types = parse_enum_array(lua, value, "BundleType")?,
+                    "AssetTypes" => {
+                        v.asset_types = parse_enum_array(lua, value, "AvatarAssetType")?
+                    }
+                    _ => return Err(err("unknown CatalogSearchParams member")),
                 }
-                *v = Self(data);
                 Ok(())
             },
         );
     }
+}
+fn dec_catalog_str(item: &Json) -> Result<Vec<u8>> {
+    let Some(obj) = item.as_object().filter(|m| m.len() == 1) else {
+        return Err(err("invalid catalog string"));
+    };
+    let h = obj
+        .get("hex")
+        .and_then(Json::as_str)
+        .ok_or_else(|| err("invalid catalog string"))?;
+    decode_hex(h)
+}
+fn dec_catalog_num(item: &Json) -> Result<f64> {
+    let n = item.as_f64().ok_or_else(|| err("invalid catalog number"))?;
+    if !n.is_finite() {
+        return Err(err("invalid catalog number"));
+    }
+    Ok(n)
+}
+fn dec_catalog_enum(lua: &Lua, item: &Json, ty: &str) -> Result<i32> {
+    let n = item
+        .as_i64()
+        .filter(|&n| (i32::MIN as i64..=i32::MAX as i64).contains(&n))
+        .ok_or_else(|| err("invalid catalog enum value"))? as i32;
+    let _ = enum_value(lua, ty, n)?;
+    Ok(n)
+}
+fn dec_catalog_enum_list(lua: &Lua, item: &Json, ty: &str) -> Result<Vec<i32>> {
+    let a = item
+        .as_array()
+        .filter(|a| a.len() <= 4096)
+        .ok_or_else(|| err("invalid catalog enum array"))?;
+    a.iter().map(|n| dec_catalog_enum(lua, n, ty)).collect()
 }
 fn dec_catalog(lua: &Lua, j: &Json) -> Result<Value> {
     let b = tag_body(j, "$catalog_search_params")?;
     if b.as_object().map_or(0, |m| m.len()) != CAT_FIELDS.len() {
         return Err(err("invalid CatalogSearchParams fields"));
     }
-    for (k, _) in CAT_FIELDS {
-        if b.get(*k).is_none() {
+    for &k in CAT_FIELDS {
+        if b.get(k).is_none() {
             return Err(err("missing CatalogSearchParams field"));
         }
     }
-    let mut data = b.clone();
-    for key in ["SearchKeyword", "CreatorName"] {
-        let x = b[key]
-            .get("hex")
-            .and_then(Json::as_str)
-            .ok_or_else(|| err("invalid catalog string"))?;
-        let _ = decode_hex(x)?;
+    let limit = dec_catalog_num(&b["Limit"])?;
+    if ![10., 28., 30., 60., 120.].contains(&limit) {
+        return Err(err("invalid catalog number"));
     }
-    for &(key, kind) in CAT_FIELDS {
-        let item = &b[key];
-        match kind {
-            "str" => {
-                let h = item
-                    .get("hex")
-                    .and_then(Json::as_str)
-                    .ok_or_else(|| err("invalid catalog string"))?;
-                let _ = decode_hex(h)?;
-            }
-            "bool" => {
-                if !item.is_boolean() {
-                    return Err(err("invalid catalog boolean"));
-                }
-            }
-            "num" => {
-                let n = item.as_f64().ok_or_else(|| err("invalid catalog number"))?;
-                if !n.is_finite() || (key == "Limit" && ![10., 28., 30., 60., 120.].contains(&n)) {
-                    return Err(err("invalid catalog number"));
-                }
-            }
-            k if k.ends_with("[]") => {
-                let a = item
-                    .as_array()
-                    .filter(|a| a.len() <= 4096)
-                    .ok_or_else(|| err("invalid catalog enum array"))?;
-                for number in a {
-                    let n = number
-                        .as_i64()
-                        .ok_or_else(|| err("invalid catalog enum value"))?
-                        as i32;
-                    let _ = enum_value(lua, &k[..k.len() - 2], n)?;
-                }
-            }
-            enum_type => {
-                let n = item
-                    .as_i64()
-                    .ok_or_else(|| err("invalid catalog enum value"))?
-                    as i32;
-                let _ = enum_value(lua, enum_type, n)?;
-            }
-        }
-    }
-    Ok(Value::UserData(lua.create_userdata(Catalog(data))?))
+    let catalog = Catalog {
+        search_keyword: dec_catalog_str(&b["SearchKeyword"])?,
+        min_price: dec_catalog_num(&b["MinPrice"])?,
+        max_price: dec_catalog_num(&b["MaxPrice"])?,
+        sort_type: dec_catalog_enum(lua, &b["SortType"], "CatalogSortType")?,
+        sort_aggregation: dec_catalog_enum(lua, &b["SortAggregation"], "CatalogSortAggregation")?,
+        category_filter: dec_catalog_enum(lua, &b["CategoryFilter"], "CatalogCategoryFilter")?,
+        sales_type_filter: dec_catalog_enum(lua, &b["SalesTypeFilter"], "SalesTypeFilter")?,
+        bundle_types: dec_catalog_enum_list(lua, &b["BundleTypes"], "BundleType")?,
+        asset_types: dec_catalog_enum_list(lua, &b["AssetTypes"], "AvatarAssetType")?,
+        include_off_sale: b["IncludeOffSale"]
+            .as_bool()
+            .ok_or_else(|| err("invalid catalog boolean"))?,
+        creator_name: dec_catalog_str(&b["CreatorName"])?,
+        creator_type: dec_catalog_enum(lua, &b["CreatorType"], "CreatorTypeFilter")?,
+        creator_id: dec_catalog_num(&b["CreatorId"])?,
+        limit: limit as i32,
+    };
+    Ok(Value::UserData(lua.create_userdata(catalog)?))
 }
 fn enc_catalog(u: &AnyUserData) -> Result<Option<Json>> {
     let Ok(v) = u.borrow::<Catalog>() else {
         return Ok(None);
     };
-    Ok(Some(json!({"$catalog_search_params":v.0})))
+    Ok(Some(json!({
+        "$catalog_search_params": {
+            "SearchKeyword": {"hex": hex(&v.search_keyword)},
+            "MinPrice": catalog_num_json(v.min_price),
+            "MaxPrice": catalog_num_json(v.max_price),
+            "SortType": v.sort_type,
+            "SortAggregation": v.sort_aggregation,
+            "CategoryFilter": v.category_filter,
+            "SalesTypeFilter": v.sales_type_filter,
+            "BundleTypes": v.bundle_types,
+            "AssetTypes": v.asset_types,
+            "IncludeOffSale": v.include_off_sale,
+            "CreatorName": {"hex": hex(&v.creator_name)},
+            "CreatorType": v.creator_type,
+            "CreatorId": catalog_num_json(v.creator_id),
+            "Limit": v.limit,
+        }
+    })))
 }
 
 #[derive(Clone, Debug)]
@@ -1026,9 +1157,26 @@ struct QueryParams {
     max_parts: u32,
     tolerance: f64,
 }
-#[derive(Clone, Debug)]
+impl PartialEq for QueryParams {
+    fn eq(&self, other: &Self) -> bool {
+        Weak::ptr_eq(&self.world, &other.world)
+            && self.filter_type == other.filter_type
+            && self.legacy == other.legacy
+            && self.include == other.include
+            && self.exclude == other.exclude
+            && self.respect == other.respect
+            && self.brute == other.brute
+            && self.group == other.group
+            && self.ignore_water == other.ignore_water
+            && self.margin == other.margin
+            && self.size_gradient == other.size_gradient
+            && self.max_parts == other.max_parts
+            && self.tolerance == other.tolerance
+    }
+}
+#[derive(Clone, Debug, PartialEq)]
 struct RaycastParamsValue(QueryParams);
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct OverlapParamsValue(QueryParams);
 impl std::ops::Deref for RaycastParamsValue {
     type Target = QueryParams;
@@ -1082,12 +1230,12 @@ pub fn query_config(value: &Value) -> Option<QueryConfig> {
     Some(QueryConfig {
         overlap,
         filter_type: p.filter_type,
-        legacy: p.legacy.clone(),
-        include: p.include.clone(),
-        exclude: p.exclude.clone(),
+        legacy: p.legacy,
+        include: p.include,
+        exclude: p.exclude,
         respect: p.respect,
         brute: p.brute,
-        group: p.group.clone(),
+        group: p.group,
         ignore_water: p.ignore_water,
         margin: p.margin,
         size_gradient: p.size_gradient,
@@ -1107,165 +1255,245 @@ pub fn query_params_belongs_to(value: &Value, world: &WorldRef) -> bool {
         })
         .unwrap_or(false)
 }
+fn format_filter_names(world: &Weak<RefCell<World>>, ids: &[String]) -> String {
+    let Some(w) = world.upgrade() else {
+        return String::new();
+    };
+    let w = w.borrow();
+    ids.iter()
+        .filter_map(|id| w.nodes.header_name(id).map(|n| n.into_owned()))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+fn strict_bool(value: Value, name: &str) -> Result<bool> {
+    match value {
+        Value::Boolean(b) => Ok(b),
+        _ => Err(err(format!("{name} requires a boolean"))),
+    }
+}
+fn strict_collision_group(value: Value) -> Result<String> {
+    let Value::String(s) = value else {
+        return Err(err("CollisionGroup requires a string"));
+    };
+    let text = s
+        .to_str()
+        .map_err(|_| err("invalid CollisionGroup name"))?;
+    if text.is_empty() || text.len() > 100 || text.as_bytes().contains(&0) {
+        return Err(err("invalid CollisionGroup name"));
+    }
+    Ok(text.to_owned())
+}
 
-macro_rules! impl_query_userdata {
-    ($wrapper:ident, $type_name:literal) => {
-        impl UserData for $wrapper {
-            fn add_fields<F: UserDataFields<Self>>(f: &mut F) {
-                f.add_meta_field("__type", $type_name);
-                macro_rules! setbool {
-                    ($n:literal,$field:ident) => {
-                        f.add_field_method_get($n, |_, v| Ok(v.$field));
-                        f.add_field_method_set($n, |_, v, x: bool| {
-                            v.$field = x;
-                            Ok(())
-                        });
-                    };
-                }
-                setbool!("RespectCanCollide", respect);
-                setbool!("BruteForceAllSlow", brute);
-                setbool!("IgnoreWater", ignore_water);
-                f.add_field_method_get("CollisionGroup", |_, v| Ok(v.group.clone()));
-                f.add_field_method_set("CollisionGroup", |_, v, s: String| {
-                    if s.is_empty() || s.len() > 100 || s.as_bytes().contains(&0) {
-                        return Err(err("invalid CollisionGroup name"));
-                    }
-                    v.group = s;
-                    Ok(())
-                });
-                f.add_field_method_get("Margin", |_, v| Ok(v.margin));
-                f.add_field_method_set("Margin", |_, v, x: f64| {
-                    if !x.is_finite() || x < 0.0 {
-                        return Err(err("invalid Margin"));
-                    }
-                    v.margin = x;
-                    Ok(())
-                });
-                f.add_field_method_get("SizeGradient", |_, v| Ok(v.size_gradient));
-                f.add_field_method_set("SizeGradient", |_, v, x: f64| {
-                    if !x.is_finite() || x < -1.0 {
-                        return Err(err("invalid SizeGradient"));
-                    }
-                    v.size_gradient = x;
-                    Ok(())
-                });
-                f.add_field_method_get("MaxParts", |_, v| Ok(v.max_parts));
-                f.add_field_method_set("MaxParts", |_, v, x: Value| {
-                    let n = match x {
-                        Value::Integer(n) => n,
-                        Value::Number(n) if n.fract() == 0.0 => n as i64,
-                        _ => return Err(err("MaxParts requires an integer from 0 to 2147483647")),
-                    };
-                    if !(0..=i32::MAX as i64).contains(&n) {
-                        return Err(err("MaxParts requires an integer from 0 to 2147483647"));
-                    }
-                    v.max_parts = n as u32;
-                    Ok(())
-                });
-                f.add_field_method_get("Tolerance", |_, v| Ok(v.tolerance));
-                f.add_field_method_set("Tolerance", |_, v, x: f64| {
-                    if !x.is_finite() {
-                        return Err(err("invalid Tolerance"));
-                    }
-                    v.tolerance = x.clamp(0., 0.05);
-                    Ok(())
-                });
-                f.add_field_method_get("FilterType", |lua, v| {
-                    enum_value(lua, "RaycastFilterType", v.filter_type)
-                });
-                f.add_field_method_set("FilterType", |lua, v, x: Value| {
-                    v.filter_type = read_enum(&lua, x, "RaycastFilterType")?;
-                    Ok(())
-                });
-                f.add_field_method_get("FilterDescendantsInstances", |lua, v| {
-                    let w = v.world.upgrade().ok_or_else(|| err("world released"))?;
-                    id_array(&lua, &w, &v.legacy)
-                });
-                f.add_field_method_set("FilterDescendantsInstances", |_, v, x: Value| {
-                    v.legacy = parse_ids(x, &v.world)?;
-                    Ok(())
-                });
-                f.add_field_method_get("IncludeInstances", |lua, v| {
-                    if let Some(a) = &v.include {
-                        id_array(
-                            &lua,
-                            &v.world.upgrade().ok_or_else(|| err("world released"))?,
-                            a,
-                        )
-                    } else {
-                        Ok(Value::Nil)
-                    }
-                });
-                f.add_field_method_set("IncludeInstances", |_, v, x: Value| {
-                    v.include = if matches!(x, Value::Nil) {
-                        None
-                    } else {
-                        Some(parse_ids(x, &v.world)?)
-                    };
-                    Ok(())
-                });
-                f.add_field_method_get("ExcludeInstances", |lua, v| {
-                    if let Some(a) = &v.exclude {
-                        id_array(
-                            &lua,
-                            &v.world.upgrade().ok_or_else(|| err("world released"))?,
-                            a,
-                        )
-                    } else {
-                        Ok(Value::Nil)
-                    }
-                });
-                f.add_field_method_set("ExcludeInstances", |_, v, x: Value| {
-                    v.exclude = if matches!(x, Value::Nil) {
-                        None
-                    } else {
-                        Some(parse_ids(x, &v.world)?)
-                    };
-                    Ok(())
-                });
+macro_rules! add_common_query_fields {
+    ($f:ident) => {
+        $f.add_field_method_get("RespectCanCollide", |_, v| Ok(v.respect));
+        $f.add_field_method_set("RespectCanCollide", |_, v, x: Value| {
+            v.respect = strict_bool(x, "RespectCanCollide")?;
+            Ok(())
+        });
+        $f.add_field_method_get("BruteForceAllSlow", |_, v| Ok(v.brute));
+        $f.add_field_method_set("BruteForceAllSlow", |_, v, x: Value| {
+            v.brute = strict_bool(x, "BruteForceAllSlow")?;
+            Ok(())
+        });
+        $f.add_field_method_get("CollisionGroup", |_, v| Ok(v.group.clone()));
+        $f.add_field_method_set("CollisionGroup", |_, v, x: Value| {
+            v.group = strict_collision_group(x)?;
+            Ok(())
+        });
+        $f.add_field_method_get("FilterType", |lua, v| {
+            enum_value(lua, "RaycastFilterType", v.filter_type)
+        });
+        $f.add_field_method_set("FilterType", |lua, v, x: Value| {
+            v.filter_type = read_enum(lua, x, "RaycastFilterType")?;
+            Ok(())
+        });
+        $f.add_field_method_get("FilterDescendantsInstances", |lua, v| {
+            let w = v.world.upgrade().ok_or_else(|| err("world released"))?;
+            id_array(lua, &w, &v.legacy)
+        });
+        $f.add_field_method_set("FilterDescendantsInstances", |_, v, x: Value| {
+            v.legacy = parse_ids(x, &v.world)?;
+            Ok(())
+        });
+        $f.add_field_method_get("IncludeInstances", |lua, v| {
+            if let Some(a) = &v.include {
+                id_array(
+                    lua,
+                    &v.world.upgrade().ok_or_else(|| err("world released"))?,
+                    a,
+                )
+            } else {
+                Ok(Value::Nil)
             }
-            fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
-                m.add_method_mut("AddToFilter", |_, v, x: Value| {
-                    let ids = parse_ids_single_or_table(x, &v.world)?;
-                    if v.legacy.len() + ids.len() > 4096 {
-                        return Err(err("spatial query filter limit exceeded"));
-                    }
-                    v.legacy.extend(ids);
-                    Ok(())
-                });
+        });
+        $f.add_field_method_set("IncludeInstances", |_, v, x: Value| {
+            v.include = if matches!(x, Value::Nil) {
+                None
+            } else {
+                Some(parse_ids(x, &v.world)?)
+            };
+            Ok(())
+        });
+        $f.add_field_method_get("ExcludeInstances", |lua, v| {
+            if let Some(a) = &v.exclude {
+                id_array(
+                    lua,
+                    &v.world.upgrade().ok_or_else(|| err("world released"))?,
+                    a,
+                )
+            } else {
+                Ok(Value::Nil)
             }
-        }
+        });
+        $f.add_field_method_set("ExcludeInstances", |_, v, x: Value| {
+            v.exclude = if matches!(x, Value::Nil) {
+                None
+            } else {
+                Some(parse_ids(x, &v.world)?)
+            };
+            Ok(())
+        });
     };
 }
-impl_query_userdata!(RaycastParamsValue, "RaycastParams");
-impl_query_userdata!(OverlapParamsValue, "OverlapParams");
+
+macro_rules! add_common_query_methods {
+    ($m:ident, $type_name:literal) => {
+        $m.add_meta_method(MetaMethod::Index, |_, _, _: Value| -> Result<Value> {
+            Err(err(concat!("unknown ", $type_name, " member")))
+        });
+        $m.add_meta_method(MetaMethod::Eq, |_, a, b: AnyUserData| {
+            Ok(b.borrow::<Self>().map(|b| a == &*b).unwrap_or(false))
+        });
+        $m.add_method_mut("AddToFilter", |_, v, args: mlua::Variadic<Value>| {
+            if args.len() != 1 {
+                return Err(err(
+                    "AddToFilter expects an Instance or an array of Instances",
+                ));
+            }
+            let ids = parse_ids_single_or_table(args.into_iter().next().unwrap(), &v.world)?;
+            if v.legacy.len() + ids.len() > 4096 {
+                return Err(err("spatial query filter limit exceeded"));
+            }
+            v.legacy.extend(ids);
+            Ok(())
+        });
+    };
+}
+
+impl UserData for RaycastParamsValue {
+    fn add_fields<F: UserDataFields<Self>>(f: &mut F) {
+        f.add_meta_field("__type", "RaycastParams");
+        add_common_query_fields!(f);
+        f.add_field_method_get("IgnoreWater", |_, v| Ok(v.ignore_water));
+        f.add_field_method_set("IgnoreWater", |_, v, x: Value| {
+            v.ignore_water = strict_bool(x, "IgnoreWater")?;
+            Ok(())
+        });
+        f.add_field_method_get("Margin", |_, v| Ok(v.margin));
+        f.add_field_method_set("Margin", |_, v, x: Value| {
+            let n = finite_lua_number(x, "Margin")?;
+            if n < 0.0 {
+                return Err(err("invalid Margin"));
+            }
+            v.margin = n;
+            Ok(())
+        });
+        f.add_field_method_get("SizeGradient", |_, v| Ok(v.size_gradient));
+        f.add_field_method_set("SizeGradient", |_, v, x: Value| {
+            let n = finite_lua_number(x, "SizeGradient")?;
+            if n < -1.0 {
+                return Err(err("invalid SizeGradient"));
+            }
+            v.size_gradient = n;
+            Ok(())
+        });
+    }
+    fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
+        add_common_query_methods!(m, "RaycastParams");
+        m.add_meta_method(MetaMethod::ToString, |_, v, ()| {
+            Ok(format!(
+                "RaycastParams{{IgnoreWater={}, BruteForceAllSlow={}, RespectCanCollide={}, CollisionGroup={}, FilterDescendantsInstances={{{}}}}}",
+                v.ignore_water,
+                v.brute,
+                v.respect,
+                v.group,
+                format_filter_names(&v.world, &v.legacy),
+            ))
+        });
+    }
+}
+
+impl UserData for OverlapParamsValue {
+    fn add_fields<F: UserDataFields<Self>>(f: &mut F) {
+        f.add_meta_field("__type", "OverlapParams");
+        add_common_query_fields!(f);
+        f.add_field_method_get("MaxParts", |_, v| Ok(v.max_parts));
+        f.add_field_method_set("MaxParts", |_, v, x: Value| {
+            let n = match x {
+                Value::Integer(n) if (0..=i32::MAX as i64).contains(&n) => n as u32,
+                Value::Number(n)
+                    if n.is_finite()
+                        && n.fract() == 0.0
+                        && (0.0..=i32::MAX as f64).contains(&n) =>
+                {
+                    n as u32
+                }
+                _ => return Err(err("MaxParts requires an integer from 0 to 2147483647")),
+            };
+            v.max_parts = n;
+            Ok(())
+        });
+        f.add_field_method_get("Tolerance", |_, v| Ok(v.tolerance));
+        f.add_field_method_set("Tolerance", |_, v, x: Value| {
+            let n = finite_lua_number(x, "Tolerance")?;
+            v.tolerance = n.clamp(0., 0.05);
+            Ok(())
+        });
+    }
+    fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
+        add_common_query_methods!(m, "OverlapParams");
+        m.add_meta_method(MetaMethod::ToString, |_, v, ()| {
+            Ok(format!(
+                "OverlapParams{{MaxParts={}, BruteForceAllSlow={}, RespectCanCollide={}, CollisionGroup={}, FilterDescendantsInstances={{{}}}}}",
+                v.max_parts,
+                v.brute,
+                v.respect,
+                v.group,
+                format_filter_names(&v.world, &v.legacy),
+            ))
+        });
+    }
+}
 
 fn parse_ids(v: Value, w: &Weak<RefCell<World>>) -> Result<Vec<String>> {
     let t = match v {
         Value::Table(t) => t,
         _ => return Err(err("filter requires an array of Instances")),
     };
+    let owner = w.upgrade().ok_or_else(|| err("world released"))?;
     let mut ids = Vec::new();
-    for p in t.pairs::<i64, Value>() {
-        let (i, x) = p?;
-        if i <= 0 || i > 4096 {
-            return Err(err("filter requires dense array"));
+    for p in t.pairs::<Value, Value>() {
+        let (k, x) = p?;
+        let idx = parse_dense_index(k, 4096, "filter requires dense array")?;
+        if ids.len() >= 4096 {
+            return Err(err("spatial query filter limit exceeded"));
         }
-        let owner = w.upgrade().ok_or_else(|| err("world released"))?;
         if !world::instance_belongs_to(&x, &owner) {
             return Err(err("filter Instance belongs to another world"));
         }
         ids.push((
-            i,
+            idx,
             world::instance_id(&x).ok_or_else(|| err("filter requires Instances"))?,
-        ))
+        ));
     }
-    ids.sort_by_key(|x| x.0);
-    if ids.iter().enumerate().any(|(i, x)| x.0 as usize != i + 1) {
+    ids.sort_unstable_by_key(|x| x.0);
+    if ids.iter().enumerate().any(|(i, x)| x.0 != i + 1) {
         return Err(err("filter requires dense array"));
     }
-    validate_world_ids(&ids.iter().map(|x| x.1.clone()).collect::<Vec<_>>(), w)?;
-    Ok(ids.into_iter().map(|x| x.1).collect())
+    let out: Vec<String> = ids.into_iter().map(|x| x.1).collect();
+    validate_world_ids(&out, w)?;
+    Ok(out)
 }
 fn parse_ids_single_or_table(v: Value, w: &Weak<RefCell<World>>) -> Result<Vec<String>> {
     if let Some(id) = world::instance_id(&v) {
@@ -1281,17 +1509,22 @@ fn parse_ids_single_or_table(v: Value, w: &Weak<RefCell<World>>) -> Result<Vec<S
 }
 fn validate_world_ids(ids: &[String], w: &Weak<RefCell<World>>) -> Result<()> {
     let world = w.upgrade().ok_or_else(|| err("world released"))?;
+    let borrowed = world.borrow();
     for id in ids {
-        if !world.borrow().nodes.contains_key(id) {
+        if !borrowed.nodes.contains_key(id) {
             return Err(err("filter Instance belongs to another world"));
         }
     }
     Ok(())
 }
 fn id_array(lua: &Lua, w: &WorldRef, ids: &[String]) -> Result<Value> {
-    let t = lua.create_table()?;
-    for (i, id) in ids.iter().enumerate() {
-        t.set(i + 1, world::instance(lua, w, id)?)?
+    let t = lua.create_table_with_capacity(ids.len(), 0)?;
+    let mut out = 1usize;
+    for id in ids {
+        if w.borrow().nodes.contains_key(id) {
+            t.raw_set(out, world::instance(lua, w, id)?)?;
+            out += 1;
+        }
     }
     Ok(Value::Table(t))
 }
@@ -1302,7 +1535,10 @@ fn install_query_params(lua: &Lua, ctx: &WorldRef) -> Result<()> {
         let t = lua.create_table()?;
         t.set(
             "new",
-            lua.create_function(move |lua, ()| {
+            lua.create_function(move |lua, args: mlua::Variadic<Value>| {
+                if !args.is_empty() {
+                    return Err(err(format!("{name}.new takes no arguments")));
+                }
                 let data = QueryParams {
                     world: world_weak.clone(),
                     filter_type: 0,
@@ -1325,6 +1561,7 @@ fn install_query_params(lua: &Lua, ctx: &WorldRef) -> Result<()> {
                 }
             })?,
         )?;
+        t.set_readonly(true);
         lua.globals().set(name, t)?;
         if is_overlap {
             values::register_codec(
@@ -1667,7 +1904,7 @@ fn install_content(lua: &Lua, ctx: &WorldRef) -> Result<()> {
     )?;
     t.set(
         "fromUri",
-        lua.create_function(|lua, s: mlua::String| {
+        lua.create_function(|lua, s: mlua::LuaString| {
             let b = s.as_bytes().to_vec();
             if b.len() > 1024 * 1024 {
                 return Err(err("Content URI exceeds limit"));
@@ -1740,8 +1977,14 @@ fn install_catalog(lua: &Lua) -> Result<()> {
     let t = lua.create_table()?;
     t.set(
         "new",
-        lua.create_function(|lua, ()| lua.create_userdata(Catalog(catalog_default())))?,
+        lua.create_function(|lua, args: mlua::Variadic<Value>| {
+            if !args.is_empty() {
+                return Err(err("CatalogSearchParams.new takes no arguments"));
+            }
+            lua.create_userdata(Catalog::default())
+        })?,
     )?;
+    t.set_readonly(true);
     lua.globals().set("CatalogSearchParams", t)?;
     values::register_codec(
         lua,
@@ -1799,7 +2042,201 @@ fn install_catalog(lua: &Lua) -> Result<()> {
             },
         )?,
     )?;
+    t.set_readonly(true);
     lua.globals().set("DockWidgetPluginGuiInfo", t)
+}
+fn dec_waypoint_fallback(lua: &Lua, j: &Json) -> Result<Value> {
+    let d = tag_body(j, "$path_waypoint")?;
+    if d.as_object().is_none_or(|o| o.len() != 3) {
+        return Err(err("invalid PathWaypoint value"));
+    }
+    let a = d
+        .get("action")
+        .and_then(Json::as_i64)
+        .filter(|v| (0..=2).contains(v))
+        .ok_or_else(|| err("invalid PathWaypoint action"))? as i32;
+    let pos = d
+        .get("position")
+        .and_then(Json::as_array)
+        .filter(|v| v.len() == 3)
+        .ok_or_else(|| err("invalid PathWaypoint position"))?;
+    let mut p = [0f32; 3];
+    for i in 0..3 {
+        p[i] = json_float(&pos[i])? as f32;
+    }
+    let label_hex = d
+        .get("label_hex")
+        .and_then(Json::as_str)
+        .ok_or_else(|| err("invalid PathWaypoint label"))?;
+    if !label_hex
+        .as_bytes()
+        .iter()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+    {
+        return Err(err("invalid PathWaypoint label encoding"));
+    }
+    let label = decode_hex(label_hex)?;
+    Ok(Value::UserData(lua.create_userdata(
+        super::sequences::PathWaypoint {
+            position: Vector::new(p[0], p[1], p[2]),
+            action: a,
+            label,
+        },
+    )?))
+}
+fn enc_waypoint_fallback(u: &AnyUserData) -> Result<Option<Json>> {
+    let Ok(v) = u.borrow::<super::sequences::PathWaypoint>() else {
+        return Ok(None);
+    };
+    let p = [
+        num_json(v.position.x()),
+        num_json(v.position.y()),
+        num_json(v.position.z()),
+    ];
+    Ok(Some(json!({
+        "$path_waypoint": {
+            "position": p,
+            "action": v.action,
+            "label_hex": hex(&v.label),
+        }
+    })))
+}
+fn install_path_waypoint(lua: &Lua) -> Result<()> {
+    if matches!(lua.globals().get::<Value>("PathWaypoint")?, Value::Nil) {
+        values::register_codec(
+            lua,
+            Codec {
+                key: "$path_waypoint",
+                type_name: "PathWaypoint",
+                decode: dec_waypoint_fallback,
+                encode: enc_waypoint_fallback,
+            },
+        )?;
+    }
+    let pw = lua.create_table()?;
+    pw.set(
+        "new",
+        lua.create_function(|lua, args: mlua::Variadic<Value>| {
+            if args.len() > 3 {
+                return Err(err("PathWaypoint.new expects at most 3 arguments"));
+            }
+            let position = match args.first() {
+                None | Some(Value::Nil) => Vector::new(0.0, 0.0, 0.0),
+                Some(Value::Vector(v)) => *v,
+                _ => return Err(err("Vector3 expected")),
+            };
+            let action = match args.get(1) {
+                None | Some(Value::Nil) => 0,
+                Some(v) => {
+                    let a = read_enum(lua, v.clone(), "PathWaypointAction")?;
+                    if !(0..=2).contains(&a) {
+                        return Err(err("Enum.PathWaypointAction expected"));
+                    }
+                    a
+                }
+            };
+            let label = match args.get(2) {
+                None | Some(Value::Nil) => Vec::new(),
+                Some(Value::String(s)) => {
+                    let b = s.as_bytes();
+                    if b.len() > 1024 * 1024 {
+                        return Err(err("PathWaypoint label exceeds limit"));
+                    }
+                    b.to_vec()
+                }
+                _ => return Err(err("string expected")),
+            };
+            lua.create_userdata(super::sequences::PathWaypoint {
+                position,
+                action,
+                label,
+            })
+        })?,
+    )?;
+    pw.set_readonly(true);
+    lua.globals().set("PathWaypoint", pw)
+}
+fn dec_physical_fallback(lua: &Lua, value: &Json) -> Result<Value> {
+    let a = tag_body(value, "$physical_properties")?
+        .as_array()
+        .filter(|a| matches!(a.len(), 5 | 6))
+        .ok_or_else(|| err("invalid $physical_properties payload"))?;
+    let mut n = [0.0f64; 6];
+    for i in 0..a.len() {
+        n[i] = a[i]
+            .as_f64()
+            .ok_or_else(|| err("invalid PhysicalProperties component"))?;
+    }
+    let p = crate::engine_physical_properties::PhysicalPropertiesValue::from_six(n)
+        .map_err(|_| err("PhysicalProperties component must be finite"))?;
+    Ok(Value::UserData(lua.create_userdata(p)?))
+}
+fn enc_physical_fallback(ud: &AnyUserData) -> Result<Option<Json>> {
+    let Ok(p) = ud.borrow::<crate::engine_physical_properties::PhysicalPropertiesValue>() else {
+        return Ok(None);
+    };
+    Ok(Some(json!({"$physical_properties": p.components()})))
+}
+fn install_physical_properties(lua: &Lua) -> Result<()> {
+    if matches!(lua.globals().get::<Value>("PhysicalProperties")?, Value::Nil) {
+        values::register_codec(
+            lua,
+            Codec {
+                key: "$physical_properties",
+                type_name: "PhysicalProperties",
+                decode: dec_physical_fallback,
+                encode: enc_physical_fallback,
+            },
+        )?;
+    }
+    let pp = lua.create_table()?;
+    pp.set(
+        "new",
+        lua.create_function(|lua, args: mlua::Variadic<Value>| {
+            if args.len() == 1 {
+                let Value::UserData(ud) = &args[0] else {
+                    return Err(err("PhysicalProperties.new expects an Enum.Material"));
+                };
+                if !super::enums::enum_item_matches(ud, "Material")? {
+                    return Err(err("PhysicalProperties.new expects an Enum.Material"));
+                }
+                let material = super::enums::enum_item_value(ud)? as i64;
+                let p = crate::engine_physical_properties::PhysicalPropertiesValue::from_material(
+                    material,
+                )
+                .ok_or_else(|| err("physical defaults for this material are unavailable"))?;
+                return lua.create_userdata(p);
+            }
+            let effective_slice = if args.len() == 5
+                && matches!(args.get(3), Some(Value::Nil))
+                && matches!(args.get(4), Some(Value::Nil))
+            {
+                &args.as_slice()[..3]
+            } else {
+                args.as_slice()
+            };
+            let nums = effective_slice
+                .iter()
+                .map(|v| match v {
+                    Value::Number(n) => Ok(*n),
+                    Value::Integer(n) => Ok(*n as f64),
+                    _ => Err(err("number expected")),
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let p =
+                crate::engine_physical_properties::PhysicalPropertiesValue::from_arguments(&nums)
+                    .map_err(|i| {
+                        if i == 0 {
+                            err("PhysicalProperties.new expects 3, 5, or 6 numbers")
+                        } else {
+                            err(format!("PhysicalProperties argument {i} must be finite"))
+                        }
+                    })?;
+            lua.create_userdata(p)
+        })?,
+    )?;
+    pp.set_readonly(true);
+    lua.globals().set("PhysicalProperties", pp)
 }
 
 /// Installs scalar value types and query parameter userdata for one world.
@@ -1815,6 +2252,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> Result<()> {
             Ok(lua.create_userdata(Region3 { min: a, max: b })?)
         })?,
     )?;
+    reg.set_readonly(true);
     g.set("Region3", reg)?;
     let ray = lua.create_table()?;
     ray.set(
@@ -1826,6 +2264,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> Result<()> {
             })?)
         })?,
     )?;
+    ray.set_readonly(true);
     g.set("Ray", ray)?;
     for (key, ty, dec, enc) in [
         (
@@ -1873,6 +2312,8 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> Result<()> {
     install_content(lua, ctx)?;
     install_catalog(lua)?;
     install_query_params(lua, ctx)?;
+    install_path_waypoint(lua)?;
+    install_physical_properties(lua)?;
     Ok(())
 }
 #[cfg(test)]

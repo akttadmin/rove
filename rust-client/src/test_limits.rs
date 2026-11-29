@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 pub fn large() -> bool {
     std::env::var("RCR_LUAU_LARGE_TEST").as_deref() == Ok("1")
 }

@@ -358,12 +358,7 @@ pub(crate) fn attachment_origin(ctx: &WorldRef, id: &str, key: &str) -> Option<S
                 return Some("unavailable".into());
             }
             merge(&current, "Parent");
-            let Some(parent) = ctx
-                .borrow()
-                .nodes
-                .get(&current)
-                .and_then(|n| n.parent.clone())
-            else {
+            let Some(parent) = ctx.borrow().nodes.parent(&current).flatten() else {
                 break;
             };
             if world::is_a(ctx, &parent, "WorldRoot") {
@@ -401,7 +396,7 @@ pub(crate) fn attachment_origin(ctx: &WorldRef, id: &str, key: &str) -> Option<S
 fn parent_frame(ctx: &WorldRef, id: &str, animated: bool) -> mlua::Result<Frame> {
     let mut result = Frame::identity();
     let mut seen = HashSet::from([id.to_owned()]);
-    let mut parent = ctx.borrow().nodes.get(id).and_then(|n| n.parent.clone());
+    let mut parent = ctx.borrow().nodes.parent(id).flatten();
     while let Some(id) = parent {
         if !seen.insert(id.clone()) || seen.len() > 100_000 {
             return Err(err(
@@ -426,7 +421,7 @@ fn parent_frame(ctx: &WorldRef, id: &str, animated: bool) -> mlua::Result<Frame>
             };
             return ancestor.mul(result);
         }
-        parent = ctx.borrow().nodes.get(&id).and_then(|n| n.parent.clone());
+        parent = ctx.borrow().nodes.parent(&id).flatten();
     }
     Ok(result)
 }
@@ -467,15 +462,20 @@ fn fingerprint(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<String> {
     } else {
         None
     };
-    let node = ctx
+    let (node_parent, node_class, node_revision) = ctx
         .borrow()
         .nodes
-        .get(id)
-        .cloned()
+        .with_node(id, |node| {
+            (
+                node.parent.clone(),
+                node.class_name.clone(),
+                node.local_revision,
+            )
+        })
         .ok_or_else(|| err("attachment unavailable"))?;
     let raw = world::get_property(ctx, id, "CFrame").ok();
-    let input = json!({"frame":raw,"parent_frame":parent,"parent":node.parent,"class":node.class_name,"revision":node.local_revision,
-        "sequence":ctx.borrow().sequence,"transform":if node.class_name=="Bone"{world::get_property(ctx,id,"Transform").ok()}else{None}});
+    let input = json!({"frame":raw,"parent_frame":parent,"parent":node_parent,"class":node_class,"revision":node_revision,
+        "sequence":ctx.borrow().sequence,"transform":if node_class=="Bone"{world::get_property(ctx,id,"Transform").ok()}else{None}});
     Ok(format!(
         "{:x}",
         Sha256::digest(serde_json::to_vec(&input).map_err(mlua::Error::external)?)
@@ -493,8 +493,8 @@ fn set_json(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, input: &Json) -> mlu
         let raw = world::get_property(ctx, id, "CFrame").unwrap_or_else(|_| {
             ctx.borrow()
                 .nodes
-                .get(id)
-                .and_then(|n| world::node_property(n, "CFrame"))
+                .with_node(id, |n| world::node_property(n, "CFrame"))
+                .flatten()
                 .unwrap_or_else(|| json!({"$cframe":{}}))
         });
         let next = if let Some(key) = key.strip_prefix("World") {
@@ -592,13 +592,7 @@ fn constraints(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::R
     let result = lua.create_table()?;
     let mut count = 0;
     for candidate in world::ordered_ids(ctx) {
-        if !world::is_a(ctx, &candidate, "Constraint")
-            || ctx
-                .borrow()
-                .nodes
-                .get(&candidate)
-                .is_none_or(|n| n.destroyed)
-        {
+        if !world::is_a(ctx, &candidate, "Constraint") || !ctx.borrow().nodes.is_live(&candidate) {
             continue;
         }
         let refs = [
@@ -624,7 +618,7 @@ fn constraints(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::R
 }
 pub(super) fn install(ctx: &WorldRef) {
     for key in LOCAL.into_iter().chain(WORLD).chain(TRANSFORMED) {
-        world::register_keyed_getter(ctx, key, |lua, ctx, id, key| {
+        world::register_class_keyed_getter(ctx, "Attachment", key, |lua, ctx, id, key| {
             if !attachment(ctx, id) || TRANSFORMED.contains(&key) && !world::is_a(ctx, id, "Bone") {
                 return Ok(None);
             }

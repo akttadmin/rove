@@ -1,6 +1,6 @@
 //! Bounded, snapshot-only implementation of Instance:QueryDescendants.
 use super::{get_property, instance, WorldRef};
-use mlua::{Lua, Table, Value};
+use mlua::{Lua, Table};
 use serde_json::{json, Value as Json};
 
 #[derive(Clone)]
@@ -312,43 +312,65 @@ impl Eval<'_> {
     }
     fn match_filter(&mut self, id: &str, f: &Filter, scope: &str) -> Result<bool, String> {
         self.tick()?;
-        let (class, name, tags, attrs_known, attrs) = {
-            let w = self.ctx.borrow();
-            let Some(n) = w.nodes.get(id) else {
-                return Ok(false);
-            };
-            (
-                n.class_name.clone(),
-                n.name.clone(),
-                n.collection_tags.clone(),
-                n.attributes_known,
-                n.attributes.clone(),
-            )
-        };
-        Ok(match f {
-            Filter::All => true,
-            Filter::Class(c) => super::class_chain(&class).iter().any(|p| p == c),
-            Filter::Name(n) => &name == n,
-            Filter::Tag(t) => tags.iter().any(|x| x == t),
+        match f {
+            Filter::All => Ok(self.ctx.borrow().nodes.contains_key(id)),
+            Filter::Class(c) => {
+                let w = self.ctx.borrow();
+                let Some(class) = w.nodes.class_name(id) else {
+                    return Ok(false);
+                };
+                Ok(class == c
+                    || c == "Instance"
+                    || c == "Object"
+                    || super::class_chain(class).iter().any(|p| p == c))
+            }
+            Filter::Name(n) => Ok(self.ctx.borrow().nodes.name_matches(id, n)),
+            Filter::Tag(t) => Ok(self.ctx.borrow().nodes.has_tag(id, t)),
             Filter::Property(key, expected) => {
+                let class = {
+                    let w = self.ctx.borrow();
+                    let Some(class) = w.nodes.class_name(id) else {
+                        return Ok(false);
+                    };
+                    class.to_owned()
+                };
                 let key = super::canonical_member(&class, key);
                 match get_property(self.ctx, id, &key) {
-                    Ok(value) => expected.as_ref().is_none_or(|x| json_equal(&value, x)),
+                    Ok(value) => Ok(expected.as_ref().is_none_or(|x| json_equal(&value, x))),
                     Err(_) if property_is_known(&class, &key) => {
-                        return Err("query property is unavailable in this snapshot".into());
+                        Err("query property is unavailable in this snapshot".into())
                     }
-                    Err(_) => false,
+                    Err(_) => Ok(false),
                 }
             }
-            Filter::Attribute(key, expected) => match attrs.get(key) {
-                Some(v) if !v.is_null() => expected.as_ref().is_none_or(|x| json_equal(v, x)),
-                Some(_) | None if !attrs_known => {
-                    return Err("query attribute state is unavailable in this snapshot".into());
+            Filter::Attribute(key, expected) => {
+                let (attr_val, attrs_known) = {
+                    let w = self.ctx.borrow();
+                    let Some(known) = w.nodes.attributes_known(id) else {
+                        return Ok(false);
+                    };
+                    (w.nodes.attribute(id, key), known)
+                };
+                match attr_val {
+                    Some(v) if !v.is_null() => {
+                        Ok(expected.as_ref().is_none_or(|x| json_equal(&v, x)))
+                    }
+                    Some(_) | None if !attrs_known => {
+                        Err("query attribute state is unavailable in this snapshot".into())
+                    }
+                    _ => Ok(false),
                 }
-                _ => false,
-            },
-            Filter::Not(list) => !self.match_list(id, list, scope)?,
+            }
+            Filter::Not(list) => {
+                if !self.ctx.borrow().nodes.contains_key(id) {
+                    return Ok(false);
+                }
+                Ok(!self.match_list(id, list, scope)?)
+            }
             Filter::Has(list) => {
+                if !self.ctx.borrow().nodes.contains_key(id) {
+                    return Ok(false);
+                }
                 let ids = self.descendants(id)?;
                 let mut found = false;
                 for child in ids {
@@ -357,9 +379,9 @@ impl Eval<'_> {
                         break;
                     }
                 }
-                found
+                Ok(found)
             }
-        })
+        }
     }
     fn match_chain(
         &mut self,
@@ -470,27 +492,33 @@ pub(super) fn query(lua: &Lua, ctx: &WorldRef, root: &str, selector: &str) -> ml
     let list = Parser::new(selector)
         .and_then(Parser::parse)
         .map_err(|e| mlua::Error::RuntimeError(format!("QueryDescendants failed: {e}")))?;
-    let (order, live, relations) = {
+    let (work, root_live, relations) = {
         let w = ctx.borrow();
         let live = w
             .nodes
-            .iter()
-            .filter(|(_, n)| !n.destroyed)
-            .map(|(id, _)| id.clone())
-            .collect::<std::collections::HashSet<_>>();
-        let relations = w
-            .node_order
-            .iter()
-            .filter_map(|id| {
-                w.nodes
-                    .get(id)
-                    .filter(|n| !n.destroyed)
-                    .and_then(|n| n.parent.clone().map(|p| (id.to_string(), p)))
-            })
-            .collect::<Vec<_>>();
-        (w.node_order.clone(), live, relations)
+            .ids()
+            .filter(|id| !super::is_synthetic_attribute_holder_id(id) && w.nodes.is_live(id))
+            .collect::<std::collections::HashSet<&str>>();
+        let root_live = live.contains(root);
+        let relations = if root_live {
+            w.node_order
+                .iter()
+                .filter_map(|id| {
+                    let id_str: &str = id.as_ref();
+                    if super::is_synthetic_attribute_holder_id(id_str) {
+                        return None;
+                    }
+                    w.nodes
+                        .live_parent(id_str)
+                        .filter(|p| live.contains(p.as_str()))
+                        .map(|p| (id_str.to_owned(), p))
+                })
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        (w.node_order.len(), root_live, relations)
     };
-    let work = order.len();
     if work > 2_000_000 {
         return Err(mlua::Error::RuntimeError(
             "QueryDescendants failed: selector work limit exceeded".into(),
@@ -501,10 +529,8 @@ pub(super) fn query(lua: &Lua, ctx: &WorldRef, root: &str, selector: &str) -> ml
         std::collections::HashMap::<String, Vec<String>>::new(),
     );
     for (id, parent) in relations {
-        if live.contains(&parent) {
-            parents.insert(id.clone(), parent.clone());
-            children.entry(parent).or_default().push(id);
-        }
+        parents.insert(id.clone(), parent.clone());
+        children.entry(parent).or_default().push(id);
     }
     let mut eval = Eval {
         ctx,
@@ -513,7 +539,7 @@ pub(super) fn query(lua: &Lua, ctx: &WorldRef, root: &str, selector: &str) -> ml
         work,
         matches: std::collections::HashMap::new(),
     };
-    let ids = if live.contains(root) {
+    let ids = if root_live {
         eval.descendants(root)
             .map_err(|e| mlua::Error::RuntimeError(format!("QueryDescendants failed: {e}")))?
     } else {

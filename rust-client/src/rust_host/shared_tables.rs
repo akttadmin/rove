@@ -5,13 +5,19 @@
 //! lock is held while invoking a Luau callback.
 
 use mlua::{
-    AnyUserData, Lua, MetaMethod, MultiValue, Table, UserData, UserDataFields, UserDataMethods,
-    Value, Variadic, Vector,
+    AnyUserData, Function, Lua, MetaMethod, MultiValue, Table, UserData, UserDataFields,
+    UserDataMethods, Value, Variadic, Vector,
 };
 use serde_json::{json, Value as Json};
 use std::{
+    borrow::Borrow,
+    cmp::Ordering,
     collections::{BTreeMap, HashMap},
-    sync::{Arc, Mutex, MutexGuard},
+    io::{self, Write},
+    sync::{
+        atomic::{AtomicUsize, Ordering as AtomicOrdering},
+        Arc, Mutex, MutexGuard,
+    },
 };
 
 const MAX_OBJECTS: usize = 65_536;
@@ -26,30 +32,79 @@ type SharedRef = Arc<SharedData>;
 #[derive(Clone, Debug, Eq)]
 enum Key {
     Numeric(u32),
-    Text(Vec<u8>),
+    Text(Arc<[u8]>),
 }
-impl PartialEq for Key {
-    fn eq(&self, other: &Self) -> bool {
+#[derive(Clone, Copy)]
+enum KeyRef<'a> {
+    Numeric(u32),
+    Text(&'a [u8]),
+}
+impl KeyRef<'_> {
+    fn cmp_other(self, other: KeyRef<'_>) -> Ordering {
         match (self, other) {
-            (Self::Numeric(a), Self::Numeric(b)) => a == b,
-            (Self::Text(a), Self::Text(b)) => a == b,
-            _ => false,
+            (KeyRef::Text(a), KeyRef::Text(b)) => a.cmp(b),
+            (KeyRef::Numeric(a), KeyRef::Numeric(b)) => a.cmp(&b),
+            (KeyRef::Text(_), KeyRef::Numeric(_)) => Ordering::Less,
+            (KeyRef::Numeric(_), KeyRef::Text(_)) => Ordering::Greater,
+        }
+    }
+    fn into_owned(self) -> Key {
+        match self {
+            KeyRef::Numeric(n) => Key::Numeric(n),
+            KeyRef::Text(b) => Key::Text(Arc::from(b)),
         }
     }
 }
+trait KeyLookup {
+    fn as_key_ref(&self) -> KeyRef<'_>;
+}
+impl KeyLookup for Key {
+    fn as_key_ref(&self) -> KeyRef<'_> {
+        match self {
+            Self::Numeric(n) => KeyRef::Numeric(*n),
+            Self::Text(s) => KeyRef::Text(s),
+        }
+    }
+}
+impl KeyLookup for KeyRef<'_> {
+    fn as_key_ref(&self) -> KeyRef<'_> {
+        *self
+    }
+}
+impl<'a> Borrow<dyn KeyLookup + 'a> for Key {
+    fn borrow(&self) -> &(dyn KeyLookup + 'a) {
+        self
+    }
+}
+impl PartialEq for dyn KeyLookup + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_key_ref().cmp_other(other.as_key_ref()) == Ordering::Equal
+    }
+}
+impl Eq for dyn KeyLookup + '_ {}
+impl PartialOrd for dyn KeyLookup + '_ {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for dyn KeyLookup + '_ {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.as_key_ref().cmp_other(other.as_key_ref())
+    }
+}
+impl PartialEq for Key {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_key_ref().cmp_other(other.as_key_ref()) == Ordering::Equal
+    }
+}
 impl PartialOrd for Key {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 impl Ord for Key {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        match (self, other) {
-            (Self::Text(a), Self::Text(b)) => a.cmp(b),
-            (Self::Numeric(a), Self::Numeric(b)) => a.cmp(b),
-            (Self::Text(_), Self::Numeric(_)) => std::cmp::Ordering::Less,
-            (Self::Numeric(_), Self::Text(_)) => std::cmp::Ordering::Greater,
-        }
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.as_key_ref().cmp_other(other.as_key_ref())
     }
 }
 
@@ -57,9 +112,9 @@ impl Ord for Key {
 enum Stored {
     Boolean(bool),
     Number(f64),
-    String(Vec<u8>),
+    String(Arc<[u8]>),
     Vector([f32; 3]),
-    Json(Json),
+    Json(Arc<Json>),
     Table(SharedRef),
 }
 pub struct SharedData {
@@ -75,7 +130,7 @@ struct TableData {
 struct RegistryInner {
     next_id: u64,
     objects: HashMap<u64, SharedRef>,
-    names: HashMap<Vec<u8>, SharedRef>,
+    names: HashMap<Box<[u8]>, SharedRef>,
     used_bytes: usize,
     names_bytes: usize,
 }
@@ -189,7 +244,7 @@ impl SharedTableRegistry {
         p.used_bytes += DATA_OVERHEAD + cost;
         p.names_bytes += cost;
         p.objects.insert(id, data.clone());
-        p.names.insert(name.to_vec(), data.clone());
+        p.names.insert(Box::from(name), data.clone());
         Ok(data)
     }
     pub fn set_registered(&self, name: &str, data: Option<&SharedTableRef>) -> mlua::Result<()> {
@@ -227,7 +282,7 @@ impl SharedTableRegistry {
         p.names_bytes = p.names_bytes - old_cost + new_cost;
         match data {
             Some(value) => {
-                p.names.insert(name.to_vec(), value.clone());
+                p.names.insert(Box::from(name), value.clone());
             }
             None => {
                 p.names.remove(name);
@@ -259,6 +314,49 @@ struct SharedTableHandle {
     data: SharedRef,
     registry: SharedTableRegistry,
 }
+#[derive(Clone)]
+struct SharedTableMethods {
+    clear: Function,
+    clone: Function,
+    clone_and_freeze: Function,
+    increment: Function,
+    is_frozen: Function,
+    size: Function,
+    update: Function,
+}
+impl SharedTableMethods {
+    fn get(&self, name: &[u8]) -> Option<Value> {
+        let f = match name {
+            b"clear" => &self.clear,
+            b"clone" => &self.clone,
+            b"cloneAndFreeze" => &self.clone_and_freeze,
+            b"increment" => &self.increment,
+            b"isFrozen" => &self.is_frozen,
+            b"size" => &self.size,
+            b"update" => &self.update,
+            _ => return None,
+        };
+        Some(Value::Function(f.clone()))
+    }
+}
+struct JsonByteCounter(usize);
+impl Write for JsonByteCounter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+fn json_encoded_len(v: &Json) -> usize {
+    let mut counter = JsonByteCounter(0);
+    if serde_json::to_writer(&mut counter, v).is_ok() {
+        counter.0
+    } else {
+        usize::MAX / 2
+    }
+}
 fn err(s: impl Into<String>) -> mlua::Error {
     mlua::Error::RuntimeError(s.into())
 }
@@ -274,12 +372,7 @@ fn memory(key: &Key, value: &Stored) -> usize {
     };
     let value_bytes = match value {
         Stored::String(s) => std::mem::size_of::<Stored>() + s.len(),
-        Stored::Json(v) => {
-            std::mem::size_of::<Stored>()
-                + serde_json::to_vec(v)
-                    .map(|v| v.len())
-                    .unwrap_or(usize::MAX / 2)
-        }
+        Stored::Json(v) => std::mem::size_of::<Stored>() + json_encoded_len(v),
         _ => std::mem::size_of::<Stored>(),
     };
     std::mem::size_of::<Key>() + 32 + key_bytes + value_bytes
@@ -319,7 +412,7 @@ fn parse_key(v: &Value) -> mlua::Result<Key> {
             if b.len() > MAX_STRING_BYTES {
                 return Err(err("SharedTable key string limit exceeded"));
             }
-            Ok(Key::Text(b.to_vec()))
+            Ok(Key::Text(Arc::from(&*b)))
         }
         Value::Integer(n) if *n >= 0 && *n <= u32::MAX as i64 => Ok(Key::Numeric(*n as u32)),
         Value::Number(n) if n.is_finite() && *n >= 0. && *n < 4_294_967_296. && n.fract() == 0. => {
@@ -330,15 +423,15 @@ fn parse_key(v: &Value) -> mlua::Result<Key> {
 }
 fn key_value(lua: &Lua, k: &Key) -> mlua::Result<Value> {
     Ok(match k {
-        Key::Numeric(n) => Value::Integer(*n as i64),
-        Key::Text(s) => Value::String(lua.create_string(s)?),
+        Key::Numeric(n) => Value::Number(*n as f64),
+        Key::Text(s) => Value::String(lua.create_string(&**s)?),
     })
 }
 fn push_value(lua: &Lua, registry: &SharedTableRegistry, v: &Stored) -> mlua::Result<Value> {
     match v {
         Stored::Boolean(v) => Ok(Value::Boolean(*v)),
         Stored::Number(v) => Ok(Value::Number(*v)),
-        Stored::String(v) => Ok(Value::String(lua.create_string(v)?)),
+        Stored::String(v) => Ok(Value::String(lua.create_string(&**v)?)),
         Stored::Vector(v) => Ok(Value::Vector(Vector::new(v[0], v[1], v[2]))),
         Stored::Json(j) => super::values::from_json(lua, j),
         Stored::Table(data) => Ok(Value::UserData(lua.create_userdata(SharedTableHandle {
@@ -367,7 +460,7 @@ fn encode_atomic(
             if b.len() > MAX_STRING_BYTES {
                 return Err(err("SharedTable string limit exceeded"));
             }
-            Ok(Stored::String(b.to_vec()))
+            Ok(Stored::String(Arc::from(&*b)))
         }
         Value::Vector(v) => Ok(Stored::Vector([v.x(), v.y(), v.z()])),
         Value::UserData(ud) => {
@@ -392,7 +485,7 @@ fn encode_atomic(
                     "userdata is not an allowed serializable SharedTable datatype",
                 ));
             }
-            Ok(Stored::Json(j))
+            Ok(Stored::Json(Arc::new(j)))
         }
         Value::Table(t) => {
             let Some(seen) = seen else {
@@ -492,22 +585,75 @@ impl UserData for SharedTableHandle {
     }
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
         m.add_meta_method(MetaMethod::Index, |lua, this, key: Value| {
-            let key = parse_key(&key)?;
-            let value = { lock(&this.data)?.entries.get(&key).cloned() };
-            match value {
-                Some(v) => push_value(lua, &this.registry, &v),
-                None => Ok(Value::Nil),
+            match &key {
+                Value::String(s) => {
+                    let b = s.as_bytes();
+                    if b.len() > MAX_STRING_BYTES {
+                        return Err(err("SharedTable key string limit exceeded"));
+                    }
+                    let kr = KeyRef::Text(&b);
+                    let value = {
+                        lock(&this.data)?
+                            .entries
+                            .get(&kr as &dyn KeyLookup)
+                            .cloned()
+                    };
+                    if let Some(v) = value {
+                        return push_value(lua, &this.registry, &v);
+                    }
+                    if let Some(methods) = lua.app_data_ref::<SharedTableMethods>() {
+                        if let Some(method) = methods.get(&b) {
+                            return Ok(method);
+                        }
+                    }
+                    Ok(Value::Nil)
+                }
+                _ => {
+                    let k = parse_key(&key)?;
+                    let kr = k.as_key_ref();
+                    let value = {
+                        lock(&this.data)?
+                            .entries
+                            .get(&kr as &dyn KeyLookup)
+                            .cloned()
+                    };
+                    match value {
+                        Some(v) => push_value(lua, &this.registry, &v),
+                        None => Ok(Value::Nil),
+                    }
+                }
             }
         });
         m.add_meta_method(
             MetaMethod::NewIndex,
             |lua, this, (key, value): (Value, Value)| {
+                if matches!(value, Value::Nil) {
+                    return match &key {
+                        Value::String(s) => {
+                            let b = s.as_bytes();
+                            if b.len() > MAX_STRING_BYTES {
+                                return Err(err("SharedTable key string limit exceeded"));
+                            }
+                            let kr = KeyRef::Text(&b);
+                            let mut inner = lock(&this.data)?;
+                            mutable(&inner)?;
+                            if inner.entries.contains_key(&kr as &dyn KeyLookup) {
+                                set_locked(&this.registry, &mut inner, kr.into_owned(), None)
+                            } else {
+                                inner.revision = inner.revision.wrapping_add(1);
+                                Ok(())
+                            }
+                        }
+                        _ => {
+                            let key = parse_key(&key)?;
+                            let mut inner = lock(&this.data)?;
+                            mutable(&inner)?;
+                            set_locked(&this.registry, &mut inner, key, None)
+                        }
+                    };
+                }
                 let key = parse_key(&key)?;
-                let stored = if matches!(value, Value::Nil) {
-                    None
-                } else {
-                    Some(encode_atomic(lua, &this.registry, &value, None, 0)?)
-                };
+                let stored = Some(encode_atomic(lua, &this.registry, &value, None, 0)?);
                 let mut inner = lock(&this.data)?;
                 mutable(&inner)?;
                 set_locked(&this.registry, &mut inner, key, stored)
@@ -518,90 +664,106 @@ impl UserData for SharedTableHandle {
                 .map(|b| Arc::ptr_eq(&a.data, &b.data))
                 .unwrap_or(false))
         });
+        m.add_meta_method(MetaMethod::Len, |_, this, ()| {
+            Ok(lock(&this.data)?.entries.len())
+        });
         m.add_meta_method(MetaMethod::Iter, |lua, this, ()| {
-            let snapshot = {
+            let snapshot: Vec<(Key, Stored)> = {
                 lock(&this.data)?
                     .entries
                     .iter()
-                    .map(|(k, v)| Ok((key_value(lua, k)?, push_value(lua, &this.registry, v)?)))
-                    .collect::<mlua::Result<Vec<_>>>()?
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect()
             };
-            let pos = Arc::new(Mutex::new(0usize));
-            let iter = lua.create_function(move |_, _: MultiValue| {
-                let mut i = pos
-                    .lock()
-                    .map_err(|_| err("SharedTable iterator lock poisoned"))?;
-                if *i >= snapshot.len() {
+            let registry = this.registry.clone();
+            let pos = AtomicUsize::new(0);
+            let iter = lua.create_function(move |lua, _: MultiValue| {
+                let idx = pos.fetch_add(1, AtomicOrdering::Relaxed);
+                let Some((k, v)) = snapshot.get(idx) else {
                     return Ok((Value::Nil, Value::Nil));
-                }
-                let pair = snapshot[*i].clone();
-                *i += 1;
-                Ok(pair)
+                };
+                Ok((key_value(lua, k)?, push_value(lua, &registry, v)?))
             })?;
             Ok((iter, Value::Nil, Value::Nil))
         });
-        m.add_method("clear", |_, this, ()| {
-            let mut inner = lock(&this.data)?;
-            mutable(&inner)?;
-            let release = inner.accounted;
-            this.registry.adjust_memory(0, release)?;
-            inner.accounted = 0;
-            inner.entries.clear();
-            inner.revision = inner.revision.wrapping_add(1);
-            Ok(())
-        });
-        m.add_method("size", |_, this, ()| Ok(lock(&this.data)?.entries.len()));
-        m.add_method("isFrozen", |_, this, ()| Ok(lock(&this.data)?.frozen));
-        m.add_method("increment", |_, this, (key, delta): (Value, f64)| {
-            let key = parse_key(&key)?;
-            let mut inner = lock(&this.data)?;
-            mutable(&inner)?;
-            let Some(Stored::Number(current)) = inner.entries.get(&key) else {
-                return Err(err("increment key must exist and contain a number"));
-            };
-            let original = *current;
-            inner.entries.insert(key, Stored::Number(original + delta));
-            inner.revision = inner.revision.wrapping_add(1);
-            Ok(original)
-        });
-        m.add_method(
-            "update",
-            |lua, this, (key, callback): (Value, mlua::Function)| {
-                let key = parse_key(&key)?;
-                for _ in 0..64 {
-                    let (old, rev) = {
-                        let inner = lock(&this.data)?;
-                        mutable(&inner)?;
-                        (inner.entries.get(&key).cloned(), inner.revision)
-                    };
-                    let old = match old {
-                        Some(v) => push_value(lua, &this.registry, &v)?,
-                        None => Value::Nil,
-                    };
-                    let next: Value = callback.call(old)?;
-                    let stored = if matches!(next, Value::Nil) {
-                        None
-                    } else {
-                        Some(encode_atomic(lua, &this.registry, &next, None, 0)?)
-                    };
-                    let mut inner = lock(&this.data)?;
-                    mutable(&inner)?;
-                    if inner.revision != rev {
-                        continue;
-                    }
-                    set_locked(&this.registry, &mut inner, key, stored)?;
-                    return Ok(());
-                }
-                Err(err("concurrent SharedTable update retry limit exceeded"))
-            },
-        );
-        m.add_method("clone", |lua, this, deep: Option<bool>| {
-            clone_value(lua, this, deep.unwrap_or(false), false)
-        });
-        m.add_method("cloneAndFreeze", |lua, this, deep: Option<bool>| {
-            clone_value(lua, this, deep.unwrap_or(false), true)
-        });
     }
+}
+fn checked_handle(value: &Value, registry: &SharedTableRegistry) -> mlua::Result<SharedRef> {
+    let Value::UserData(ud) = value else {
+        return Err(err("SharedTable expected"));
+    };
+    let h = ud
+        .borrow::<SharedTableHandle>()
+        .map_err(|_| err("SharedTable expected"))?;
+    if !registry.contains(&h.data) {
+        return Err(err("SharedTable belongs to a different session pool"));
+    }
+    Ok(h.data.clone())
+}
+fn parse_optional_bool(v: Option<&Value>) -> mlua::Result<bool> {
+    match v {
+        None | Some(Value::Nil) => Ok(false),
+        Some(Value::Boolean(b)) => Ok(*b),
+        _ => Err(err("boolean expected")),
+    }
+}
+fn do_clear(registry: &SharedTableRegistry, data: &SharedRef) -> mlua::Result<()> {
+    let mut inner = lock(data)?;
+    mutable(&inner)?;
+    let release = inner.accounted;
+    registry.adjust_memory(0, release)?;
+    inner.accounted = 0;
+    inner.entries.clear();
+    inner.revision = inner.revision.wrapping_add(1);
+    Ok(())
+}
+fn do_increment(data: &SharedRef, key: Key, delta: f64) -> mlua::Result<f64> {
+    let mut inner = lock(data)?;
+    mutable(&inner)?;
+    let Some(Stored::Number(current)) = inner.entries.get_mut(&key) else {
+        return Err(err("increment key must exist and contain a number"));
+    };
+    let original = *current;
+    *current = original + delta;
+    inner.revision = inner.revision.wrapping_add(1);
+    Ok(original)
+}
+fn do_update(
+    lua: &Lua,
+    registry: &SharedTableRegistry,
+    data: &SharedRef,
+    key: Key,
+    callback: &Function,
+) -> mlua::Result<()> {
+    let kr = key.as_key_ref();
+    for _ in 0..64 {
+        let (old, rev) = {
+            let inner = lock(data)?;
+            mutable(&inner)?;
+            (
+                inner.entries.get(&kr as &dyn KeyLookup).cloned(),
+                inner.revision,
+            )
+        };
+        let old = match old {
+            Some(v) => push_value(lua, registry, &v)?,
+            None => Value::Nil,
+        };
+        let next: Value = callback.call(old)?;
+        let stored = if matches!(next, Value::Nil) {
+            None
+        } else {
+            Some(encode_atomic(lua, registry, &next, None, 0)?)
+        };
+        let mut inner = lock(data)?;
+        mutable(&inner)?;
+        if inner.revision != rev {
+            continue;
+        }
+        set_locked(registry, &mut inner, key, stored)?;
+        return Ok(());
+    }
+    Err(err("concurrent SharedTable update retry limit exceeded"))
 }
 fn clone_data(
     registry: &SharedTableRegistry,
@@ -624,6 +786,11 @@ fn clone_data(
         seen.insert(source.id, dest.clone());
     }
     let values = lock(source)?.entries.clone();
+    if values.len() > MAX_ENTRIES {
+        return Err(err("SharedTable entry limit exceeded"));
+    }
+    let mut cloned_entries = BTreeMap::new();
+    let mut total_bytes = 0usize;
     for (k, v) in values {
         let v = match v {
             Stored::Table(child) if deep => {
@@ -631,29 +798,17 @@ fn clone_data(
             }
             x => x,
         };
-        let mut d = lock(&dest)?;
-        set_locked(registry, &mut d, k, Some(v))?;
+        total_bytes = total_bytes.saturating_add(memory(&k, &v));
+        cloned_entries.insert(k, v);
     }
-    if frozen {
-        lock(&dest)?.frozen = true
+    registry.adjust_memory(total_bytes, 0)?;
+    {
+        let mut d = lock(&dest)?;
+        d.entries = cloned_entries;
+        d.accounted = total_bytes;
+        d.frozen = frozen;
     }
     Ok(dest)
-}
-fn clone_value(
-    lua: &Lua,
-    this: &SharedTableHandle,
-    deep: bool,
-    frozen: bool,
-) -> mlua::Result<Value> {
-    let data = clone_data(
-        &this.registry,
-        &this.data,
-        deep,
-        frozen,
-        &mut HashMap::new(),
-        0,
-    )?;
-    wrapper_value(lua, &this.registry, data)
 }
 
 fn decode_table(lua: &Lua, j: &Json) -> mlua::Result<Value> {
@@ -696,7 +851,7 @@ pub fn install(
             let registry = registry.clone();
             move |lua, args: Variadic<Value>| {
                 let data = match args.as_slice() {
-                    [] => registry.create()?,
+                    [] | [Value::Nil] => registry.create()?,
                     [Value::Table(t)] => capture_table(lua, &registry, t)?,
                     _ => return Err(err("SharedTable.new expects an optional table")),
                 };
@@ -704,6 +859,108 @@ pub fn install(
             }
         })?,
     )?;
+    let clear_fn = lua.create_function({
+        let registry = registry.clone();
+        move |_, args: Variadic<Value>| {
+            if args.len() != 1 {
+                return Err(err("SharedTable.clear expects 1 argument"));
+            }
+            let data = checked_handle(&args[0], &registry)?;
+            do_clear(&registry, &data)
+        }
+    })?;
+    let size_fn = lua.create_function({
+        let registry = registry.clone();
+        move |_, args: Variadic<Value>| {
+            if args.len() != 1 {
+                return Err(err("SharedTable.size expects 1 argument"));
+            }
+            let data = checked_handle(&args[0], &registry)?;
+            let len = lock(&data)?.entries.len();
+            Ok(len)
+        }
+    })?;
+    let is_frozen_fn = lua.create_function({
+        let registry = registry.clone();
+        move |_, args: Variadic<Value>| {
+            if args.len() != 1 {
+                return Err(err("SharedTable.isFrozen expects 1 argument"));
+            }
+            let data = checked_handle(&args[0], &registry)?;
+            let frozen = lock(&data)?.frozen;
+            Ok(frozen)
+        }
+    })?;
+    let increment_fn = lua.create_function({
+        let registry = registry.clone();
+        move |_, args: Variadic<Value>| {
+            if args.len() != 3 {
+                return Err(err("SharedTable.increment expects 3 arguments"));
+            }
+            let data = checked_handle(&args[0], &registry)?;
+            let key = parse_key(&args[1])?;
+            let delta = match &args[2] {
+                Value::Number(n) => *n,
+                Value::Integer(n) => *n as f64,
+                _ => return Err(err("number expected")),
+            };
+            do_increment(&data, key, delta)
+        }
+    })?;
+    let update_fn = lua.create_function({
+        let registry = registry.clone();
+        move |lua, args: Variadic<Value>| {
+            if args.len() != 3 {
+                return Err(err("SharedTable.update expects 3 arguments"));
+            }
+            let data = checked_handle(&args[0], &registry)?;
+            let key = parse_key(&args[1])?;
+            let Value::Function(callback) = &args[2] else {
+                return Err(err("function expected"));
+            };
+            do_update(lua, &registry, &data, key, callback)
+        }
+    })?;
+    let clone_fn = lua.create_function({
+        let registry = registry.clone();
+        move |lua, args: Variadic<Value>| {
+            if args.is_empty() || args.len() > 2 {
+                return Err(err("SharedTable.clone expects 1 or 2 arguments"));
+            }
+            let data = checked_handle(&args[0], &registry)?;
+            let deep = parse_optional_bool(args.get(1))?;
+            let cloned = clone_data(&registry, &data, deep, false, &mut HashMap::new(), 0)?;
+            wrapper_value(lua, &registry, cloned)
+        }
+    })?;
+    let clone_and_freeze_fn = lua.create_function({
+        let registry = registry.clone();
+        move |lua, args: Variadic<Value>| {
+            if args.is_empty() || args.len() > 2 {
+                return Err(err("SharedTable.cloneAndFreeze expects 1 or 2 arguments"));
+            }
+            let data = checked_handle(&args[0], &registry)?;
+            let deep = parse_optional_bool(args.get(1))?;
+            let cloned = clone_data(&registry, &data, deep, true, &mut HashMap::new(), 0)?;
+            wrapper_value(lua, &registry, cloned)
+        }
+    })?;
+    lua.set_app_data(SharedTableMethods {
+        clear: clear_fn.clone(),
+        clone: clone_fn.clone(),
+        clone_and_freeze: clone_and_freeze_fn.clone(),
+        increment: increment_fn.clone(),
+        is_frozen: is_frozen_fn.clone(),
+        size: size_fn.clone(),
+        update: update_fn.clone(),
+    });
+    lib.set("clear", clear_fn)?;
+    lib.set("clone", clone_fn)?;
+    lib.set("cloneAndFreeze", clone_and_freeze_fn)?;
+    lib.set("increment", increment_fn)?;
+    lib.set("isFrozen", is_frozen_fn)?;
+    lib.set("size", size_fn)?;
+    lib.set("update", update_fn)?;
     lib.set_readonly(true);
     lua.globals().set("SharedTable", lib)?;
     super::values::register_codec(
@@ -773,12 +1030,12 @@ fn registry_set(
     Ok(MultiValue::new())
 }
 fn ensure_service(ctx: &super::world::WorldRef, id: &str) -> mlua::Result<()> {
-    let w = ctx.borrow();
-    let n = w
+    let w = std::cell::RefCell::borrow(&**ctx);
+    let class_name = w
         .nodes
-        .get(id)
+        .class_name(id)
         .ok_or_else(|| err("SharedTableRegistry is not in this world"))?;
-    if n.class_name != "SharedTableRegistry" {
+    if class_name != "SharedTableRegistry" {
         return Err(err(
             "SharedTableRegistry method requires SharedTableRegistry",
         ));

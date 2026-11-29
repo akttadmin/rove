@@ -156,23 +156,17 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         )?,
     )?;
 
-    globals.set(
-        "iscclosure",
-        lua.create_function(|_, function: Function| Ok(function.info().what == "C"))?,
-    )?;
-    globals.set(
-        "islclosure",
-        lua.create_function(|_, function: Function| Ok(function.info().what != "C"))?,
-    )?;
-    let clone = lua.create_function(|_, function: Function| function.deep_clone())?;
-    globals.set("clonefunction", clone.clone())?;
-    globals.set("clonefunc", clone)?;
+    vm_closures::install(lua)?;
+    let is_executor_closure: Function = globals.get("isexecutorclosure")?;
+    globals.set("checkclosure", is_executor_closure.clone())?;
+    globals.set("isourclosure", is_executor_closure)?;
 
     let get_upvalue = lua.create_function(|lua, (function, index): (Function, i32)| {
         // Luau pushes the requested upvalue as the result; the name pointer
         // is used only to distinguish an absent slot from a nil-valued slot.
         read_upvalue(lua, function, index)
     })?;
+    mark_executor_closure(lua, &get_upvalue)?;
     globals.set("getupvalue", get_upvalue.clone())?;
 
     let debug: Table = globals.get("debug")?;
@@ -190,6 +184,7 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         }
         _ => Err(err("debug.getinfo expects a function or stack level")),
     })?;
+    mark_executor_closure(lua, &get_info)?;
     debug.set("getinfo", get_info.clone())?;
     debug.set("getfuncinfo", get_info.clone())?;
     debug.set("getfunctioninfo", get_info.clone())?;
@@ -215,17 +210,18 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
         }
         read_upvalue(lua, function, index)
     })?;
+    mark_executor_closure(lua, &debug_get_upvalue)?;
     debug.set("getupvalue", debug_get_upvalue)?;
     let get_upvalues =
         lua.create_function(|lua, function: Function| raw_vm_debug::upvalues(lua, function))?;
+    mark_executor_closure(lua, &get_upvalues)?;
     debug.set("getupvalues", get_upvalues.clone())?;
     debug.set("getupvals", get_upvalues.clone())?;
     debug.set("getupval", get_upvalue.clone())?;
-    globals.set("getupvalues", debug.get::<mlua::Function>("getupvalues")?)?;
-    globals.set("getupvals", debug.get::<mlua::Function>("getupvals")?)?;
-    globals.set("getupval", get_upvalue.clone())?;
-    debug.set(
-        "setupvalue",
+    globals.set("getupvalues", get_upvalues.clone())?;
+    globals.set("getupvals", get_upvalues)?;
+    globals.set("getupval", get_upvalue)?;
+    let setup_value =
         lua.create_function(|lua, (function, index, value): (Function, i32, Value)| {
             if index <= 0 {
                 return Err(err("upvalue indices start at 1"));
@@ -240,16 +236,14 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
                     mlua::ffi::lua_pushboolean(state, if found { 1 } else { 0 });
                 })
             }
-        })?,
-    )?;
-    let setup_value: mlua::Function = debug.get("setupvalue")?;
+        })?;
+    mark_executor_closure(lua, &setup_value)?;
     debug.set("setupvalue", setup_value.clone())?;
     debug.set("setupval", setup_value.clone())?;
-    debug.set("setupvals", setup_value)?;
-    globals.set("setupvalue", debug.get::<mlua::Function>("setupvalue")?)?;
-    globals.set("setupval", debug.get::<mlua::Function>("setupval")?)?;
-    globals.set("setupvals", debug.get::<mlua::Function>("setupvals")?)?;
-    vm_closures::install(lua)?;
+    debug.set("setupvals", setup_value.clone())?;
+    globals.set("setupvalue", setup_value.clone())?;
+    globals.set("setupval", setup_value.clone())?;
+    globals.set("setupvals", setup_value)?;
     raw_vm_debug::install(lua)?;
     Ok(())
 }

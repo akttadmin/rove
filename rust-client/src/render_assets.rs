@@ -3,15 +3,17 @@
 //! only read `rbxasset://` files inside the installed content root.
 //! ids and urls do not get a remote fallback.
 
-use crate::render_projection::{RenderAsset, RenderProjection};
+use crate::render_projection::RenderProjection;
 use base64::Engine;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::{
-    collections::{BTreeSet, HashMap, VecDeque},
+    borrow::Borrow,
+    collections::{HashMap, VecDeque},
     fs::{self, File},
-    io::{self, Read},
+    hash::{Hash, Hasher},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 
 const MAX_TEXTURE_BYTES: usize = 8 * 1024 * 1024;
@@ -23,22 +25,124 @@ const MAX_CACHE_ENTRIES: usize = 256;
 const MAX_VERTICES: usize = 100_000;
 const MAX_FACES: usize = 200_000;
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-struct CacheKey {
-    kind: String,
-    reference: String,
+struct ByteCounter(usize);
+impl Write for ByteCounter {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+    #[inline]
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[inline]
+fn json_encoded_len(value: &Value) -> Result<usize, RenderAssetError> {
+    let mut counter = ByteCounter(0);
+    serde_json::to_writer(&mut counter, value)
+        .map_err(|_| RenderAssetError::InvalidAsset("response cannot be serialized"))?;
+    Ok(counter.0)
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+struct AllowedAsset {
+    kind: &'static str,
+    reference: Box<str>,
     weight: Option<u16>,
     style: Option<u8>,
 }
 
+#[derive(Clone, Debug)]
+struct CacheKey {
+    kind: &'static str,
+    reference: Arc<str>,
+    weight: Option<u16>,
+    style: Option<u8>,
+}
+
+impl CacheKey {
+    #[inline]
+    fn tuple(&self) -> (&str, &str, Option<u16>, Option<u8>) {
+        (self.kind, &self.reference, self.weight, self.style)
+    }
+}
+
+impl PartialEq for CacheKey {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.tuple() == other.tuple()
+    }
+}
+impl Eq for CacheKey {}
+impl Hash for CacheKey {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.tuple().hash(state);
+    }
+}
+
+trait KeyLookup {
+    fn tuple(&self) -> (&str, &str, Option<u16>, Option<u8>);
+}
+impl KeyLookup for CacheKey {
+    #[inline]
+    fn tuple(&self) -> (&str, &str, Option<u16>, Option<u8>) {
+        CacheKey::tuple(self)
+    }
+}
+struct BorrowedKey<'a>(&'a str, &'a str, Option<u16>, Option<u8>);
+impl KeyLookup for BorrowedKey<'_> {
+    #[inline]
+    fn tuple(&self) -> (&str, &str, Option<u16>, Option<u8>) {
+        (self.0, self.1, self.2, self.3)
+    }
+}
+impl PartialEq for dyn KeyLookup + '_ {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.tuple() == other.tuple()
+    }
+}
+impl Eq for dyn KeyLookup + '_ {}
+impl Hash for dyn KeyLookup + '_ {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.tuple().hash(state);
+    }
+}
+impl<'a> Borrow<dyn KeyLookup + 'a> for CacheKey {
+    #[inline]
+    fn borrow(&self) -> &(dyn KeyLookup + 'a) {
+        self
+    }
+}
+
+enum CachedPayload {
+    Json(Value),
+    // Retain raw numeric slices (8 B / 4 B per element) instead of `serde_json::Value`
+    // arrays (32 B per element), cutting cached mesh RAM >5x with zero Vec slack.
+    Mesh(DecodedMesh),
+}
+
+impl CachedPayload {
+    fn to_response_value(&self) -> Value {
+        match self {
+            Self::Json(value) => value.clone(),
+            Self::Mesh(mesh) => mesh.response_value(),
+        }
+    }
+}
+
 struct CacheValue {
-    value: Value,
+    payload: CachedPayload,
     encoded_bytes: usize,
 }
 
 #[derive(Default)]
 struct State {
-    allowed: BTreeSet<RenderAsset>,
+    allowed: Vec<AllowedAsset>,
     cache: HashMap<CacheKey, CacheValue>,
     recency: VecDeque<CacheKey>,
     cache_bytes: usize,
@@ -109,8 +213,58 @@ impl RenderAssetStore {
             .state
             .lock()
             .map_err(|_| RenderAssetError::CachePoisoned)?;
-        state.allowed.clone_from(projection.assets());
+        let assets = projection.assets();
+        state.allowed.clear();
+        if state.allowed.capacity() < assets.len() {
+            state.allowed.reserve(assets.len());
+        }
+        // `projection.assets()` is a `BTreeSet<RenderAsset>`, so items arrive in
+        // strictly sorted `(kind, reference, weight, style)` order.
+        for asset in assets {
+            state.allowed.push(AllowedAsset {
+                kind: asset.kind,
+                reference: asset.reference.as_str().into(),
+                weight: asset.weight,
+                style: asset.style,
+            });
+        }
+        let target_cap = state.allowed.len().max(16);
+        if state.allowed.capacity() > target_cap.saturating_mul(4) {
+            state.allowed.shrink_to(target_cap);
+        }
         Ok(())
+    }
+
+    /// Clear all cached decoded assets and release excess map/queue capacity.
+    pub fn clear_cache(&self) -> Result<(), RenderAssetError> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| RenderAssetError::CachePoisoned)?;
+        state.cache.clear();
+        state.cache.shrink_to(0);
+        state.recency.clear();
+        state.recency.shrink_to(0);
+        state.cache_bytes = 0;
+        Ok(())
+    }
+
+    /// Number of currently cached assets.
+    pub fn cached_len(&self) -> Result<usize, RenderAssetError> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| RenderAssetError::CachePoisoned)?;
+        Ok(state.cache.len())
+    }
+
+    /// Approximate encoded byte footprint of currently cached assets.
+    pub fn cached_bytes(&self) -> Result<usize, RenderAssetError> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| RenderAssetError::CachePoisoned)?;
+        Ok(state.cache_bytes)
     }
 
     /// Resolve one permitted asset to the JSON shape consumed by the UI.
@@ -122,30 +276,49 @@ impl RenderAssetStore {
         weight: Option<u16>,
         style: Option<u8>,
     ) -> Result<Value, RenderAssetError> {
-        let key = make_key(kind, reference, weight, style)?;
+        let (canonical_kind, weight, style) = validate_request(kind, reference, weight, style)?;
         {
             let mut state = self
                 .state
                 .lock()
                 .map_err(|_| RenderAssetError::CachePoisoned)?;
-            if !is_allowed(&state.allowed, &key) {
+            if !is_allowed(&state.allowed, canonical_kind, reference, weight, style) {
                 return Err(RenderAssetError::NotReferenced);
             }
-            if let Some(value) = state.cache.get(&key).map(|v| v.value.clone()) {
-                touch(&mut state.recency, &key);
+            let lookup = BorrowedKey(canonical_kind, reference, weight, style);
+            if let Some(value) = state
+                .cache
+                .get(&lookup as &dyn KeyLookup)
+                .map(|v| v.payload.to_response_value())
+            {
+                touch_borrowed(
+                    &mut state.recency,
+                    canonical_kind,
+                    reference,
+                    weight,
+                    style,
+                );
                 return Ok(value);
             }
         }
 
-        let value = match key.kind.as_str() {
-            "texture" => self.load_texture(&key.reference)?,
-            "mesh" => self.load_mesh(&key.reference)?,
-            "font" => self.load_font(&key.reference, key.weight.unwrap(), key.style.unwrap())?,
+        let (payload, response) = match canonical_kind {
+            "texture" => {
+                let value = self.load_texture(reference)?;
+                (CachedPayload::Json(value.clone()), value)
+            }
+            "mesh" => {
+                let mesh = self.load_mesh(reference)?;
+                let response = mesh.response_value();
+                (CachedPayload::Mesh(mesh), response)
+            }
+            "font" => {
+                let value = self.load_font(reference, weight.unwrap(), style.unwrap())?;
+                (CachedPayload::Json(value.clone()), value)
+            }
             _ => return Err(RenderAssetError::InvalidRequest("unsupported kind")),
         };
-        let encoded_bytes = serde_json::to_vec(&value)
-            .map_err(|_| RenderAssetError::InvalidAsset("response cannot be serialized"))?
-            .len();
+        let encoded_bytes = json_encoded_len(&response)?;
         if encoded_bytes > MAX_DECODED_RESPONSE_BYTES || encoded_bytes > self.max_cache_bytes {
             return Err(RenderAssetError::TooLarge);
         }
@@ -154,19 +327,25 @@ impl RenderAssetStore {
             .lock()
             .map_err(|_| RenderAssetError::CachePoisoned)?;
         // The projection may have changed while disk data was being read.
-        if !is_allowed(&state.allowed, &key) {
+        if !is_allowed(&state.allowed, canonical_kind, reference, weight, style) {
             return Err(RenderAssetError::NotReferenced);
         }
+        let key = CacheKey {
+            kind: canonical_kind,
+            reference: Arc::from(reference),
+            weight,
+            style,
+        };
         insert_cache(
             &mut state,
             key,
             CacheValue {
-                value: value.clone(),
+                payload,
                 encoded_bytes,
             },
             self.max_cache_bytes,
         );
-        Ok(value)
+        Ok(response)
     }
 
     fn load_texture(&self, reference: &str) -> Result<Value, RenderAssetError> {
@@ -187,23 +366,15 @@ impl RenderAssetStore {
                 ));
             }
         }
-        Ok(
-            json!({"ok":true,"mime":mime,"data":base64::engine::general_purpose::STANDARD.encode(raw)}),
-        )
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&raw);
+        drop(raw);
+        Ok(json!({"ok":true,"mime":mime,"data":encoded}))
     }
 
-    fn load_mesh(&self, reference: &str) -> Result<Value, RenderAssetError> {
+    fn load_mesh(&self, reference: &str) -> Result<DecodedMesh, RenderAssetError> {
         let path = self.local_path(reference, AssetKind::Mesh)?;
         let raw = read_bounded(&path, MAX_MESH_BYTES)?;
-        let mesh = decode_mesh(&raw)?.value();
-        let value = json!({"ok":true,"mesh":mesh});
-        let bytes = serde_json::to_vec(&value)
-            .map_err(|_| RenderAssetError::InvalidAsset("mesh serialization failed"))?
-            .len();
-        if bytes > MAX_DECODED_RESPONSE_BYTES {
-            return Err(RenderAssetError::TooLarge);
-        }
-        Ok(value)
+        decode_mesh(&raw)
     }
 
     fn load_font(
@@ -216,19 +387,21 @@ impl RenderAssetStore {
         let family_raw = read_bounded(&family_path, MAX_FAMILY_BYTES)?;
         let faces = crate::engine_services::decode_font_family(&family_raw)
             .map_err(RenderAssetError::InvalidAsset)?;
+        drop(family_raw);
         let face = crate::engine_services::select_font_face(&faces, weight, style == 1).ok_or(
             RenderAssetError::InvalidAsset("font family has no usable faces"),
         )?;
-        let face_ref = face.asset_id.clone();
         let actual_weight = face.weight;
         let actual_style = u8::from(face.italic);
-        let font_path = self.local_path(&face_ref, AssetKind::Font)?;
+        let font_path = self.local_path(&face.asset_id, AssetKind::Font)?;
+        drop(faces);
         let raw = read_bounded(&font_path, MAX_FONT_BYTES)?;
         let mime = crate::engine_services::validate_font_bytes(&raw)
             .map_err(RenderAssetError::InvalidAsset)?;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&raw);
+        drop(raw);
         Ok(
-            json!({"ok":true,"mime":mime,"data":base64::engine::general_purpose::STANDARD.encode(raw),
-                  "weight":actual_weight,"style":actual_style}),
+            json!({"ok":true,"mime":mime,"data":encoded,"weight":actual_weight,"style":actual_style}),
         )
     }
 
@@ -291,81 +464,101 @@ fn normalize_local_reference(reference: &str, kind: AssetKind) -> Result<&str, R
     Ok(path)
 }
 
-fn make_key(
+fn validate_request(
     kind: &str,
     reference: &str,
     weight: Option<u16>,
     style: Option<u8>,
-) -> Result<CacheKey, RenderAssetError> {
-    let asset_kind = match kind {
-        "mesh" => AssetKind::Mesh,
-        "texture" => AssetKind::Texture,
-        "font" => AssetKind::FontFamily,
+) -> Result<(&'static str, Option<u16>, Option<u8>), RenderAssetError> {
+    let (canonical_kind, asset_kind) = match kind {
+        "mesh" => ("mesh", AssetKind::Mesh),
+        "texture" => ("texture", AssetKind::Texture),
+        "font" => ("font", AssetKind::FontFamily),
         _ => return Err(RenderAssetError::InvalidRequest("unsupported kind")),
     };
-    let path = normalize_local_reference(reference, asset_kind)?;
-    if kind == "font" {
+    let _ = normalize_local_reference(reference, asset_kind)?;
+    if canonical_kind == "font" {
         let weight = weight.ok_or(RenderAssetError::InvalidRequest("font weight required"))?;
         let style = style.ok_or(RenderAssetError::InvalidRequest("font style required"))?;
         if !(100..=900).contains(&weight) || weight % 100 != 0 || style > 1 {
             return Err(RenderAssetError::InvalidRequest("invalid font descriptor"));
         }
-        Ok(CacheKey {
-            kind: kind.to_owned(),
-            reference: format!("rbxasset://{path}"),
-            weight: Some(weight),
-            style: Some(style),
-        })
+        Ok((canonical_kind, Some(weight), Some(style)))
     } else {
         if weight.is_some() || style.is_some() {
             return Err(RenderAssetError::InvalidRequest(
                 "font options require font kind",
             ));
         }
-        Ok(CacheKey {
-            kind: kind.to_owned(),
-            reference: format!("rbxasset://{path}"),
-            weight: None,
-            style: None,
+        Ok((canonical_kind, None, None))
+    }
+}
+
+#[inline]
+fn is_allowed(
+    allowed: &[AllowedAsset],
+    kind: &'static str,
+    reference: &str,
+    weight: Option<u16>,
+    style: Option<u8>,
+) -> bool {
+    allowed
+        .binary_search_by(|item| {
+            item.kind
+                .cmp(kind)
+                .then_with(|| item.reference.as_ref().cmp(reference))
+                .then_with(|| item.weight.cmp(&weight))
+                .then_with(|| item.style.cmp(&style))
         })
-    }
+        .is_ok()
 }
 
-fn is_allowed(allowed: &BTreeSet<RenderAsset>, key: &CacheKey) -> bool {
-    allowed.contains(&RenderAsset {
-        kind: match key.kind.as_str() {
-            "mesh" => "mesh",
-            "texture" => "texture",
-            _ => "font",
-        },
-        reference: key.reference.clone(),
-        weight: key.weight,
-        style: key.style,
-    })
-}
-
-fn touch(order: &mut VecDeque<CacheKey>, key: &CacheKey) {
-    if let Some(index) = order.iter().position(|item| item == key) {
-        order.remove(index);
+fn touch_borrowed(
+    order: &mut VecDeque<CacheKey>,
+    kind: &'static str,
+    reference: &str,
+    weight: Option<u16>,
+    style: Option<u8>,
+) {
+    let target = (kind, reference, weight, style);
+    if order.back().is_some_and(|item| item.tuple() == target) {
+        return;
     }
-    order.push_back(key.clone());
+    if let Some(index) = order.iter().position(|item| item.tuple() == target) {
+        if let Some(existing) = order.remove(index) {
+            order.push_back(existing);
+        }
+    }
 }
 
 fn insert_cache(state: &mut State, key: CacheKey, value: CacheValue, max_bytes: usize) {
     if let Some(old) = state.cache.remove(&key) {
-        state.cache_bytes -= old.encoded_bytes;
+        state.cache_bytes = state.cache_bytes.saturating_sub(old.encoded_bytes);
     }
     if let Some(index) = state.recency.iter().position(|item| item == &key) {
         state.recency.remove(index);
     }
+    let mut evicted = false;
     while !state.cache.is_empty()
-        && (state.cache_bytes + value.encoded_bytes > max_bytes
+        && (state.cache_bytes.saturating_add(value.encoded_bytes) > max_bytes
             || state.cache.len() >= MAX_CACHE_ENTRIES)
     {
         if let Some(old_key) = state.recency.pop_front() {
             if let Some(old) = state.cache.remove(&old_key) {
-                state.cache_bytes -= old.encoded_bytes;
+                state.cache_bytes = state.cache_bytes.saturating_sub(old.encoded_bytes);
+                evicted = true;
             }
+        } else {
+            break;
+        }
+    }
+    if evicted {
+        let min_cap = (state.cache.len() + 1).max(8);
+        if state.cache.capacity() > min_cap.saturating_mul(4) {
+            state.cache.shrink_to(min_cap);
+        }
+        if state.recency.capacity() > min_cap.saturating_mul(4) {
+            state.recency.shrink_to(min_cap);
         }
     }
     state.cache_bytes += value.encoded_bytes;
@@ -419,16 +612,42 @@ fn image_info(raw: &[u8]) -> Result<(&'static str, Option<u32>, Option<u32>), Re
 }
 
 struct DecodedMesh {
-    positions: Vec<f64>,
-    normals: Vec<f64>,
-    uv: Vec<f64>,
-    indices: Vec<u32>,
-    version: String,
+    positions: Box<[f64]>,
+    normals: Box<[f64]>,
+    uv: Box<[f64]>,
+    indices: Box<[u32]>,
+    version: Box<str>,
     skinned: bool,
 }
+
 impl DecodedMesh {
-    fn value(self) -> Value {
-        json!({"positions":self.positions,"normals":self.normals,"uv":self.uv,"indices":self.indices,"version":self.version,"skinned":self.skinned})
+    fn mesh_value(&self) -> Value {
+        let f64_vec = |slice: &[f64]| -> Value {
+            let mut out = Vec::with_capacity(slice.len());
+            for &n in slice {
+                out.push(Value::from(n));
+            }
+            Value::Array(out)
+        };
+        let mut indices = Vec::with_capacity(self.indices.len());
+        for &idx in &*self.indices {
+            indices.push(Value::from(idx));
+        }
+        let mut mesh = Map::with_capacity(6);
+        mesh.insert("positions".into(), f64_vec(&self.positions));
+        mesh.insert("normals".into(), f64_vec(&self.normals));
+        mesh.insert("uv".into(), f64_vec(&self.uv));
+        mesh.insert("indices".into(), Value::Array(indices));
+        mesh.insert("version".into(), Value::String((*self.version).to_owned()));
+        mesh.insert("skinned".into(), Value::Bool(self.skinned));
+        Value::Object(mesh)
+    }
+
+    fn response_value(&self) -> Value {
+        let mut root = Map::with_capacity(2);
+        root.insert("ok".into(), Value::Bool(true));
+        root.insert("mesh".into(), self.mesh_value());
+        Value::Object(root)
     }
 }
 
@@ -466,50 +685,19 @@ fn decode_mesh_v1(version: &str, body: &[u8]) -> Result<DecodedMesh, RenderAsset
         .and_then(|s| s.trim().parse::<usize>().ok())
         .filter(|n| *n > 0 && *n <= MAX_FACES)
         .ok_or(RenderAssetError::InvalidAsset("invalid mesh face count"))?;
-    let vectors = parse_vectors(&body[newline + 1..])?;
-    if vectors.len()
-        != face_count
-            .checked_mul(9)
-            .ok_or(RenderAssetError::TooLarge)?
-    {
-        return Err(RenderAssetError::InvalidAsset(
-            "mesh vertex data count mismatch",
-        ));
-    }
+    let expected_vectors = face_count
+        .checked_mul(9)
+        .ok_or(RenderAssetError::TooLarge)?;
+    let text = std::str::from_utf8(&body[newline + 1..])
+        .map_err(|_| RenderAssetError::InvalidAsset("mesh text is not UTF-8"))?;
+
+    let is_v100 = version == "version 1.00";
     let mut positions = Vec::with_capacity(face_count * 9);
     let mut normals = Vec::with_capacity(face_count * 9);
     let mut uv = Vec::with_capacity(face_count * 6);
-    let mut indices = Vec::with_capacity(face_count * 3);
-    for face in 0..face_count {
-        for corner in 0..3 {
-            let base = face * 9 + corner * 3;
-            let mut p = vectors[base];
-            if version == "version 1.00" {
-                for n in &mut p {
-                    *n *= 0.5;
-                }
-            }
-            positions.extend(p);
-            normals.extend(vectors[base + 1]);
-            uv.extend([
-                vectors[base + 2][0],
-                if version == "version 1.00" {
-                    1.0 - vectors[base + 2][1]
-                } else {
-                    vectors[base + 2][1]
-                },
-            ]);
-            indices.push((face * 3 + corner) as u32);
-        }
-    }
-    finish_mesh(version, positions, normals, uv, indices, false)
-}
-
-fn parse_vectors(raw: &[u8]) -> Result<Vec<[f64; 3]>, RenderAssetError> {
-    let text = std::str::from_utf8(raw)
-        .map_err(|_| RenderAssetError::InvalidAsset("mesh text is not UTF-8"))?;
     let mut rest = text;
-    let mut result = Vec::new();
+    let mut vector_index = 0usize;
+
     while let Some(open) = rest.find('[') {
         if !rest[..open].trim().is_empty() {
             return Err(RenderAssetError::InvalidAsset("unexpected mesh text"));
@@ -518,23 +706,25 @@ fn parse_vectors(raw: &[u8]) -> Result<Vec<[f64; 3]>, RenderAssetError> {
         let close = after
             .find(']')
             .ok_or(RenderAssetError::InvalidAsset("truncated mesh vector"))?;
-        let parts: Vec<_> = after[..close].split(',').map(str::trim).collect();
-        if parts.len() != 3 {
-            return Err(RenderAssetError::InvalidAsset("invalid mesh vector"));
-        }
-        let mut values = [0.0; 3];
-        for (index, token) in parts.iter().enumerate() {
-            values[index] = token
-                .parse::<f64>()
-                .map_err(|_| RenderAssetError::InvalidAsset("invalid mesh number"))?;
-            if !values[index].is_finite() || values[index].abs() > 1e8 {
-                return Err(RenderAssetError::InvalidAsset(
-                    "mesh coordinate out of range",
-                ));
+        let values = parse_vec3_tokens(&after[..close])?;
+        if vector_index < expected_vectors {
+            match vector_index % 3 {
+                0 => {
+                    if is_v100 {
+                        positions.extend([values[0] * 0.5, values[1] * 0.5, values[2] * 0.5]);
+                    } else {
+                        positions.extend(values);
+                    }
+                }
+                1 => normals.extend(values),
+                _ => {
+                    let v = if is_v100 { 1.0 - values[1] } else { values[1] };
+                    uv.extend([values[0], v]);
+                }
             }
         }
-        result.push(values);
-        if result.len() > MAX_FACES * 9 {
+        vector_index += 1;
+        if vector_index > MAX_FACES * 9 {
             return Err(RenderAssetError::TooLarge);
         }
         rest = &after[close + 1..];
@@ -542,7 +732,40 @@ fn parse_vectors(raw: &[u8]) -> Result<Vec<[f64; 3]>, RenderAssetError> {
     if !rest.trim().is_empty() {
         return Err(RenderAssetError::InvalidAsset("unexpected mesh text"));
     }
-    Ok(result)
+    if vector_index != expected_vectors {
+        return Err(RenderAssetError::InvalidAsset(
+            "mesh vertex data count mismatch",
+        ));
+    }
+
+    let vertex_count = (face_count * 3) as u32;
+    let indices: Vec<u32> = (0..vertex_count).collect();
+    finish_mesh(version, positions, normals, uv, indices, false)
+}
+
+#[inline]
+fn parse_vec3_tokens(slice: &str) -> Result<[f64; 3], RenderAssetError> {
+    let mut split = slice.split(',');
+    let mut values = [0.0; 3];
+    for slot in &mut values {
+        let token = split
+            .next()
+            .ok_or(RenderAssetError::InvalidAsset("invalid mesh vector"))?
+            .trim();
+        let n = token
+            .parse::<f64>()
+            .map_err(|_| RenderAssetError::InvalidAsset("invalid mesh number"))?;
+        if !n.is_finite() || n.abs() > 1e8 {
+            return Err(RenderAssetError::InvalidAsset(
+                "mesh coordinate out of range",
+            ));
+        }
+        *slot = n;
+    }
+    if split.next().is_some() {
+        return Err(RenderAssetError::InvalidAsset("invalid mesh vector"));
+    }
+    Ok(values)
 }
 
 fn decode_mesh_v2(body: &[u8], version: &str) -> Result<DecodedMesh, RenderAssetError> {
@@ -669,17 +892,23 @@ fn decode_mesh_records(
     }
     let mut end = faces;
     if lods > 0 {
-        let offsets: Vec<usize> = (0..lods)
-            .map(|i| le_u32(body, lod_start + i * 4).map(|n| n as usize))
-            .collect::<Result<_, _>>()?;
-        if offsets[0] != 0
-            || offsets.windows(2).any(|w| w[0] > w[1])
-            || *offsets.last().unwrap() > faces
-        {
+        let first = le_u32(body, lod_start)? as usize;
+        if first != 0 {
             return Err(RenderAssetError::InvalidAsset("invalid mesh LOD ranges"));
         }
-        if lods > 1 {
-            end = offsets[1];
+        let mut prev = first;
+        for i in 1..lods {
+            let cur = le_u32(body, lod_start + i * 4)? as usize;
+            if cur < prev {
+                return Err(RenderAssetError::InvalidAsset("invalid mesh LOD ranges"));
+            }
+            if i == 1 {
+                end = cur;
+            }
+            prev = cur;
+        }
+        if prev > faces {
+            return Err(RenderAssetError::InvalidAsset("invalid mesh LOD ranges"));
         }
     }
     let mut positions = Vec::with_capacity(vertices * 3);
@@ -688,13 +917,13 @@ fn decode_mesh_records(
     for i in 0..vertices {
         let off = header + i * stride;
         for c in 0..3 {
-            positions.push(f32_at(body, off + c * 4)? as f64);
+            positions.push(f32_at(body, off + c * 4)?);
         }
         for c in 0..3 {
-            normals.push(f32_at(body, off + 12 + c * 4)? as f64);
+            normals.push(f32_at(body, off + 12 + c * 4)?);
         }
         for c in 0..2 {
-            uv.push(f32_at(body, off + 24 + c * 4)? as f64);
+            uv.push(f32_at(body, off + 24 + c * 4)?);
         }
     }
     let mut indices = Vec::with_capacity(end * 3);
@@ -728,11 +957,11 @@ fn finish_mesh(
         return Err(RenderAssetError::InvalidAsset("invalid decoded mesh"));
     }
     Ok(DecodedMesh {
-        positions,
-        normals,
-        uv,
-        indices,
-        version: version.to_owned(),
+        positions: positions.into_boxed_slice(),
+        normals: normals.into_boxed_slice(),
+        uv: uv.into_boxed_slice(),
+        indices: indices.into_boxed_slice(),
+        version: version.into(),
         skinned,
     })
 }
@@ -873,7 +1102,7 @@ mod tests {
         assert_eq!(mesh.positions.len(), 9);
         assert_eq!(mesh.normals.len(), 9);
         assert_eq!(mesh.uv.len(), 6);
-        assert_eq!(mesh.indices, vec![0, 1, 2]);
+        assert_eq!(&*mesh.indices, &[0, 1, 2]);
         let mut v2 = b"version 2.00\n".to_vec();
         v2.extend_from_slice(&12u16.to_le_bytes());
         v2.extend_from_slice(&36u8.to_le_bytes());
@@ -894,9 +1123,9 @@ mod tests {
             v2.extend_from_slice(&i.to_le_bytes());
         }
         let mesh = decode_mesh(&v2).unwrap();
-        assert_eq!(mesh.version, "version 2.00");
+        assert_eq!(&*mesh.version, "version 2.00");
         assert_eq!(mesh.positions.len(), 9);
-        assert_eq!(mesh.indices, vec![0, 1, 2]);
+        assert_eq!(&*mesh.indices, &[0, 1, 2]);
     }
 
     #[test]
@@ -927,7 +1156,7 @@ mod tests {
         v3.extend_from_slice(&3u32.to_le_bytes());
         v3.extend_from_slice(&1u32.to_le_bytes());
         v3.extend(vertex_block(36));
-        assert_eq!(decode_mesh(&v3).unwrap().indices, vec![0, 1, 2]);
+        assert_eq!(&*decode_mesh(&v3).unwrap().indices, &[0, 1, 2]);
 
         let mut v4 = b"version 4.00\n".to_vec();
         v4.extend_from_slice(&24u16.to_le_bytes());
@@ -940,7 +1169,7 @@ mod tests {
         v4.extend_from_slice(&0u16.to_le_bytes());
         v4.extend_from_slice(&[0, 0]);
         v4.extend(vertex_block(40));
-        assert_eq!(decode_mesh(&v4).unwrap().version, "version 4.00");
+        assert_eq!(&*decode_mesh(&v4).unwrap().version, "version 4.00");
 
         let mut v5 = b"version 5.00\n".to_vec();
         v5.extend_from_slice(&32u16.to_le_bytes());
@@ -955,7 +1184,7 @@ mod tests {
         v5.extend_from_slice(&0u32.to_le_bytes());
         v5.extend_from_slice(&0u32.to_le_bytes());
         v5.extend(vertex_block(40));
-        assert_eq!(decode_mesh(&v5).unwrap().version, "version 5.00");
+        assert_eq!(&*decode_mesh(&v5).unwrap().version, "version 5.00");
     }
 
     #[test]
@@ -989,5 +1218,100 @@ mod tests {
         assert_eq!(result["mime"], "font/ttf");
         assert_eq!(result["weight"], 400);
         assert_eq!(result["style"], 0);
+    }
+
+    #[test]
+    fn mesh_cache_preserves_response_parity_and_reclaims_capacity_on_eviction_and_clear() {
+        let root = TempRoot::new();
+        fs::create_dir_all(root.0.join("avatar")).unwrap();
+        fs::create_dir_all(root.0.join("textures")).unwrap();
+        let v1 =
+            b"version 1.00\n1\n[2,4,6][0,0,1][0.25,0.25,0][2,0,0][0,0,1][1,0,0][0,2,0][0,0,1][0,1,0]";
+        fs::write(root.0.join("avatar/head.mesh"), v1).unwrap();
+
+        let mut png = vec![0u8; 33];
+        png[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        png[12..16].copy_from_slice(b"IHDR");
+        png[16..20].copy_from_slice(&1u32.to_be_bytes());
+        png[20..24].copy_from_slice(&1u32.to_be_bytes());
+        png[24] = 8;
+        png[25] = 2;
+        for i in 0..80 {
+            fs::write(root.0.join(format!("textures/t{i}.png")), &png).unwrap();
+        }
+
+        let mut parts = vec![json!({
+            "id": "m",
+            "class": "MeshPart",
+            "mesh": {"id": "rbxasset://avatar/head.mesh", "texture": ""},
+            "appearance": {}
+        })];
+        for i in 0..80 {
+            parts.push(json!({
+                "id": format!("p{i}"),
+                "class": "MeshPart",
+                "mesh": {"id": "", "texture": ""},
+                "appearance": {"colorMap": format!("rbxasset://textures/t{i}.png")}
+            }));
+        }
+        let full_proj = project_frame(json!({
+            "version": 2,
+            "sequence": 1,
+            "parts": parts,
+            "gui": [],
+            "players": []
+        }))
+        .unwrap();
+
+        let store = RenderAssetStore::new(&root.0, 64 * 1024).unwrap();
+        store.observe(&full_proj).unwrap();
+
+        let first_mesh = store
+            .get("mesh", "rbxasset://avatar/head.mesh", None, None)
+            .unwrap();
+        // Remove file on disk to prove the second read comes from the compact cache.
+        fs::remove_file(root.0.join("avatar/head.mesh")).unwrap();
+        let cached_mesh = store
+            .get("mesh", "rbxasset://avatar/head.mesh", None, None)
+            .unwrap();
+        assert_eq!(first_mesh, cached_mesh);
+        assert_eq!(cached_mesh["mesh"]["positions"][0], 1.0);
+        assert_eq!(cached_mesh["mesh"]["uv"][1], 0.75);
+        assert_eq!(
+            json_encoded_len(&first_mesh).unwrap(),
+            serde_json::to_vec(&first_mesh).unwrap().len()
+        );
+
+        for i in 0..80 {
+            let _ = store
+                .get(
+                    "texture",
+                    &format!("rbxasset://textures/t{i}.png"),
+                    None,
+                    None,
+                )
+                .unwrap();
+        }
+        assert!(store.cached_len().unwrap() > 1);
+        assert!(store.cached_bytes().unwrap() <= 64 * 1024);
+
+        // Shrink `allowed` when observing an empty frame.
+        let empty_proj = project_frame(json!({
+            "version": 2,
+            "sequence": 2,
+            "parts": [],
+            "gui": [],
+            "players": []
+        }))
+        .unwrap();
+        store.observe(&empty_proj).unwrap();
+        assert!(store.state.lock().unwrap().allowed.capacity() <= 64);
+
+        store.clear_cache().unwrap();
+        assert_eq!(store.cached_len().unwrap(), 0);
+        assert_eq!(store.cached_bytes().unwrap(), 0);
+        let state = store.state.lock().unwrap();
+        assert_eq!(state.cache.capacity(), 0);
+        assert_eq!(state.recency.capacity(), 0);
     }
 }

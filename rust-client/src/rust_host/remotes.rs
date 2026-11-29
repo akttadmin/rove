@@ -102,6 +102,28 @@ fn record_remote_diagnostic(lua: &Lua, text: &str) {
     let _ = super::source_helpers::record_host_warning(lua, text);
 }
 
+#[derive(Default)]
+struct ByteCountWriter {
+    bytes: usize,
+}
+
+impl std::io::Write for ByteCountWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.bytes = self.bytes.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(super) fn json_encoded_len(value: &Json) -> usize {
+    let mut counter = ByteCountWriter::default();
+    let _ = serde_json::to_writer(&mut counter, value);
+    counter.bytes
+}
+
 fn validate_remote_arguments(
     ctx: &WorldRef,
     values: &[Json],
@@ -129,7 +151,7 @@ fn validate_remote_arguments(
                 reason: "invalid or unavailable Remote Instance reference".to_owned(),
             }));
         }
-        bytes = bytes.saturating_add(value.to_string().len());
+        bytes = bytes.saturating_add(json_encoded_len(value));
         if bytes > MAX_ARGUMENT_BYTES {
             return Err((index + 1, RemoteJsonFailure {
                 path: "$".to_owned(),
@@ -206,7 +228,7 @@ fn normalize_received_remote_arguments(
         ));
     }
     let encoded_bytes = values.iter().fold(0usize, |total, value| {
-        total.saturating_add(value.to_string().len())
+        total.saturating_add(json_encoded_len(value))
     });
     if encoded_bytes > MAX_ARGUMENT_BYTES {
         return Err((
@@ -272,11 +294,13 @@ fn error(message: impl Into<String>) -> mlua::Error {
 }
 fn node_info(ctx: &WorldRef, id: &str) -> mlua::Result<(String, bool, bool)> {
     let world = ctx.borrow();
-    let node = world
+    let class_name = world
         .nodes
-        .get(id)
+        .class_name(id)
         .ok_or_else(|| error("Instance is not present in this world"))?;
-    Ok((node.class_name.clone(), node.server_owned, node.destroyed))
+    let server_owned = world.nodes.server_owned(id).unwrap_or(false);
+    let destroyed = !world.nodes.is_live(id);
+    Ok((class_name.to_owned(), server_owned, destroyed))
 }
 fn received_node(ctx: &WorldRef, id: &str, expected: &[&str]) -> mlua::Result<()> {
     let (class, server_owned, destroyed) = node_info(ctx, id)?;
@@ -290,11 +314,7 @@ fn received_node(ctx: &WorldRef, id: &str, expected: &[&str]) -> mlua::Result<()
 }
 fn received_instance(ctx: &WorldRef, id: &str) -> mlua::Result<()> {
     let world = ctx.borrow();
-    let node = world
-        .nodes
-        .get(id)
-        .ok_or_else(|| error("Remote argument Instance was not received"))?;
-    if node.destroyed || !node.server_owned {
+    if !world.nodes.is_live(id) || world.nodes.server_owned(id) != Some(true) {
         return Err(error("Remote argument Instance was not received"));
     }
     Ok(())
@@ -352,7 +372,7 @@ fn encode_remote(
             let json = values::to_json(lua, value)?;
             let mut supported_items = MAX_ITEMS;
             validate_remote_json(&json, depth, &mut supported_items)?;
-            let size = json.to_string().len();
+            let size = json_encoded_len(&json);
             if size > budget.bytes_left {
                 return Err(error("Remote argument exceeds byte limit"));
             }
@@ -368,6 +388,12 @@ fn encode_table(
     depth: usize,
     budget: &mut Budget,
 ) -> mlua::Result<Json> {
+    #[derive(PartialEq, Eq, Hash)]
+    enum DictKey {
+        Text(String),
+        BytesHex(String),
+    }
+
     let pointer = table.to_pointer() as usize;
     if !budget.ancestors.insert(pointer) {
         return Err(error("tables cannot be cyclic"));
@@ -394,7 +420,7 @@ fn encode_table(
             let mut seen = HashSet::new();
             for pair in table.clone().pairs::<Value, Value>() {
                 let (key, value) = pair?;
-                let encoded_key = match key {
+                let (unique, encoded_key) = match key {
                     Value::String(s) => {
                         let bytes = s.as_bytes();
                         if bytes.len() > budget.bytes_left {
@@ -402,21 +428,32 @@ fn encode_table(
                         }
                         budget.bytes_left -= bytes.len();
                         match std::str::from_utf8(&bytes) {
-                            Ok(text) => Json::String(text.to_owned()),
+                            Ok(text) => {
+                                let owned = text.to_owned();
+                                (DictKey::Text(owned.clone()), Json::String(owned))
+                            }
                             Err(_) => {
-                                json!({"$bytes_hex": bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()})
+                                let hex: String =
+                                    bytes.iter().map(|b| format!("{b:02x}")).collect();
+                                (
+                                    DictKey::BytesHex(hex.clone()),
+                                    json!({"$bytes_hex": hex}),
+                                )
                             }
                         }
                     }
-                    Value::Integer(n) => Json::String(n.to_string()),
+                    Value::Integer(n) => {
+                        let s = n.to_string();
+                        (DictKey::Text(s.clone()), Json::String(s))
+                    }
                     Value::Number(n)
                         if n.is_finite() && n >= i64::MIN as f64 && n < i64::MAX as f64 =>
                     {
-                        Json::String((n as i64).to_string())
+                        let s = (n as i64).to_string();
+                        (DictKey::Text(s.clone()), Json::String(s))
                     }
                     _ => return Err(error("Remote dictionary key datatype is not yet supported")),
                 };
-                let unique = encoded_key.to_string();
                 if !seen.insert(unique) {
                     return Err(error(
                         "Remote dictionary keys collide after string conversion",
@@ -673,7 +710,11 @@ fn effect_bytes(ctx: &WorldRef, key: &str) -> usize {
         .effects
         .get(key)
         .and_then(Json::as_array)
-        .map_or(0, |rows| rows.iter().map(|v| v.to_string().len()).sum())
+        .map_or(0, |rows| {
+            rows.iter()
+                .map(json_encoded_len)
+                .fold(0usize, usize::saturating_add)
+        })
 }
 fn fire_server(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
     received_node(ctx, id, &["RemoteEvent", "UnreliableRemoteEvent"])?;
@@ -681,8 +722,10 @@ fn fire_server(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::R
         return Err(error("RemoteEvent argument or queue limit exceeded"));
     }
     let event = json!({"node":id,"arguments":encode_args(lua, ctx, &args)?});
-    let size = event.to_string().len();
-    if size > MAX_ROW_BYTES || effect_bytes(ctx, "remote_server_events") + size > MAX_QUEUE_BYTES {
+    let size = json_encoded_len(&event);
+    if size > MAX_ROW_BYTES
+        || effect_bytes(ctx, "remote_server_events").saturating_add(size) > MAX_QUEUE_BYTES
+    {
         return Err(error("RemoteEvent byte queue limit exceeded"));
     }
     world::emit(ctx, "remote_server_events", event);
@@ -723,8 +766,10 @@ fn invoke_server(
         (request, thread)
     };
     let call = json!({"node":id,"request_id":request_id,"arguments":encoded});
-    let size = call.to_string().len();
-    if size > MAX_ROW_BYTES || effect_bytes(ctx, "remote_server_calls") + size > MAX_QUEUE_BYTES {
+    let size = json_encoded_len(&call);
+    if size > MAX_ROW_BYTES
+        || effect_bytes(ctx, "remote_server_calls").saturating_add(size) > MAX_QUEUE_BYTES
+    {
         state.borrow_mut().pending.remove(&request_id);
         return Err(error("RemoteFunction byte queue limit exceeded"));
     }
@@ -1045,9 +1090,9 @@ pub fn cleanup_destroyed_instances(lua: &Lua, ctx: &WorldRef) -> mlua::Result<us
         state.callbacks.keys().map(String::as_str)
             .chain(state.pending.values().map(|call| call.node.as_str()))
             .chain(state.invocations.iter().map(|call| call.node.as_str()))
-            .filter(|id| world.nodes.get(id).is_none_or(|node| {
-                node.destroyed || node.class_name != "RemoteFunction"
-            }))
+            .filter(|id| {
+                !world.nodes.is_live(id) || world.nodes.class_name(id) != Some("RemoteFunction")
+            })
             .map(str::to_owned)
             .collect::<HashSet<_>>()
     };
@@ -1348,7 +1393,7 @@ pub fn complete_server_results(
                         break;
                     }
                     let detailed = validate_remote_json_detailed(value, 0, &mut items, "$".to_owned());
-                    bytes = bytes.saturating_add(value.to_string().len());
+                    bytes = bytes.saturating_add(json_encoded_len(value));
                     if let Err(failure) = detailed {
                         invalid_result = Some(remote_argument_diagnostic(
                             "server-to-client",

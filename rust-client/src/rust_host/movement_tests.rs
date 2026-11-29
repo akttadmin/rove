@@ -410,3 +410,271 @@ fn actor_intent_allowance_rejects_jump_before_property_mutation() {
     lua.load("game:GetService('Players'):FindFirstChild('LocalPlayer').Character.Humanoid.Jump=true").exec().unwrap();
     assert_eq!(world.borrow().effects["movement_intents"].as_array().unwrap().len(),1);
 }
+
+#[test]
+fn tool_lifecycle_signals_local_mouse_cas_and_grip_basis_sync() {
+    let (lua, _world) = runtime();
+    lua.load(
+        r#"
+        local cas = game:GetService("ContextActionService")
+        local lp = game:GetService("Players").LocalPlayer
+        local char = lp.Character
+        local hum = char.Humanoid
+
+        local tool = Instance.new("Tool")
+        tool.Name = "Broadsword"
+        -- Default Tool properties
+        assert(tool.Enabled == true)
+        assert(tool.CanBeDropped == true)
+        assert(tool.RequiresHandle == true)
+        assert(tool.ManualActivationOnly == false)
+        assert(tool.ToolTip == "")
+        assert(tool.Grip == CFrame.identity)
+        assert(tool.GripPos == Vector3.new(0, 0, 0))
+        assert(tool.GripRight == Vector3.new(1, 0, 0))
+        assert(tool.GripUp == Vector3.new(0, 1, 0))
+        assert(tool.GripForward == Vector3.new(0, 0, -1))
+
+        -- Grip <-> GripPos / GripRight / GripUp / GripForward bidirectional sync
+        local rotated = CFrame.new(1.5, -0.5, 2.0) * CFrame.Angles(0, math.pi / 2, 0)
+        tool.Grip = rotated
+        assert((tool.GripPos - Vector3.new(1.5, -0.5, 2.0)).Magnitude < 1e-5)
+        assert((tool.GripRight - rotated.RightVector).Magnitude < 1e-5)
+        assert((tool.GripUp - rotated.UpVector).Magnitude < 1e-5)
+        assert((tool.GripForward - rotated.LookVector).Magnitude < 1e-5)
+
+        tool.GripPos = Vector3.new(3, 4, 5)
+        assert((tool.Grip.Position - Vector3.new(3, 4, 5)).Magnitude < 1e-5)
+        tool.GripForward = Vector3.new(1, 0, 0)
+        assert((tool.Grip.LookVector - Vector3.new(1, 0, 0)).Magnitude < 1e-5)
+        assert((tool.GripRight:Cross(tool.GripUp) + tool.GripForward).Magnitude < 1e-5)
+
+        tool.GripUp = Vector3.new(0, 0, 1)
+        assert((tool.Grip.UpVector - Vector3.new(0, 0, 1)).Magnitude < 1e-5)
+        tool.GripRight = Vector3.new(0, 1, 0)
+        assert((tool.Grip.RightVector - Vector3.new(0, 1, 0)).Magnitude < 1e-5)
+
+        tool.ToolTip = "Slash!"
+        assert(tool.ToolTip == "Slash!")
+
+        -- Activate / Deactivate & Enabled gating
+        local activated, deactivated = 0, 0
+        tool.Activated:Connect(function() activated += 1 end)
+        tool.Deactivated:Connect(function() deactivated += 1 end)
+
+        tool:Activate()
+        assert(activated == 1)
+        tool.Enabled = false
+        tool:Activate()
+        assert(activated == 1) -- suppressed while disabled
+        tool:Deactivate()
+        assert(deactivated == 1)
+        tool.Enabled = true
+        tool:Activate()
+        assert(activated == 2)
+
+        -- Equipping & Unequipping via EquipTool, UnequipTools, and direct Parent assignment
+        local equippedCount, unequippedCount = 0, 0
+        local lastMouse = "unset"
+        local casEquipped, casUnequipped = {}, {}
+
+        tool.Equipped:Connect(function(mouse)
+            equippedCount += 1
+            lastMouse = mouse
+        end)
+        tool.Unequipped:Connect(function()
+            unequippedCount += 1
+        end)
+        cas.LocalToolEquipped:Connect(function(t)
+            table.insert(casEquipped, t)
+        end)
+        cas.LocalToolUnequipped:Connect(function(t)
+            table.insert(casUnequipped, t)
+        end)
+
+        hum:EquipTool(tool)
+        assert(tool.Parent == char)
+        assert(equippedCount == 1 and unequippedCount == 0)
+        assert(typeof(lastMouse) == "Instance" and lastMouse.ClassName == "PlayerMouse")
+        assert(#casEquipped == 1 and casEquipped[1] == tool and #casUnequipped == 0)
+
+        hum:UnequipTools()
+        assert(tool.Parent == nil)
+        assert(equippedCount == 1 and unequippedCount == 1)
+        assert(#casUnequipped == 1 and casUnequipped[1] == tool)
+
+        -- Direct Parent into NPC character passes nil mouse and does NOT fire LocalToolEquipped
+        local npc = Instance.new("Model", workspace)
+        local npcHum = Instance.new("Humanoid", npc)
+        tool.Parent = npc
+        assert(equippedCount == 2 and lastMouse == nil)
+        assert(#casEquipped == 1)
+        npcHum:UnequipTools()
+        assert(unequippedCount == 2 and #casUnequipped == 1)
+
+        -- Direct Parent into LocalPlayer.Character fires both Equipped(mouse) and LocalToolEquipped
+        tool.Parent = char
+        assert(equippedCount == 3 and typeof(lastMouse) == "Instance")
+        assert(#casEquipped == 2)
+        tool.Parent = workspace
+        assert(unequippedCount == 3 and #casUnequipped == 2)
+        "#,
+    )
+    .exec()
+    .unwrap();
+}
+
+#[test]
+fn humanoid_accessories_add_get_remove_and_weld_attachment_or_head_fallback() {
+    let (lua, _world) = runtime();
+    lua.load(
+        r#"
+        local char = game:GetService("Players").LocalPlayer.Character
+        local hum = char.Humanoid
+        local head = Instance.new("Part", char)
+        head.Name = "Head"
+        head.Size = Vector3.new(2, 1, 1)
+        head.CFrame = CFrame.new(0, 4.5, 0)
+        local headHatAtt = Instance.new("Attachment", head)
+        headHatAtt.Name = "HatAttachment"
+        headHatAtt.CFrame = CFrame.new(0, 0.6, 0)
+
+        assert(#hum:GetAccessories() == 0)
+
+        -- 1) Accessory with matching Attachment ("HatAttachment")
+        local crown = Instance.new("Accessory")
+        crown.Name = "Crown"
+        local handle = Instance.new("Part", crown)
+        handle.Name = "Handle"
+        handle.Size = Vector3.new(1, 1, 1)
+        local hatAtt = Instance.new("Attachment", handle)
+        hatAtt.Name = "HatAttachment"
+        hatAtt.CFrame = CFrame.new(0, -0.25, 0)
+
+        hum:AddAccessory(crown)
+        assert(crown.Parent == char)
+        local weld = handle:FindFirstChild("AccessoryWeld")
+        assert(weld ~= nil and weld:IsA("Weld"))
+        assert(weld.Part0 == handle and weld.Part1 == head)
+        assert((weld.C0.Position - Vector3.new(0, -0.25, 0)).Magnitude < 1e-5)
+        assert((weld.C1.Position - Vector3.new(0, 0.6, 0)).Magnitude < 1e-5)
+        -- Aligned world CFrame: head (0, 4.5, 0) * C1 (0, 0.6, 0) * C0^-1 (0, +0.25, 0) = (0, 5.35, 0)
+        assert((handle.Position - Vector3.new(0, 5.35, 0)).Magnitude < 1e-4)
+        assert(table.find(handle:GetConnectedParts(), head) ~= nil)
+
+        -- 2) Legacy Hat without Attachment falls back to Head
+        local cap = Instance.new("Hat")
+        cap.Name = "Cap"
+        local capHandle = Instance.new("Part", cap)
+        capHandle.Name = "Handle"
+        capHandle.Size = Vector3.new(1, 1, 1)
+
+        hum:AddAccessory(cap)
+        assert(cap.Parent == char)
+        local capWeld = capHandle:FindFirstChild("AccessoryWeld")
+        assert(capWeld ~= nil and capWeld.Part0 == capHandle and capWeld.Part1 == head)
+
+        local list = hum:GetAccessories()
+        assert(#list == 2 and list[1] == crown and list[2] == cap)
+
+        -- Reject non-Accoutrement arguments
+        assert(not pcall(function() hum:AddAccessory(Instance.new("Part")) end))
+
+        -- RemoveAccessories sets Parent = nil without destroying so accessories can be re-added
+        hum:RemoveAccessories()
+        assert(#hum:GetAccessories() == 0)
+        assert(crown.Parent == nil and cap.Parent == nil)
+
+        hum:AddAccessory(crown)
+        assert(#hum:GetAccessories() == 1 and crown.Parent == char)
+        "#,
+    )
+    .exec()
+    .unwrap();
+}
+
+#[test]
+fn basepart_and_model_joints_can_collide_with_and_resize_preserve_fixed_opposite_face() {
+    let (lua, world) = runtime();
+    world::set_engine_property(
+        &world,
+        "ws",
+        "CollisionGroups",
+        json!("Default^0^1\\Ghost^1^2"),
+        None,
+    )
+    .unwrap();
+    lua.load(
+        r#"
+        -- 1) BasePart:Resize across all 6 faces (including rotated part & min-size < 0.05 guard)
+        local p = Instance.new("Part", workspace)
+        p.Anchored = true
+        p.Size = Vector3.new(4, 2, 6)
+        p.CFrame = CFrame.new(10, 5, -4) * CFrame.Angles(0, math.rad(90), 0)
+
+        local function faceWorldCenter(part, localDir)
+            local half = Vector3.new(
+                localDir.X * part.Size.X * 0.5,
+                localDir.Y * part.Size.Y * 0.5,
+                localDir.Z * part.Size.Z * 0.5
+            )
+            return part.CFrame:PointToWorldSpace(half)
+        end
+
+        local cases = {
+            { face = Enum.NormalId.Right,  opp = Vector3.new(-1, 0, 0), axis = "X", delta = 2.5 },
+            { face = Enum.NormalId.Left,   opp = Vector3.new( 1, 0, 0), axis = "X", delta = -1.5 },
+            { face = Enum.NormalId.Top,    opp = Vector3.new( 0,-1, 0), axis = "Y", delta = 3.0 },
+            { face = Enum.NormalId.Bottom, opp = Vector3.new( 0, 1, 0), axis = "Y", delta = -4.95 }, -- 5.0 -> 0.05
+            { face = Enum.NormalId.Back,   opp = Vector3.new( 0, 0,-1), axis = "Z", delta = 1.0 },
+            { face = Enum.NormalId.Front,  opp = Vector3.new( 0, 0, 1), axis = "Z", delta = -2.0 },
+        }
+        for _, c in ipairs(cases) do
+            local fixedBefore = faceWorldCenter(p, c.opp)
+            local prevSize = p.Size[c.axis]
+            assert(p:Resize(c.face, c.delta) == true)
+            assert(math.abs(p.Size[c.axis] - (prevSize + c.delta)) < 1e-4)
+            local fixedAfter = faceWorldCenter(p, c.opp)
+            assert((fixedAfter - fixedBefore).Magnitude < 1e-4)
+        end
+
+        -- Shrinking below 0.05 returns false without mutating Size or CFrame
+        local snapSize = p.Size
+        local snapCF = p.CFrame
+        assert(p:Resize(Enum.NormalId.Bottom, -0.01) == false)
+        assert(p.Size == snapSize and p.CFrame == snapCF)
+
+        -- 2) GetJoints, BreakJoints, and CanCollideWith
+        local m = Instance.new("Model", workspace)
+        local a = Instance.new("Part", m)
+        local b = Instance.new("Part", m)
+        local c = Instance.new("Part", m)
+        local w = Instance.new("Weld", a); w.Part0 = a; w.Part1 = b
+        local m6d = Instance.new("Motor6D", b); m6d.Part0 = b; m6d.Part1 = c
+        local wc = Instance.new("WeldConstraint", m); wc.Part0 = a; wc.Part1 = c
+        local ncc = Instance.new("NoCollisionConstraint", m); ncc.Part0 = a; ncc.Part1 = b
+
+        assert(#a:GetJoints() == 3)
+        assert(a:CanCollideWith(b) == false)
+        assert(a:CanCollideWith(c) == true)
+        c.CollisionGroup = "Ghost"
+        assert(a:CanCollideWith(c) == false)
+        c.CollisionGroup = "Default"
+        c.CanCollide = false
+        assert(a:CanCollideWith(c) == false)
+        c.CanCollide = true
+        assert(a:CanCollideWith(c) == true)
+
+        a:BreakJoints()
+        assert(w.Parent == nil and wc.Parent == nil)
+        assert(m6d.Parent == b) -- b-c Motor6D untouched by a:BreakJoints()
+        assert(ncc.Parent == m) -- NoCollisionConstraint preserved
+
+        m:BreakJoints()
+        assert(m6d.Parent == nil)
+        assert(#b:GetConnectedParts(true) == 0)
+        "#,
+    )
+    .exec()
+    .unwrap();
+}

@@ -2,7 +2,9 @@
 /secrets/
 /outputs/
 /dist/
+/showcase/
 target/
+target-arm/
 build/
 # this dependency calls its checked-in build scripts "build" too
 !/rust-runtime-sys/vendor/mlua-sys/build/

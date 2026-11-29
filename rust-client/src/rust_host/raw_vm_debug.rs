@@ -71,19 +71,42 @@ fn raw_set_metatable(lua: &Lua, target: Value, metatable: Option<Table>) -> mlua
     }
 }
 
+fn marked_function<A, R, F>(lua: &Lua, callback: F) -> mlua::Result<Function>
+where
+    A: mlua::FromLuaMulti,
+    R: mlua::IntoLuaMulti,
+    F: Fn(&Lua, A) -> mlua::Result<R> + 'static,
+{
+    let function = lua.create_function(callback)?;
+    super::mark_executor_closure(lua, &function)?;
+    Ok(function)
+}
+
+fn set_table_readonly(lua: &Lua, table: Table, readonly: bool) -> mlua::Result<()> {
+    unsafe {
+        lua.exec_raw::<()>((table,), |state| {
+            let slot = mlua::ffi::lua_gettop(state);
+            mlua::ffi::lua_setreadonly(state, slot, if readonly { 1 } else { 0 });
+            mlua::ffi::lua_setsafeenv(state, slot, 0);
+            mlua::ffi::lua_setsafeenv(state, mlua::ffi::LUA_GLOBALSINDEX, 0);
+            mlua::ffi::lua_remove(state, slot);
+        })
+    }
+}
+
 pub fn install(lua: &Lua) -> mlua::Result<()> {
     let globals = lua.globals();
     let registry = raw_registry(lua)?;
     let debug: Table = globals.get("debug")?;
-    let get_registry = lua.create_function(|lua, ()| raw_registry(lua))?;
+    let get_registry = marked_function(lua, |lua, ()| raw_registry(lua))?;
     globals.set("getregistry", get_registry.clone())?;
     globals.set("getreg", get_registry.clone())?;
     debug.set("getregistry", get_registry.clone())?;
     debug.set("getreg", get_registry)?;
 
-    let get_metatable = lua.create_function(|lua, target: Value| raw_get_metatable(lua, target))?;
+    let get_metatable = marked_function(lua, |lua, target: Value| raw_get_metatable(lua, target))?;
     let set_metatable =
-        lua.create_function(|lua, (target, metatable): (Value, Option<Table>)| {
+        marked_function(lua, |lua, (target, metatable): (Value, Option<Table>)| {
             raw_set_metatable(lua, target, metatable)
         })?;
     globals.set("getrawmetatable", get_metatable.clone())?;
@@ -93,29 +116,33 @@ pub fn install(lua: &Lua) -> mlua::Result<()> {
     debug.set("setmetatable", set_metatable.clone())?;
     debug.set("setrawmetatable", set_metatable)?;
 
-    globals.set(
-        "isreadonly",
-        lua.create_function(|lua, table: Table| unsafe {
-            lua.exec_raw::<bool>((table,), |state| {
-                let slot = mlua::ffi::lua_gettop(state);
-                let readonly = mlua::ffi::lua_getreadonly(state, slot) != 0;
-                mlua::ffi::lua_remove(state, slot);
-                mlua::ffi::lua_pushboolean(state, if readonly { 1 } else { 0 });
-            })
-        })?,
-    )?;
-    globals.set(
-        "setreadonly",
-        lua.create_function(|lua, (table, readonly): (Table, bool)| unsafe {
-            lua.exec_raw::<()>((table,), |state| {
-                let slot = mlua::ffi::lua_gettop(state);
-                mlua::ffi::lua_setreadonly(state, slot, if readonly { 1 } else { 0 });
-                mlua::ffi::lua_setsafeenv(state, slot, 0);
-                mlua::ffi::lua_setsafeenv(state, mlua::ffi::LUA_GLOBALSINDEX, 0);
-                mlua::ffi::lua_remove(state, slot);
-            })
-        })?,
-    )?;
+    let is_readonly = marked_function(lua, |lua, table: Table| unsafe {
+        lua.exec_raw::<bool>((table,), |state| {
+            let slot = mlua::ffi::lua_gettop(state);
+            let readonly = mlua::ffi::lua_getreadonly(state, slot) != 0;
+            mlua::ffi::lua_remove(state, slot);
+            mlua::ffi::lua_pushboolean(state, if readonly { 1 } else { 0 });
+        })
+    })?;
+    globals.set("isreadonly", is_readonly)?;
+
+    let set_readonly = marked_function(lua, |lua, (table, readonly): (Table, bool)| {
+        set_table_readonly(lua, table, readonly)
+    })?;
+    globals.set("setreadonly", set_readonly)?;
+
+    let make_writeable = marked_function(lua, |lua, table: Table| {
+        set_table_readonly(lua, table, false)
+    })?;
+    globals.set("make_writeable", make_writeable.clone())?;
+    globals.set("makewriteable", make_writeable)?;
+
+    let make_readonly = marked_function(lua, |lua, table: Table| {
+        set_table_readonly(lua, table, true)
+    })?;
+    globals.set("make_readonly", make_readonly.clone())?;
+    globals.set("makereadonly", make_readonly)?;
+
     // Keep a strong local handle while creating the function table above; this
     // also verifies that the VM registry is genuinely a table at installation.
     let _ = registry;
@@ -141,11 +168,24 @@ unsafe extern "C-unwind" {
 }
 
 fn vm_c_function(lua: &Lua, callback: mlua::ffi::lua_CFunction) -> mlua::Result<Function> {
-    unsafe {
+    let function = unsafe {
         lua.exec_raw::<Function>((), |state| {
             mlua::ffi::lua_pushcfunction(state, callback);
-        })
+        })?
+    };
+    super::mark_executor_closure(lua, &function)?;
+    Ok(function)
+}
+
+fn sha384_hex(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    use std::fmt::Write;
+    let digest = sha2::Sha384::digest(bytes);
+    let mut hex = String::with_capacity(96);
+    for byte in digest {
+        let _ = write!(hex, "{byte:02x}");
     }
+    hex
 }
 
 fn install_vm_inspection(lua: &Lua, debug: &Table) -> mlua::Result<()> {
@@ -168,84 +208,137 @@ fn install_vm_inspection(lua: &Lua, debug: &Table) -> mlua::Result<()> {
         ("getprotos", rove_vm_getprotos as mlua::ffi::lua_CFunction),
         ("getproto", rove_vm_getproto as mlua::ffi::lua_CFunction),
     ] {
-        debug.set(name, vm_c_function(lua, callback)?)?;
+        let func = vm_c_function(lua, callback)?;
+        debug.set(name, func.clone())?;
+        globals.set(name, func)?;
     }
     let getconstants: Function = debug.get("getconstants")?;
     let getupvalues: Function = debug.get("getupvalues")?;
     let functiondata = vm_c_function(lua, rove_vm_functiondata)?;
     let hash_functiondata = functiondata.clone();
-    globals.set(
-        "getfunctionhash",
-        lua.create_function(move |_, function: Function| {
-            use sha2::Digest;
-            let data: mlua::String = hash_functiondata.call(function)?;
-            let digest = sha2::Sha384::digest(data.as_bytes());
-            let mut hex = String::with_capacity(96);
-            for byte in digest {
-                use std::fmt::Write;
-                let _ = write!(hex, "{byte:02x}");
-            }
-            Ok(hex)
-        })?,
-    )?;
-    let weak_getgc = getgc.clone();
-    let weak_getconstants = getconstants.clone();
-    let weak_getupvalues = getupvalues.clone();
-    let weak_functiondata = functiondata.clone();
+    let get_function_hash = marked_function(lua, move |_, function: Function| {
+        let data: mlua::LuaString = hash_functiondata.call(function)?;
+        Ok(sha384_hex(&data.as_bytes()))
+    })?;
+    globals.set("getfunctionhash", get_function_hash.clone())?;
+    debug.set("getfunctionhash", get_function_hash)?;
+
+    let userdata_eq = lua
+        .load("local a, b = ...; return a == b")
+        .set_name("=filtergc-userdata-eq")
+        .into_function()?;
+    super::mark_executor_closure(lua, &userdata_eq)?;
+
+    let weak_getgc = getgc;
+    let weak_getconstants = getconstants;
+    let weak_getupvalues = getupvalues;
+    let weak_functiondata = functiondata;
     let is_executor: Option<Function> = globals.get("isexecutorclosure").ok();
-    globals.set(
-        "filtergc",
-        lua.create_function(
-            move |lua, (kind, options, return_one): (String, Table, Option<bool>)| {
-                filter_gc(
-                    lua,
-                    &weak_getgc,
-                    &weak_getconstants,
-                    &weak_getupvalues,
-                    &weak_functiondata,
-                    is_executor.as_ref(),
-                    &kind,
-                    options,
-                    return_one.unwrap_or(false),
-                )
-            },
-        )?,
+    let filter_gc_fn = marked_function(
+        lua,
+        move |lua, (kind, options, return_one): (Option<Value>, Option<Value>, Option<Value>)| {
+            let Some(Value::String(kind_str)) = kind else {
+                return Err(mlua::Error::RuntimeError(
+                    "filter type must be function or table".into(),
+                ));
+            };
+            let kind_text = kind_str
+                .to_str()
+                .map_err(|_| mlua::Error::RuntimeError("filter type must be function or table".into()))?;
+            let options_table = match options {
+                None | Some(Value::Nil) => None,
+                Some(Value::Table(table)) => Some(table),
+                Some(_) => {
+                    return Err(mlua::Error::RuntimeError(
+                        "filter options must be a table".into(),
+                    ))
+                }
+            };
+            let return_one = match return_one {
+                None | Some(Value::Nil) => false,
+                Some(Value::Boolean(flag)) => flag,
+                Some(_) => {
+                    return Err(mlua::Error::RuntimeError(
+                        "return_one must be a boolean".into(),
+                    ))
+                }
+            };
+            filter_gc(
+                lua,
+                &weak_getgc,
+                &weak_getconstants,
+                &weak_getupvalues,
+                &weak_functiondata,
+                &userdata_eq,
+                is_executor.as_ref(),
+                &kind_text,
+                options_table,
+                return_one,
+            )
+        },
     )?;
+    globals.set("filtergc", filter_gc_fn)?;
     Ok(())
 }
 
-fn lua_values_equal(left: &Value, right: &Value) -> bool {
-    match (left, right) {
-        (Value::Number(a), Value::Number(b)) if a.is_nan() || b.is_nan() => {
-            a.is_nan() && b.is_nan()
+fn lua_values_equal(userdata_eq: &Function, left: &Value, right: &Value) -> bool {
+    let as_f64 = |v: &Value| match v {
+        Value::Integer(i) => Some(*i as f64),
+        Value::Number(n) => Some(*n),
+        _ => None,
+    };
+    if let (Some(a), Some(b)) = (as_f64(left), as_f64(right)) {
+        if a.is_nan() || b.is_nan() {
+            return a.is_nan() && b.is_nan();
         }
-        (Value::Number(a), Value::Number(b)) if *a == 0.0 && *b == 0.0 => {
-            a.is_sign_negative() == b.is_sign_negative()
+        if a == 0.0 && b == 0.0 {
+            let left_neg = matches!(left, Value::Number(n) if n.is_sign_negative());
+            let right_neg = matches!(right, Value::Number(n) if n.is_sign_negative());
+            return left_neg == right_neg;
         }
-        _ => left == right,
+        return a == b;
     }
+    if let (Value::UserData(a), Value::UserData(b)) = (left, right) {
+        if a == b {
+            return true;
+        }
+        return userdata_eq
+            .call::<bool>((a.clone(), b.clone()))
+            .unwrap_or(false);
+    }
+    left == right
 }
 
-fn has_filter_member(lua: &Lua, wanted: &Value, candidates: &Table) -> mlua::Result<bool> {
+fn has_filter_member(userdata_eq: &Function, wanted: &Value, candidates: &Table) -> mlua::Result<bool> {
     for pair in candidates.clone().pairs::<Value, Value>() {
         let (_, value) = pair?;
-        if lua_values_equal(wanted, &value) {
+        if lua_values_equal(userdata_eq, wanted, &value) {
             return Ok(true);
         }
     }
-    let _ = lua;
     Ok(false)
 }
 
+fn collect_table_values(table: &Table) -> mlua::Result<Vec<Value>> {
+    let mut out = Vec::new();
+    for pair in table.clone().pairs::<Value, Value>() {
+        let (_, value) = pair?;
+        out.push(value);
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn filter_gc(
     lua: &Lua,
     getgc: &Function,
     getconstants: &Function,
     getupvalues: &Function,
     functiondata: &Function,
+    userdata_eq: &Function,
     is_executor: Option<&Function>,
     kind: &str,
-    options: Table,
+    options: Option<Table>,
     return_one: bool,
 ) -> mlua::Result<Value> {
     if !matches!(kind, "function" | "table") {
@@ -253,48 +346,130 @@ fn filter_gc(
             "filter type must be function or table".into(),
         ));
     }
-    for pair in options.clone().pairs::<Value, Value>() {
-        let (key, value) = pair?;
-        let key = match key {
-            Value::String(key) => key.to_string_lossy(),
-            _ => {
-                return Err(mlua::Error::RuntimeError(
-                    "filter option names must be strings".into(),
-                ))
-            }
-        };
-        let valid = match key.as_str() {
-            "Name" | "Hash" => matches!(value, Value::String(_)),
-            "IgnoreExecutor" => matches!(value, Value::Boolean(_)),
-            "Constants" | "Upvalues" | "Keys" | "Values" | "KeyValuePairs" | "Metatable" => {
-                matches!(value, Value::Table(_))
-            }
-            _ => {
+    if let Some(options) = &options {
+        for pair in options.clone().pairs::<Value, Value>() {
+            let (key, value) = pair?;
+            let key = match key {
+                Value::String(key) => key.to_string_lossy(),
+                _ => {
+                    return Err(mlua::Error::RuntimeError(
+                        "filter option names must be strings".into(),
+                    ))
+                }
+            };
+            let valid = match key.as_str() {
+                "Name" | "Hash" => matches!(value, Value::String(_)),
+                "IgnoreExecutor" => matches!(value, Value::Boolean(_)),
+                "Constants" | "Upvalues" | "Keys" | "Values" | "KeyValuePairs" | "Metatable" => {
+                    matches!(value, Value::Table(_))
+                }
+                _ => {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "unknown filter option {key}"
+                    )))
+                }
+            };
+            if !valid {
                 return Err(mlua::Error::RuntimeError(format!(
-                    "unknown filter option {key}"
-                )))
+                    "invalid filter option {key}"
+                )));
             }
-        };
-        if !valid {
-            return Err(mlua::Error::RuntimeError(format!(
-                "invalid filter option {key}"
-            )));
         }
     }
 
-    let all: Table = getgc.call(kind == "table")?;
+    let ignore_executor = match &options {
+        Some(opts) => opts.get::<Option<bool>>("IgnoreExecutor")?.unwrap_or(true),
+        None => true,
+    };
+    let expected_name = match &options {
+        Some(opts) => opts.get::<Option<String>>("Name")?,
+        None => None,
+    };
+    let expected_hash = match &options {
+        Some(opts) => opts.get::<Option<String>>("Hash")?,
+        None => None,
+    };
+    let constants_table = match &options {
+        Some(opts) => opts.get::<Option<Table>>("Constants")?,
+        None => None,
+    };
+    let upvalues_table = match &options {
+        Some(opts) => opts.get::<Option<Table>>("Upvalues")?,
+        None => None,
+    };
+    let keys_table = match &options {
+        Some(opts) => opts.get::<Option<Table>>("Keys")?,
+        None => None,
+    };
+    let values_table = match &options {
+        Some(opts) => opts.get::<Option<Table>>("Values")?,
+        None => None,
+    };
+    let pairs_table = match &options {
+        Some(opts) => opts.get::<Option<Table>>("KeyValuePairs")?,
+        None => None,
+    };
+    let metatable = match &options {
+        Some(opts) => opts.get::<Option<Table>>("Metatable")?,
+        None => None,
+    };
+
+    let expected_constants = constants_table
+        .as_ref()
+        .map(collect_table_values)
+        .transpose()?;
+    let expected_upvalues = upvalues_table
+        .as_ref()
+        .map(collect_table_values)
+        .transpose()?;
+    let expected_keys = keys_table.as_ref().map(collect_table_values).transpose()?;
+    let expected_values = values_table
+        .as_ref()
+        .map(collect_table_values)
+        .transpose()?;
+    let expected_pairs = if let Some(expected) = &pairs_table {
+        let mut entries = Vec::new();
+        for pair in expected.clone().pairs::<Value, Value>() {
+            entries.push(pair?);
+        }
+        Some(entries)
+    } else {
+        None
+    };
+
+    let all: Table = getgc.call(true)?;
+    let mut excluded_table_ptrs = std::collections::HashSet::new();
+    if kind == "table" {
+        if let Some(opts) = &options {
+            excluded_table_ptrs.insert(opts.to_pointer() as usize);
+        }
+        for subtable in [&keys_table, &values_table, &pairs_table]
+            .into_iter()
+            .flatten()
+        {
+            excluded_table_ptrs.insert(subtable.to_pointer() as usize);
+        }
+        // Luau stores LBC_CONSTANT_TABLE / LBC_CONSTANT_TABLE_WITH_CONSTANTS
+        // template LuaTables inside Proto::k for DUPTABLE literals. Those
+        // compiler template tables are bytecode constants, not script tables.
+        for pair in all.clone().pairs::<Value, Value>() {
+            let (_, candidate) = pair?;
+            let Value::Function(function) = candidate else {
+                continue;
+            };
+            if function.info().what == "C" {
+                continue;
+            }
+            if let Ok(constants) = getconstants.call::<Table>(function) {
+                for entry in constants.pairs::<Value, Value>() {
+                    if let Ok((_, Value::Table(template))) = entry {
+                        excluded_table_ptrs.insert(template.to_pointer() as usize);
+                    }
+                }
+            }
+        }
+    }
     let result = lua.create_table()?;
-    let ignore_executor = options
-        .get::<Option<bool>>("IgnoreExecutor")?
-        .unwrap_or(true);
-    let expected_name = options.get::<Option<String>>("Name")?;
-    let expected_hash = options.get::<Option<String>>("Hash")?;
-    let constants = options.get::<Option<Table>>("Constants")?;
-    let upvalues = options.get::<Option<Table>>("Upvalues")?;
-    let keys = options.get::<Option<Table>>("Keys")?;
-    let values = options.get::<Option<Table>>("Values")?;
-    let pairs = options.get::<Option<Table>>("KeyValuePairs")?;
-    let metatable = options.get::<Option<Table>>("Metatable")?;
     let mut count = 0;
 
     for pair in all.pairs::<Value, Value>() {
@@ -303,127 +478,128 @@ fn filter_gc(
             let Value::Function(function) = &candidate else {
                 continue;
             };
-            let is_c_function = function.info().what == "C";
-            if ignore_executor
+            let info = function.info();
+            let is_c_function = info.what == "C";
+            let requires_lclosure = expected_constants.is_some()
+                || expected_upvalues.is_some()
+                || expected_hash.is_some();
+            if is_c_function && requires_lclosure {
+                false
+            } else if expected_name
+                .as_ref()
+                .is_some_and(|name| info.name.as_deref().unwrap_or("") != name.as_str())
+            {
+                false
+            } else if ignore_executor
                 && is_executor.is_some_and(|is_executor| {
                     is_executor.call::<bool>(function.clone()).unwrap_or(false)
                 })
             {
                 false
             } else {
-                let name_matches = expected_name
-                    .as_ref()
-                    .is_none_or(|name| function.info().name.as_ref() == Some(name));
-                let constants_match = if let Some(expected) = &constants {
-                    if is_c_function {
-                        false
-                    } else {
-                    let actual: Table = getconstants.call(function.clone())?;
-                    let mut matched = true;
-                    for pair in expected.clone().pairs::<Value, Value>() {
-                        let (_, wanted) = pair?;
-                        if !has_filter_member(lua, &wanted, &actual)? {
-                            matched = false;
-                            break;
-                        }
-                    }
-                    matched
-                    }
-                } else {
-                    true
-                };
-                let upvalues_match = if let Some(expected) = &upvalues {
-                    if is_c_function {
-                        false
-                    } else {
+                let upvalues_match = if let Some(expected) = &expected_upvalues {
                     let actual: Table = getupvalues.call(function.clone())?;
                     let mut matched = true;
-                    for pair in expected.clone().pairs::<Value, Value>() {
-                        let (_, wanted) = pair?;
-                        if !has_filter_member(lua, &wanted, &actual)? {
+                    for wanted in expected {
+                        if !has_filter_member(userdata_eq, wanted, &actual)? {
                             matched = false;
                             break;
                         }
                     }
                     matched
-                    }
                 } else {
                     true
                 };
-                let hash_matches = if let Some(expected) = &expected_hash {
-                    if is_c_function {
+                let constants_match = if !upvalues_match {
+                    false
+                } else if let Some(expected) = &expected_constants {
+                    let actual: Table = getconstants.call(function.clone())?;
+                    let mut matched = true;
+                    for wanted in expected {
+                        if !has_filter_member(userdata_eq, wanted, &actual)? {
+                            matched = false;
+                            break;
+                        }
+                    }
+                    matched
+                } else {
+                    true
+                };
+                let hash_matches = if !constants_match {
+                    false
+                } else if let Some(expected) = &expected_hash {
+                    if expected.len() != 96 {
                         false
                     } else {
-                    let data: mlua::String = functiondata.call(function.clone())?;
-                    use sha2::Digest;
-                    let digest = sha2::Sha384::digest(data.as_bytes());
-                    let actual = digest
-                        .iter()
-                        .map(|byte| format!("{byte:02x}"))
-                        .collect::<String>();
-                    &actual == expected
+                        let data: mlua::LuaString = functiondata.call(function.clone())?;
+                        let actual = sha384_hex(&data.as_bytes());
+                        actual.eq_ignore_ascii_case(expected)
                     }
                 } else {
                     true
                 };
-                name_matches && constants_match && upvalues_match && hash_matches
+                upvalues_match && constants_match && hash_matches
             }
         } else {
             let Value::Table(table) = &candidate else {
                 continue;
             };
-            let metatable_matches = metatable
-                .as_ref()
-                .is_none_or(|want| table.metatable().is_some_and(|actual| actual == *want));
-            let keys_match = if let Some(expected) = &keys {
-                let mut matched = true;
-                for pair in expected.clone().pairs::<Value, Value>() {
-                    let (_, key) = pair?;
-                    if matches!(table.raw_get::<Value>(key)?, Value::Nil) {
-                        matched = false;
-                        break;
-                    }
-                }
-                matched
+            if excluded_table_ptrs.contains(&(table.to_pointer() as usize)) {
+                false
             } else {
-                true
-            };
-            let values_match = if let Some(expected) = &values {
-                let mut matched = true;
-                for pair in expected.clone().pairs::<Value, Value>() {
-                    let (_, wanted) = pair?;
-                    let mut found = false;
-                    for actual in table.clone().pairs::<Value, Value>() {
-                        let (_, value) = actual?;
-                        if lua_values_equal(&wanted, &value) {
-                            found = true;
+                let metatable_matches = if let Some(want) = &metatable {
+                    match raw_get_metatable(lua, Value::Table(table.clone()))? {
+                        Value::Table(actual) => actual.to_pointer() == want.to_pointer(),
+                        _ => false,
+                    }
+                } else {
+                    true
+                };
+                let keys_match = if !metatable_matches {
+                    false
+                } else if let Some(expected) = &expected_keys {
+                    let mut matched = true;
+                    for key in expected {
+                        if matches!(table.raw_get::<Value>(key.clone())?, Value::Nil) {
+                            matched = false;
                             break;
                         }
                     }
-                    if !found {
-                        matched = false;
-                        break;
+                    matched
+                } else {
+                    true
+                };
+                let pairs_match = if !keys_match {
+                    false
+                } else if let Some(expected) = &expected_pairs {
+                    let mut matched = true;
+                    for (key, wanted) in expected {
+                        let actual: Value = table.raw_get(key.clone())?;
+                        if !lua_values_equal(userdata_eq, wanted, &actual) {
+                            matched = false;
+                            break;
+                        }
                     }
-                }
-                matched
-            } else {
-                true
-            };
-            let pairs_match = if let Some(expected) = &pairs {
-                let mut matched = true;
-                for pair in expected.clone().pairs::<Value, Value>() {
-                    let (key, wanted) = pair?;
-                    let actual: Value = table.raw_get(key)?;
-                    if !lua_values_equal(&wanted, &actual) {
-                        matched = false;
-                        break;
+                    matched
+                } else {
+                    true
+                };
+                let values_match = if !pairs_match {
+                    false
+                } else if let Some(expected) = &expected_values {
+                    let mut matched = true;
+                    for wanted in expected {
+                        if !has_filter_member(userdata_eq, wanted, table)? {
+                            matched = false;
+                            break;
+                        }
                     }
-                }
-                matched
-            } else {
-                true
-            };
-            metatable_matches && keys_match && values_match && pairs_match
+                    matched
+                } else {
+                    true
+                };
+                metatable_matches && keys_match && pairs_match && values_match
+            }
         };
         if matches {
             if return_one {
@@ -885,21 +1061,20 @@ fn install_thread_helpers(lua: &Lua) -> mlua::Result<()> {
     let globals = lua.globals();
     globals.set(
         "getcurrentthread",
-        lua.create_function(|lua, ()| current_thread(lua))?,
+        marked_function(lua, |lua, ()| current_thread(lua))?,
     )?;
-    let all = lua.create_function(|lua, ()| all_threads(lua))?;
+    let all = marked_function(lua, |lua, ()| all_threads(lua))?;
     globals.set("getallthreads", all.clone())?;
     globals.set("getthreads", all)?;
-    let environment = lua.create_function(|lua, thread: Thread| thread_environment(lua, thread))?;
+    let environment = marked_function(lua, |lua, thread: Thread| thread_environment(lua, thread))?;
     globals.set("gettenv", environment.clone())?;
     globals.set("getthreadenv", environment)?;
-    let script = lua.create_function(|lua, thread: Thread| thread_script(lua, thread))?;
-    globals.set("getscriptfromthread", script.clone())?;
-    globals.set(
-        "getcallingscript",
-        lua.create_function(|lua, ()| thread_script(lua, current_thread(lua)?))?,
-    )?;
-    globals.set("getcaller", globals.get::<Function>("getcallingscript")?)?;
+    let script = marked_function(lua, |lua, thread: Thread| thread_script(lua, thread))?;
+    globals.set("getscriptfromthread", script)?;
+    let calling_script =
+        marked_function(lua, |lua, ()| thread_script(lua, current_thread(lua)?))?;
+    globals.set("getcallingscript", calling_script.clone())?;
+    globals.set("getcaller", calling_script)?;
     Ok(())
 }
 
@@ -1048,16 +1223,21 @@ fn install_memory_categories(lua: &Lua, debug: &Table) -> mlua::Result<()> {
 
 fn install_namecall_query(lua: &Lua) -> mlua::Result<()> {
     let globals = lua.globals();
-    let get_namecall = lua.create_function(|lua, ()| unsafe {
-        lua.exec_raw::<Value>((), |state| {
-            let atom = mlua::ffi::lua_namecallatom(state, std::ptr::null_mut());
-            if atom.is_null() {
-                mlua::ffi::lua_pushnil(state);
-            } else {
-                mlua::ffi::lua_pushstring_(state, atom);
-            }
-        })
-    })?;
+    let get_namecall = if let Some(existing) = globals.get::<Option<Function>>("getnamecallmethod")? {
+        super::mark_executor_closure(lua, &existing)?;
+        existing
+    } else {
+        marked_function(lua, |lua, ()| unsafe {
+            lua.exec_raw::<Value>((), |state| {
+                let atom = mlua::ffi::lua_namecallatom(state, std::ptr::null_mut());
+                if atom.is_null() {
+                    mlua::ffi::lua_pushnil(state);
+                } else {
+                    mlua::ffi::lua_pushstring_(state, atom);
+                }
+            })
+        })?
+    };
     for alias in [
         "getnamecallmethod",
         "get_namecall_method",
@@ -1093,7 +1273,7 @@ fn stack_level(value: Value) -> mlua::Result<i32> {
 
 fn install_stack_helpers(lua: &Lua, debug: &Table) -> mlua::Result<()> {
     let globals = lua.globals();
-    let valid = lua.create_function(|lua, value: Value| {
+    let valid = marked_function(lua, |lua, value: Value| {
         let level = stack_level(value)?;
         if level < 0 {
             return Ok(false);
@@ -1101,8 +1281,10 @@ fn install_stack_helpers(lua: &Lua, debug: &Table) -> mlua::Result<()> {
         Ok(stack_function(lua, level)?.is_some())
     })?;
     globals.set("validlevel", valid.clone())?;
-    globals.set("isvalidlevel", valid)?;
-    let get_callstack = lua.create_function(|lua, args: Variadic<Value>| {
+    globals.set("isvalidlevel", valid.clone())?;
+    debug.set("validlevel", valid.clone())?;
+    debug.set("isvalidlevel", valid)?;
+    let get_callstack = marked_function(lua, |lua, args: Variadic<Value>| {
         let (thread, start) = match args.first() {
             Some(Value::Thread(thread)) => {
                 let level = args
@@ -1150,9 +1332,12 @@ fn install_stack_helpers(lua: &Lua, debug: &Table) -> mlua::Result<()> {
     globals.set("getcallstack", get_callstack.clone())?;
     debug.set("getcallstack", get_callstack)?;
 
-    debug.set("getstack", vm_c_function(lua, rove_vm_getstack)?)?;
+    let get_stack = vm_c_function(lua, rove_vm_getstack)?;
+    debug.set("getstack", get_stack.clone())?;
+    globals.set("getstack", get_stack)?;
     let set_stack = vm_c_function(lua, rove_vm_setstack)?;
     debug.set("setstack", set_stack.clone())?;
-    debug.set("setcallstack", set_stack)?;
+    debug.set("setcallstack", set_stack.clone())?;
+    globals.set("setstack", set_stack)?;
     Ok(())
 }

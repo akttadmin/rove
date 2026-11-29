@@ -12,6 +12,7 @@ use std::{
 
 pub struct Artwork {
     pub pictures: Vec<Arc<DynamicImage>>,
+    #[allow(dead_code)]
     pub icon: Option<Arc<DynamicImage>>,
 }
 type Loaded = Result<Arc<Artwork>, String>;

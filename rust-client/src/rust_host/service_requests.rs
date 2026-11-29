@@ -204,7 +204,7 @@ fn request_chat(
     method: &str,
     args: MultiValue,
 ) -> mlua::Result<MultiValue> {
-    let class = ctx.borrow().nodes.get(id).map(|n| n.class_name.clone());
+    let class = ctx.borrow().nodes.class_name(id).map(ToOwned::to_owned);
     let route = if method == "SendUniverseChatMessageAsync" {
         "universe"
     } else {

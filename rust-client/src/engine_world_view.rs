@@ -5,9 +5,12 @@
 
 use crate::engine_world_projection::{ProjectedNode, ProjectedWorldView, ProjectionContext};
 use rove_client_core::world::{ReadOnlyField, ReadOnlyNode, WorldView};
-use serde_json::{Map, Value};
+use serde::ser::{Serialize, SerializeMap, Serializer};
+use serde_json::Value;
 use std::{
+    borrow::Cow,
     ffi::c_void,
+    io,
     panic::{catch_unwind, AssertUnwindSafe},
     ptr, slice,
     sync::Arc,
@@ -107,6 +110,14 @@ pub struct SharedProjectedWorldView(Arc<ProjectedWorldView>);
 impl SharedProjectedWorldView {
     pub fn as_opaque(&self) -> *const c_void {
         Arc::as_ptr(&self.0).cast()
+    }
+    #[inline]
+    pub fn world_view(&self) -> &WorldView {
+        &self.0.view
+    }
+    #[inline]
+    pub fn context(&self) -> &Arc<ProjectionContext> {
+        &self.0.context
     }
     pub fn sequence(&self) -> u64 {
         self.0.sequence()
@@ -211,9 +222,10 @@ unsafe extern "C" fn projected_visit_nodes(
             if status != 0 {
                 return;
             }
-            let handle = Box::into_raw(Box::new(node)).cast::<c_void>();
-            let code = unsafe { callback(userdata, handle.cast_const()) };
-            unsafe { drop(Box::from_raw(handle.cast::<ProjectedNode>())) };
+            // `visit_nodes` passes a borrowed handle valid for this callback;
+            // callers retain a copy only by invoking `clone_node`.
+            let handle = ptr::from_ref(&node).cast::<c_void>();
+            let code = unsafe { callback(userdata, handle) };
             if code != 0 {
                 status = code;
             }
@@ -267,6 +279,44 @@ unsafe extern "C" fn projected_drop_node(node: *mut c_void) {
     }
 }
 
+struct ProjectedHeaderPayload<'a> {
+    id: &'a str,
+    class_name: &'a str,
+    name: Cow<'a, str>,
+    parent: ReadOnlyField<&'a str>,
+    created_sequence: Option<u64>,
+    extras: [(&'static str, Option<Value>); 4],
+}
+
+impl Serialize for ProjectedHeaderPayload<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let count = 5
+            + usize::from(!matches!(self.parent, ReadOnlyField::Missing))
+            + usize::from(self.created_sequence.is_some())
+            + self.extras.iter().filter(|(_, v)| v.is_some()).count();
+        let mut map = serializer.serialize_map(Some(count))?;
+        map.serialize_entry("id", self.id)?;
+        map.serialize_entry("class_name", self.class_name)?;
+        map.serialize_entry("name", self.name.as_ref())?;
+        match self.parent {
+            ReadOnlyField::Missing => {}
+            ReadOnlyField::Null => map.serialize_entry("parent", &Value::Null)?,
+            ReadOnlyField::Value(parent) => map.serialize_entry("parent", parent)?,
+        }
+        if let Some(sequence) = self.created_sequence {
+            map.serialize_entry("created_sequence", &sequence)?;
+        }
+        for (key, value) in &self.extras {
+            if let Some(value) = value {
+                map.serialize_entry(key, value)?;
+            }
+        }
+        map.serialize_entry("server_owned", &true)?;
+        map.serialize_entry("constructor_defaults_known", &false)?;
+        map.end()
+    }
+}
+
 unsafe extern "C" fn projected_node_header(
     node: *const c_void,
     out: *mut u8,
@@ -277,40 +327,27 @@ unsafe extern "C" fn projected_node_header(
     }
     catch_unwind(AssertUnwindSafe(|| {
         let node = unsafe { &*node.cast::<ProjectedNode>() };
-        let mut header = Map::new();
-        header.insert("id".into(), Value::String(node.id().into()));
-        header.insert("class_name".into(), Value::String(node.class_name().into()));
-        match node.name() {
-            Ok(name) => {
-                header.insert("name".into(), Value::String(name));
-            }
-            Err(_) => return -3,
-        }
-        match node.parent() {
-            ReadOnlyField::Missing => {}
-            ReadOnlyField::Null => {
-                header.insert("parent".into(), Value::Null);
-            }
-            ReadOnlyField::Value(parent) => {
-                header.insert("parent".into(), Value::String(parent));
-            }
-        }
-        if let Some(sequence) = node.raw().created_sequence() {
-            header.insert("created_sequence".into(), Value::from(sequence));
-        }
-        for key in [
-            "attributes_known",
-            "destroyed",
-            "collection_tags",
-            "collection_tags_known",
-        ] {
-            if let Some(value) = node.raw().record_field(key) {
-                header.insert(key.into(), value);
-            }
-        }
-        header.insert("server_owned".into(), Value::Bool(true));
-        header.insert("constructor_defaults_known".into(), Value::Bool(false));
-        write_json(&Value::Object(header), out, capacity)
+        let Ok(name) = node.name_str() else {
+            return -3;
+        };
+        let raw = node.raw();
+        let header = ProjectedHeaderPayload {
+            id: node.id(),
+            class_name: node.class_name(),
+            name,
+            parent: node.parent_str(),
+            created_sequence: raw.created_sequence(),
+            extras: [
+                ("attributes_known", raw.record_field("attributes_known")),
+                ("destroyed", raw.record_field("destroyed")),
+                ("collection_tags", raw.record_field("collection_tags")),
+                (
+                    "collection_tags_known",
+                    raw.record_field("collection_tags_known"),
+                ),
+            ],
+        };
+        write_json(&header, out, capacity)
     }))
     .unwrap_or(-3)
 }
@@ -327,21 +364,21 @@ unsafe extern "C" fn projected_node_text(
     }
     catch_unwind(AssertUnwindSafe(|| {
         let node = unsafe { &*node.cast::<ProjectedNode>() };
-        let text = match field {
-            0 => Some(node.id().to_owned()),
-            1 => Some(node.class_name().to_owned()),
-            2 => match node.name() {
-                Ok(v) => Some(v),
+        let text: Cow<'_, str> = match field {
+            0 => Cow::Borrowed(node.id()),
+            1 => Cow::Borrowed(node.class_name()),
+            2 => match node.name_str() {
+                Ok(v) => v,
                 Err(_) => return -1,
             },
-            3 => match node.parent() {
+            3 => match node.parent_str() {
                 ReadOnlyField::Missing => return 0,
                 ReadOnlyField::Null => return 1,
-                ReadOnlyField::Value(v) => Some(v),
+                ReadOnlyField::Value(v) => Cow::Borrowed(v),
             },
             _ => return -1,
         };
-        let bytes = text.unwrap().into_bytes();
+        let bytes = text.as_bytes();
         unsafe {
             *out_len = bytes.len();
         }
@@ -724,28 +761,72 @@ fn metadata_section(node: &ReadOnlyNode, section: &str, out: *mut u8, capacity: 
     }
 }
 
-fn write_json(value: &Value, out: *mut u8, capacity: usize) -> isize {
-    let Ok(bytes) = serde_json::to_vec(value) else {
-        return -3;
-    };
-    write_bytes(&bytes, out, capacity)
+struct ByteCountWriter(usize);
+
+impl io::Write for ByteCountWriter {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_add(buf.len())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "json length overflow"))?;
+        Ok(buf.len())
+    }
+    #[inline]
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
-fn write_bytes(bytes: &[u8], out: *mut u8, capacity: usize) -> isize {
-    let Ok(length) = isize::try_from(bytes.len()) else {
-        return -3;
-    };
+struct RawBufWriter {
+    out: *mut u8,
+    capacity: usize,
+    written: usize,
+}
+
+impl io::Write for RawBufWriter {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let next = self
+            .written
+            .checked_add(buf.len())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::WriteZero, "buffer overflow"))?;
+        if next > self.capacity {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "insufficient capacity",
+            ));
+        }
+        if !buf.is_empty() {
+            // SAFETY: caller supplied a writable `out` buffer of at least `capacity` bytes.
+            unsafe { ptr::copy_nonoverlapping(buf.as_ptr(), self.out.add(self.written), buf.len()) };
+        }
+        self.written = next;
+        Ok(buf.len())
+    }
+    #[inline]
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn write_json<T: Serialize + ?Sized>(value: &T, out: *mut u8, capacity: usize) -> isize {
     if out.is_null() {
-        return length;
+        let mut counter = ByteCountWriter(0);
+        if serde_json::to_writer(&mut counter, value).is_err() {
+            return -3;
+        }
+        return isize::try_from(counter.0).unwrap_or(-3);
     }
-    if capacity < bytes.len() {
+    let mut writer = RawBufWriter {
+        out,
+        capacity,
+        written: 0,
+    };
+    if serde_json::to_writer(&mut writer, value).is_err() {
         return -3;
     }
-    if !bytes.is_empty() {
-        // SAFETY: caller supplied a writable buffer of at least this capacity.
-        unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), out, bytes.len()) };
-    }
-    length
+    isize::try_from(writer.written).unwrap_or(-3)
 }
 
 unsafe fn input_bytes<'a>(input: *const u8, length: usize) -> Option<&'a [u8]> {
@@ -763,6 +844,7 @@ unsafe fn input_bytes<'a>(input: *const u8, length: usize) -> Option<&'a [u8]> {
 mod tests {
     use super::*;
     use rove_client_core::world::WorldStore;
+    use serde_json::Map;
 
     fn fixture() -> WorldStore {
         WorldStore::from_snapshot(
@@ -884,5 +966,81 @@ mod tests {
             unsafe { (api.lookup_node)(raw, b"missing".as_ptr(), 7) },
             ptr::null_mut()
         );
+    }
+
+    #[test]
+    fn projected_v2_abi_borrows_visitor_handles_and_streams_json_into_caller_buffers() {
+        unsafe extern "C" fn collect_ids(userdata: *mut c_void, node: *const c_void) -> i32 {
+            let api = &RUST_PROJECTED_WORLD_VIEW_API;
+            let ids = unsafe { &mut *userdata.cast::<Vec<String>>() };
+            let mut len = 0usize;
+            assert_eq!(unsafe { (api.node_text)(node, 0, ptr::null_mut(), 0, &mut len) }, 2);
+            let mut buf = vec![0u8; len];
+            assert_eq!(
+                unsafe { (api.node_text)(node, 0, buf.as_mut_ptr(), buf.len(), &mut len) },
+                2
+            );
+            ids.push(String::from_utf8(buf).unwrap());
+            0
+        }
+
+        let schema = rove_client_core::schema::Schema {
+            version: 3,
+            flags: 0,
+            enums: vec![],
+            classes: vec![],
+            properties: vec![],
+            events: vec![],
+            strings: vec![],
+            names: vec![],
+            lr_types: vec![],
+            parent_property_id: 0,
+            decoded_bytes: 0,
+        };
+        let store = WorldStore::from_snapshot(&serde_json::json!({
+            "version": 1,
+            "sequence": 4,
+            "nodes": [
+                {"id": "a", "class_name": "Part", "name": "Alpha", "parent": "ws",
+                 "properties": {"Anchored": true}},
+                {"id": "b", "class_name": "Folder", "properties": {}}
+            ]
+        }))
+        .unwrap();
+        let context = ProjectionContext::new(&schema, Default::default()).unwrap();
+        let projected = SharedWorldView::projected(store.view(), context);
+        let api = &RUST_PROJECTED_WORLD_VIEW_API;
+        let raw_view = projected.as_opaque();
+
+        let mut visited = Vec::<String>::new();
+        assert_eq!(
+            unsafe { (api.visit_nodes)(raw_view, collect_ids, ptr::from_mut(&mut visited).cast()) },
+            0
+        );
+        visited.sort();
+        assert_eq!(visited, vec!["a".to_owned(), "b".to_owned()]);
+
+        let node = unsafe { (api.lookup_node)(raw_view, b"a".as_ptr(), 1) };
+        assert!(!node.is_null());
+        let header_len = unsafe { (api.node_header)(node, ptr::null_mut(), 0) };
+        assert!(header_len > 0);
+        let mut tiny = [0u8; 4];
+        assert_eq!(
+            unsafe { (api.node_header)(node, tiny.as_mut_ptr(), tiny.len()) },
+            -3
+        );
+        let mut header_buf = vec![0u8; header_len as usize];
+        assert_eq!(
+            unsafe { (api.node_header)(node, header_buf.as_mut_ptr(), header_buf.len()) },
+            header_len
+        );
+        let parsed: Value = serde_json::from_slice(&header_buf).unwrap();
+        assert_eq!(parsed["id"], "a");
+        assert_eq!(parsed["class_name"], "Part");
+        assert_eq!(parsed["name"], "Alpha");
+        assert_eq!(parsed["parent"], "ws");
+        assert_eq!(parsed["server_owned"], true);
+        assert_eq!(parsed["constructor_defaults_known"], false);
+        unsafe { (api.drop_node)(node) };
     }
 }

@@ -3,7 +3,12 @@
 //! Cache entries contain only requests and two numbers, never loaded font data.
 
 use crate::engine_services::{TextRequest, TextServiceBackend};
-use std::{cell::RefCell, collections::VecDeque, rc::Rc, sync::Arc};
+use std::{
+    cell::{OnceCell, RefCell},
+    collections::VecDeque,
+    rc::Rc,
+    sync::Arc,
+};
 
 const MAX_REQUEST: usize = 64 * 1024;
 const MAX_CACHE_BYTES: usize = 512 * 1024;
@@ -11,13 +16,24 @@ const MAX_CACHE_ENTRIES: usize = 128;
 
 #[derive(Default)]
 struct Measurements {
-    entries: VecDeque<(Vec<u8>, [f64; 2])>,
+    entries: VecDeque<(Box<[u8]>, [f64; 2])>,
     bytes: usize,
 }
 
 impl Measurements {
+    const fn entry_bytes(key_len: usize) -> usize {
+        key_len + std::mem::size_of::<[f64; 2]>()
+    }
+
     fn get(&mut self, key: &[u8]) -> Option<[f64; 2]> {
-        let index = self.entries.iter().position(|(stored, _)| stored == key)?;
+        let index = self
+            .entries
+            .iter()
+            .position(|(stored, _)| stored.as_ref() == key)?;
+        let last = self.entries.len() - 1;
+        if index == last {
+            return Some(self.entries[last].1);
+        }
         let entry = self.entries.remove(index)?;
         let value = entry.1;
         self.entries.push_back(entry);
@@ -25,18 +41,33 @@ impl Measurements {
     }
 
     fn insert(&mut self, key: &[u8], value: [f64; 2]) {
-        let size = key.len() + std::mem::size_of::<[f64; 2]>();
+        let size = Self::entry_bytes(key.len());
         if size > MAX_CACHE_BYTES {
+            return;
+        }
+        if let Some(index) = self
+            .entries
+            .iter()
+            .position(|(stored, _)| stored.as_ref() == key)
+        {
+            let (stored_key, _) = self.entries.remove(index).expect("checked index");
+            self.entries.push_back((stored_key, value));
             return;
         }
         while self.entries.len() >= MAX_CACHE_ENTRIES || self.bytes + size > MAX_CACHE_BYTES {
             let Some((old, _)) = self.entries.pop_front() else {
                 break;
             };
-            self.bytes -= old.len() + std::mem::size_of::<[f64; 2]>();
+            self.bytes -= Self::entry_bytes(old.len());
         }
-        self.entries.push_back((key.to_vec(), value));
+        self.entries.push_back((Box::from(key), value));
         self.bytes += size;
+        if self.entries.capacity() > 32
+            && self.entries.capacity() > self.entries.len().saturating_mul(4)
+        {
+            self.entries
+                .shrink_to(self.entries.len().saturating_mul(2).max(16));
+        }
     }
 }
 
@@ -58,9 +89,7 @@ impl Context {
 
 thread_local! {
     static CURRENT: RefCell<Option<Rc<Context>>> = const { RefCell::new(None) };
-    static DEFAULT: Rc<Context> = Context::new(Some(Arc::new(
-        crate::engine_services::local_text::LocalTextBackend::default()
-    )));
+    static DEFAULT: OnceCell<Rc<Context>> = const { OnceCell::new() };
 }
 
 pub(crate) struct Scope(Option<Rc<Context>>);
@@ -76,9 +105,29 @@ pub(crate) fn enter(context: &Rc<Context>) -> Scope {
     Scope(CURRENT.with(|current| current.replace(Some(context.clone()))))
 }
 
+fn lookup_cached(raw: &[u8]) -> Option<[f64; 2]> {
+    let from_current = CURRENT.with(|current| {
+        current
+            .borrow()
+            .as_ref()
+            .map(|ctx| ctx.measurements.borrow_mut().get(raw))
+    });
+    match from_current {
+        Some(result) => result,
+        None => DEFAULT.with(|default| {
+            default
+                .get()
+                .and_then(|ctx| ctx.measurements.borrow_mut().get(raw))
+        }),
+    }
+}
+
 pub(crate) fn measure(raw: &[u8]) -> Result<[f64; 2], String> {
     if raw.is_empty() || raw.len() > MAX_REQUEST {
         return Err("Invalid text measurement request".into());
+    }
+    if let Some(value) = lookup_cached(raw) {
+        return Ok(value);
     }
     let payload = serde_json::from_slice(raw).map_err(|_| "Invalid text measurement request")?;
     let request = TextRequest::parse(&payload).map_err(str::to_owned)?;
@@ -87,10 +136,17 @@ pub(crate) fn measure(raw: &[u8]) -> Result<[f64; 2], String> {
     }
     let context = CURRENT
         .with(|current| current.borrow().clone())
-        .unwrap_or_else(|| DEFAULT.with(Clone::clone));
-    if let Some(value) = context.measurements.borrow_mut().get(raw) {
-        return Ok(value);
-    }
+        .unwrap_or_else(|| {
+            DEFAULT.with(|default| {
+                default
+                    .get_or_init(|| {
+                        Context::new(Some(Arc::new(
+                            crate::engine_services::local_text::LocalTextBackend::default(),
+                        )))
+                    })
+                    .clone()
+            })
+        });
     let backend = context
         .backend
         .as_ref()
@@ -117,6 +173,7 @@ struct TextMeasureApi {
     bounds: unsafe extern "C" fn(*const u8, usize, *mut f64, *mut u8, usize) -> i32,
 }
 
+#[allow(dead_code)]
 unsafe extern "C" fn bounds(
     input: *const u8,
     len: usize,
@@ -185,6 +242,34 @@ mod tests {
             assert!(cache.bytes <= MAX_CACHE_BYTES);
             assert!(cache.entries.len() <= MAX_CACHE_ENTRIES);
         }
+        assert!(cache.entries.capacity() <= 32);
+    }
+
+    #[test]
+    fn duplicate_key_updates_in_place_and_cache_hit_skips_backend() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct CountingBackend(AtomicUsize);
+        impl TextServiceBackend for CountingBackend {
+            fn handle(&self, _request: &TextRequest) -> Result<serde_json::Value, String> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(serde_json::json!([42.0, 18.0]))
+            }
+        }
+        let mut cache = Measurements::default();
+        cache.insert(b"same", [1.0, 2.0]);
+        let initial_bytes = cache.bytes;
+        cache.insert(b"same", [3.0, 4.0]);
+        assert_eq!(cache.entries.len(), 1);
+        assert_eq!(cache.bytes, initial_bytes);
+        assert_eq!(cache.get(b"same"), Some([3.0, 4.0]));
+
+        let calls = Arc::new(CountingBackend(AtomicUsize::new(0)));
+        let ctx = Context::new(Some(calls.clone()));
+        let _scope = enter(&ctx);
+        let raw = br#"{"request_id":1,"kind":"bounds","text":"hi","size":14,"width":200,"font":{"family":"rbxasset://fonts/families/GothamSSm.json","weight":400,"style":0}}"#;
+        assert_eq!(measure(raw).unwrap(), [42.0, 18.0]);
+        assert_eq!(measure(raw).unwrap(), [42.0, 18.0]);
+        assert_eq!(calls.0.load(Ordering::SeqCst), 1);
     }
 
     #[test]

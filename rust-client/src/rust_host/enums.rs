@@ -1,7 +1,7 @@
 //! Read-only Enum and EnumItem objects, backed by the pinned native enum catalog.
 use mlua::{
-    AnyUserData, FromLua, Lua, MetaMethod, MultiValue, Result, UserData, UserDataFields,
-    UserDataMethods, Value,
+    AnyUserData, FromLua, Lua, LuaString, MetaMethod, MultiValue, Result, Table, UserData,
+    UserDataFields, UserDataMethods, Value,
 };
 use serde_json::{json, Value as Json};
 use std::collections::BTreeMap;
@@ -11,27 +11,31 @@ use std::sync::OnceLock;
 #[path = "enums_tests.rs"]
 mod tests;
 
-#[derive(Clone, Debug)]
+const ENUM_TYPES_REGISTRY_KEY: &str = "__rove_enum_types";
+const ENUM_ITEMS_REGISTRY_KEY: &str = "__rove_enum_items";
+
+#[derive(Clone, Copy, Debug)]
 struct Item {
-    name: String,
+    name: &'static str,
     value: i32,
 }
-#[derive(Clone, Debug)]
+
+#[derive(Clone, Copy, Debug)]
 struct EnumType {
-    name: String,
-    items: mlua::Table,
+    name: &'static str,
 }
-#[derive(Clone, Debug)]
+
+#[derive(Clone, Copy, Debug)]
 struct EnumItem {
-    enum_name: String,
-    name: String,
+    enum_name: &'static str,
+    name: &'static str,
     value: i32,
 }
 
 // Generated from runtime/*_enum_data.inc and runtime/*_enum_specs.inc and
 // runtime/export_enums.inc. Keeping this pinned copy means runtime startup does
 // not parse C++ source or depend on the old native host.
-const DATA: &str = r#"AccessoryType|Unknown=0,Hat=1,Hair=2,Face=3,Neck=4,Shoulder=5,Front=6,Back=7,Waist=8,TShirt=9,Shirt=10,Pants=11,Jacket=12,Sweater=13,Shorts=14,LeftShoe=15,RightShoe=16,DressSkirt=17,Eyebrow=18,Eyelash=19
+static DATA: &str = r#"AccessoryType|Unknown=0,Hat=1,Hair=2,Face=3,Neck=4,Shoulder=5,Front=6,Back=7,Waist=8,TShirt=9,Shirt=10,Pants=11,Jacket=12,Sweater=13,Shorts=14,LeftShoe=15,RightShoe=16,DressSkirt=17,Eyebrow=18,Eyelash=19
 HumanoidStateType|FallingDown=0,Ragdoll=1,GettingUp=2,Jumping=3,Swimming=4,Freefall=5,Flying=6,Landed=7,Running=8,RunningNoPhysics=10,StrafingNoPhysics=11,Climbing=12,Seated=13,PlatformStanding=14,Dead=15,Physics=16,None=18
 CameraMode|Classic=0,LockFirstPerson=1
 CameraType|Fixed=0,Attach=1,Watch=2,Track=3,Follow=4,Custom=5,Scriptable=6,Orbital=7
@@ -691,13 +695,27 @@ WrapTargetDebugMode|None=0,TargetCageOriginal=1,TargetCageCompressed=2,TargetCag
 pub(crate) fn catalog_items(name: &str) -> Option<Vec<(String, i32)>> {
     catalog()
         .get(name)
-        .map(|items| items.iter().map(|i| (i.name.clone(), i.value)).collect())
+        .map(|items| items.iter().map(|i| (i.name.to_owned(), i.value)).collect())
+}
+
+#[derive(Clone, Debug)]
+enum EnumNameRef {
+    Static(&'static str),
+    Owned(Box<str>),
+}
+
+impl EnumNameRef {
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Static(s) => s,
+            Self::Owned(s) => s,
+        }
+    }
 }
 
 /// Canonical enum name for a class property from the pinned API dump.
 pub(crate) fn property_enum_name(class: &str, key: &str) -> Option<String> {
-    static NAMES: std::sync::OnceLock<std::collections::BTreeMap<String, String>> =
-        std::sync::OnceLock::new();
+    static NAMES: OnceLock<BTreeMap<Box<str>, BTreeMap<Box<str>, EnumNameRef>>> = OnceLock::new();
     NAMES
         .get_or_init(|| {
             let Ok(text) = std::fs::read_to_string(concat!(
@@ -709,48 +727,161 @@ pub(crate) fn property_enum_name(class: &str, key: &str) -> Option<String> {
             let Ok(dump) = serde_json::from_str::<Json>(&text) else {
                 return Default::default();
             };
-            let mut map = std::collections::BTreeMap::new();
+            let known_enums = catalog();
+            let mut map: BTreeMap<Box<str>, BTreeMap<Box<str>, EnumNameRef>> = BTreeMap::new();
             for class in dump["Classes"].as_array().into_iter().flatten() {
                 let name = class["Name"].as_str().unwrap_or_default();
                 for member in class["Members"].as_array().into_iter().flatten() {
                     let Some(enum_name) = member
                         .pointer("/ValueType/Name")
                         .and_then(Json::as_str)
-                        .filter(|_| member.pointer("/ValueType/Category").and_then(Json::as_str) == Some("Enum"))
+                        .filter(|_| {
+                            member.pointer("/ValueType/Category").and_then(Json::as_str)
+                                == Some("Enum")
+                        })
                     else {
                         continue;
                     };
                     if let Some(property) = member["Name"].as_str() {
-                        map.insert(format!("{name}.{property}"), enum_name.to_owned());
+                        let target = match known_enums.get_key_value(enum_name) {
+                            Some((&static_name, _)) => EnumNameRef::Static(static_name),
+                            None => EnumNameRef::Owned(enum_name.into()),
+                        };
+                        let props = match map.get_mut(name) {
+                            Some(props) => props,
+                            None => map.entry(name.into()).or_default(),
+                        };
+                        props.insert(property.into(), target);
                     }
                 }
             }
             map
         })
-        .get(&format!("{class}.{key}"))
-        .cloned()
+        .get(class)
+        .and_then(|props| props.get(key))
+        .map(|name| name.as_str().to_owned())
 }
 
-fn catalog() -> &'static BTreeMap<String, Vec<Item>> {
-    static CATALOG: OnceLock<BTreeMap<String, Vec<Item>>> = OnceLock::new();
+fn catalog() -> &'static BTreeMap<&'static str, Vec<Item>> {
+    static CATALOG: OnceLock<BTreeMap<&'static str, Vec<Item>>> = OnceLock::new();
     CATALOG.get_or_init(|| {
         DATA.lines()
             .filter_map(|line| {
                 let (en, rest) = line.split_once('|')?;
-                let items = rest
-                    .split(',')
-                    .filter_map(|part| {
-                        let (name, val) = part.split_once('=')?;
-                        Some(Item {
-                            name: name.to_owned(),
-                            value: val.parse().ok()?,
-                        })
-                    })
-                    .collect::<Vec<_>>();
-                Some((en.to_owned(), items))
+                let cap = rest.bytes().filter(|&b| b == b',').count() + 1;
+                let mut items = Vec::with_capacity(cap);
+                for part in rest.split(',') {
+                    let (name, val) = part.split_once('=')?;
+                    items.push(Item {
+                        name,
+                        value: val.parse().ok()?,
+                    });
+                }
+                items.shrink_to_fit();
+                Some((en, items))
             })
             .collect()
     })
+}
+
+fn types_cache(lua: &Lua) -> Result<Table> {
+    match lua.named_registry_value::<Value>(ENUM_TYPES_REGISTRY_KEY)? {
+        Value::Table(table) => Ok(table),
+        _ => {
+            let table = lua.create_table()?;
+            lua.set_named_registry_value(ENUM_TYPES_REGISTRY_KEY, table.clone())?;
+            Ok(table)
+        }
+    }
+}
+
+fn items_cache(lua: &Lua) -> Result<Table> {
+    match lua.named_registry_value::<Value>(ENUM_ITEMS_REGISTRY_KEY)? {
+        Value::Table(table) => Ok(table),
+        _ => {
+            let table = lua.create_table()?;
+            lua.set_named_registry_value(ENUM_ITEMS_REGISTRY_KEY, table.clone())?;
+            Ok(table)
+        }
+    }
+}
+
+fn get_or_create_enum_type(lua: &Lua, canonical_name: &'static str) -> Result<AnyUserData> {
+    let cache = types_cache(lua)?;
+    if let Value::UserData(ud) = cache.raw_get::<Value>(canonical_name)? {
+        return Ok(ud);
+    }
+    let ud = lua.create_userdata(EnumType {
+        name: canonical_name,
+    })?;
+    cache.raw_set(canonical_name, ud.clone())?;
+    Ok(ud)
+}
+
+fn enum_type_opt(lua: &Lua, name: &str) -> Result<Option<AnyUserData>> {
+    let Some((&canonical_name, _)) = catalog().get_key_value(name) else {
+        return Ok(None);
+    };
+    get_or_create_enum_type(lua, canonical_name).map(Some)
+}
+
+fn get_or_create_enum_item(
+    lua: &Lua,
+    canonical_enum: &'static str,
+    item: Item,
+) -> Result<AnyUserData> {
+    let all_items = items_cache(lua)?;
+    let subtable = match all_items.raw_get::<Value>(canonical_enum)? {
+        Value::Table(table) => table,
+        _ => {
+            let table = lua.create_table()?;
+            all_items.raw_set(canonical_enum, table.clone())?;
+            table
+        }
+    };
+    if let Value::UserData(ud) = subtable.raw_get::<Value>(item.name)? {
+        return Ok(ud);
+    }
+    let ud = lua.create_userdata(EnumItem {
+        enum_name: canonical_enum,
+        name: item.name,
+        value: item.value,
+    })?;
+    subtable.raw_set(item.name, ud.clone())?;
+    Ok(ud)
+}
+
+fn cached_enum_item_opt(
+    lua: &Lua,
+    enum_name: &str,
+    item_name: &str,
+) -> Result<Option<AnyUserData>> {
+    let lookup = enum_alias(enum_name, item_name);
+    let Some((&canonical_enum, items)) = catalog().get_key_value(enum_name) else {
+        return Ok(None);
+    };
+    let Some(&item) = items.iter().find(|it| it.name == lookup) else {
+        return Ok(None);
+    };
+    get_or_create_enum_item(lua, canonical_enum, item).map(Some)
+}
+
+fn all_enum_types(lua: &Lua) -> Result<Table> {
+    let defs = catalog();
+    let cache = types_cache(lua)?;
+    let list = lua.create_table_with_capacity(defs.len(), 0)?;
+    for (i, &name) in defs.keys().enumerate() {
+        let ud = match cache.raw_get::<Value>(name)? {
+            Value::UserData(ud) => ud,
+            _ => {
+                let ud = lua.create_userdata(EnumType { name })?;
+                cache.raw_set(name, ud.clone())?;
+                ud
+            }
+        };
+        list.raw_set(i + 1, ud)?;
+    }
+    Ok(list)
 }
 
 // Accept both the engine's colon form and the host's existing bound dot form.
@@ -777,64 +908,57 @@ fn lookup_argument(name: &str, mut args: MultiValue) -> Result<Value> {
 impl UserData for EnumType {
     fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
         fields.add_meta_field("__type", "Enum");
-        fields.add_field_method_get("Name", |_, this| Ok(this.name.clone()));
+        fields.add_field_method_get("Name", |_, this| Ok(this.name));
     }
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
-        methods.add_meta_method(MetaMethod::ToString, |_, this, ()| Ok(this.name.clone()));
+        methods.add_meta_method(MetaMethod::ToString, |_, this, ()| Ok(this.name));
         methods.add_meta_method(
             MetaMethod::Index,
-            |lua, this, key: String| -> Result<Value> {
-                if key == "GetEnumItems" {
-                    let name = this.name.clone();
+            |lua, this, key: LuaString| -> Result<Value> {
+                let key_ref = key.to_str()?;
+                let key_str: &str = &key_ref;
+                let name = this.name;
+                if key_str == "GetEnumItems" {
                     return Ok(Value::Function(
-                        lua.create_function(move |lua, _: Value| enum_items(lua, &name))?,
+                        lua.create_function(move |lua, _: MultiValue| enum_items(lua, name))?,
                     ));
                 }
-                if key == "FromName" {
-                    let name = this.name.clone();
+                if key_str == "FromName" {
                     return Ok(Value::Function(lua.create_function(
                         move |lua, args: MultiValue| {
-                            let value = String::from_lua(lookup_argument(&name, args)?, lua)?;
-                            let lookup = enum_alias(&name, &value);
-                            Ok(
-                                match enum_type_item_table(lua, &name)
-                                    .ok()
-                                    .and_then(|t| t.get::<Value>(lookup).ok())
-                                {
-                                    Some(v) => v,
-                                    None => Value::Nil,
-                                },
-                            )
+                            let value = LuaString::from_lua(lookup_argument(name, args)?, lua)?;
+                            let value_str = value.to_str()?;
+                            match cached_enum_item_opt(lua, name, &value_str)? {
+                                Some(v) => Ok(Value::UserData(v)),
+                                None => Ok(Value::Nil),
+                            }
                         },
                     )?));
                 }
-                if key == "FromValue" {
-                    let name = this.name.clone();
+                if key_str == "FromValue" {
                     return Ok(Value::Function(lua.create_function(
                         move |lua, args: MultiValue| {
-                            let value = f64::from_lua(lookup_argument(&name, args)?, lua)?;
-                            let item = catalog()
-                                .get(&name)
-                                .and_then(|items| items.iter().find(|it| it.value as f64 == value));
-                            let item_name = match item {
-                                Some(it) => &it.name,
-                                None => return Ok(Value::Nil),
+                            let value = f64::from_lua(lookup_argument(name, args)?, lua)?;
+                            let Some(&item) = catalog()
+                                .get(name)
+                                .and_then(|items| items.iter().find(|it| it.value as f64 == value))
+                            else {
+                                return Ok(Value::Nil);
                             };
-                            Ok(enum_type_item_table(lua, &name)?
-                                .get::<Value>(item_name.as_str())?)
+                            Ok(Value::UserData(get_or_create_enum_item(lua, name, item)?))
                         },
                     )?));
                 }
-                let lookup = enum_alias(&this.name, &key);
-                let value = this.items.get::<Value>(lookup)?;
-                if matches!(value, Value::Nil) {
-                    Err(mlua::Error::RuntimeError(format!(
-                        "unknown Enum.{} member '{key}'",
-                        this.name
-                    )))
-                } else {
-                    Ok(value)
-                }
+                let lookup = enum_alias(name, key_str);
+                let Some(&item) = catalog()
+                    .get(name)
+                    .and_then(|items| items.iter().find(|it| it.name == lookup))
+                else {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "unknown Enum.{name} member '{key_str}'"
+                    )));
+                };
+                Ok(Value::UserData(get_or_create_enum_item(lua, name, item)?))
             },
         );
         methods.add_meta_method(
@@ -861,15 +985,24 @@ fn enum_alias<'a>(enum_name: &str, item_name: &'a str) -> &'a str {
 impl UserData for EnumItem {
     fn add_fields<F: UserDataFields<Self>>(fields: &mut F) {
         fields.add_meta_field("__type", "EnumItem");
-        fields.add_field_method_get("Name", |_, this| Ok(this.name.clone()));
+        fields.add_field_method_get("Name", |_, this| Ok(this.name));
         fields.add_field_method_get("Value", |_, this| Ok(this.value));
-        fields.add_field_method_get("EnumType", |lua, this| enum_type(lua, &this.enum_name));
+        fields.add_field_method_get("EnumType", |lua, this| {
+            get_or_create_enum_type(lua, this.enum_name)
+        });
         // `KeyCode` on a KeyCode EnumItem is the item itself.
         fields.add_field_method_get("KeyCode", |lua, this| {
             if this.enum_name != "KeyCode" {
                 return Ok(Value::Nil);
             }
-            Ok(Value::UserData(enum_item(lua, "KeyCode", &this.name)?))
+            Ok(Value::UserData(get_or_create_enum_item(
+                lua,
+                "KeyCode",
+                Item {
+                    name: this.name,
+                    value: this.value,
+                },
+            )?))
         });
     }
     fn add_methods<M: UserDataMethods<Self>>(methods: &mut M) {
@@ -893,57 +1026,55 @@ impl UserData for EnumItem {
     }
 }
 
-fn enum_type_item_table(lua: &Lua, name: &str) -> Result<mlua::Table> {
-    // The public Enum table is immutable and stores the canonical Enum userdata.
-    // Keeping this lookup central preserves EnumType identity on EnumItem access.
-    let root: mlua::Table = lua.globals().get("Enum")?;
-    let en: AnyUserData = root.get(name)?;
-    Ok(en.borrow::<EnumType>()?.items.clone())
-}
-fn enum_type(lua: &Lua, name: &str) -> Result<AnyUserData> {
-    let enums: mlua::Table = lua.globals().get("Enum")?;
-    enums.get(name)
-}
-fn enum_items(lua: &Lua, name: &str) -> Result<mlua::Table> {
-    let definitions = catalog();
-    let definitions = definitions
+fn enum_items(lua: &Lua, name: &'static str) -> Result<Table> {
+    let definitions = catalog()
         .get(name)
         .ok_or_else(|| mlua::Error::RuntimeError(format!("unknown enum {name}")))?;
-    let type_obj = enum_type(lua, name)?;
-    let items = type_obj.borrow::<EnumType>()?.items.clone();
+    let all_items = items_cache(lua)?;
+    let subtable = match all_items.raw_get::<Value>(name)? {
+        Value::Table(table) => table,
+        _ => {
+            let table = lua.create_table_with_capacity(0, definitions.len())?;
+            all_items.raw_set(name, table.clone())?;
+            table
+        }
+    };
     let table = lua.create_table_with_capacity(definitions.len(), 0)?;
-    for (index, item) in definitions.iter().enumerate() {
-        table.raw_set(index + 1, items.get::<Value>(item.name.as_str())?)?;
+    for (index, &item) in definitions.iter().enumerate() {
+        let ud = match subtable.raw_get::<Value>(item.name)? {
+            Value::UserData(ud) => ud,
+            _ => {
+                let ud = lua.create_userdata(EnumItem {
+                    enum_name: name,
+                    name: item.name,
+                    value: item.value,
+                })?;
+                subtable.raw_set(item.name, ud.clone())?;
+                ud
+            }
+        };
+        table.raw_set(index + 1, ud)?;
     }
     Ok(table)
 }
+
 pub fn enum_item(lua: &Lua, enum_name: &str, item_name: &str) -> Result<AnyUserData> {
-    let entries = catalog();
-    let item = entries
-        .get(enum_name)
-        .and_then(|items| {
-            items.iter().find(|it| {
-                it.name == item_name
-                    || (enum_name == "KeyCode" && item_name == "Unknown" && it.name == "None")
-            })
-        })
-        .ok_or_else(|| {
-            mlua::Error::RuntimeError(format!("unknown Enum.{enum_name}.{item_name}"))
-        })?;
-    enum_type(lua, enum_name)?
-        .borrow::<EnumType>()?
-        .items
-        .get(item.name.as_str())
+    cached_enum_item_opt(lua, enum_name, item_name)?
+        .ok_or_else(|| mlua::Error::RuntimeError(format!("unknown Enum.{enum_name}.{item_name}")))
 }
+
 pub fn enum_item_value(item: &AnyUserData) -> Result<i32> {
     Ok(item.borrow::<EnumItem>()?.value)
 }
+
 pub fn enum_item_matches(item: &AnyUserData, enum_type: &str) -> Result<bool> {
     Ok(item.borrow::<EnumItem>()?.enum_name == enum_type)
 }
+
 pub fn enum_item_name(item: &AnyUserData) -> Result<String> {
-    Ok(item.borrow::<EnumItem>()?.name.clone())
+    Ok(item.borrow::<EnumItem>()?.name.to_owned())
 }
+
 fn encode(userdata: &AnyUserData) -> Result<Option<Json>> {
     match userdata.borrow::<EnumItem>() {
         Ok(item) => Ok(Some(
@@ -952,6 +1083,7 @@ fn encode(userdata: &AnyUserData) -> Result<Option<Json>> {
         Err(_) => Ok(None),
     }
 }
+
 fn decode(lua: &Lua, value: &Json) -> Result<Value> {
     let body = value
         .get("$enum")
@@ -964,19 +1096,15 @@ fn decode(lua: &Lua, value: &Json) -> Result<Value> {
         .get("value")
         .and_then(Json::as_i64)
         .ok_or_else(|| mlua::Error::RuntimeError("$enum.value must be an integer".into()))?;
-    let item_name = body
-        .get("name")
-        .and_then(Json::as_str)
-        .map(str::to_owned)
-        .or_else(|| {
-            catalog()
-                .get(name)?
-                .iter()
-                .find(|it| it.value as i64 == expected)
-                .map(|it| it.name.clone())
-        })
-        .ok_or_else(|| mlua::Error::RuntimeError("unknown $enum value".into()))?;
-    let item = enum_item(lua, name, &item_name)?;
+    let item_name = match body.get("name").and_then(Json::as_str) {
+        Some(item_name) => item_name,
+        None => catalog()
+            .get(name)
+            .and_then(|items| items.iter().find(|it| it.value as i64 == expected))
+            .map(|it| it.name)
+            .ok_or_else(|| mlua::Error::RuntimeError("unknown $enum value".into()))?,
+    };
+    let item = enum_item(lua, name, item_name)?;
     if enum_item_value(&item)? as i64 != expected {
         return Err(mlua::Error::RuntimeError(
             "$enum name/value mismatch".into(),
@@ -986,41 +1114,33 @@ fn decode(lua: &Lua, value: &Json) -> Result<Value> {
 }
 
 pub fn install(lua: &Lua) -> Result<()> {
-    let data = catalog();
-    let enums = lua.create_table_with_capacity(0, data.len())?;
-    for (name, items) in data {
-        let table = lua.create_table_with_capacity(items.len(), 0)?;
-        for item in items {
-            table.set(
-                item.name.clone(),
-                lua.create_userdata(EnumItem {
-                    enum_name: name.clone(),
-                    name: item.name.clone(),
-                    value: item.value,
-                })?,
-            )?;
-        }
-        table.set_readonly(true);
-        enums.set(
-            name.clone(),
-            lua.create_userdata(EnumType {
-                name: name.clone(),
-                items: table,
-            })?,
-        )?;
-    }
-    enums.set(
+    lua.set_named_registry_value(ENUM_TYPES_REGISTRY_KEY, lua.create_table()?)?;
+    lua.set_named_registry_value(ENUM_ITEMS_REGISTRY_KEY, lua.create_table()?)?;
+
+    let enums = lua.create_table_with_capacity(0, 1)?;
+    enums.raw_set(
         "GetEnums",
-        lua.create_function(|lua, _: Value| {
-            let defs = catalog();
-            let root: mlua::Table = lua.globals().get("Enum")?;
-            let list = lua.create_table_with_capacity(defs.len(), 0)?;
-            for (i, name) in defs.keys().enumerate() {
-                list.raw_set(i + 1, root.get::<Value>(name.as_str())?)?;
+        lua.create_function(|lua, _: MultiValue| all_enum_types(lua))?,
+    )?;
+    let mt = lua.create_table_with_capacity(0, 2)?;
+    mt.raw_set("__metatable", "The metatable is locked")?;
+    mt.raw_set(
+        "__index",
+        lua.create_function(|lua, (_, key): (Value, Value)| {
+            let Value::String(key_str) = key else {
+                return Ok(Value::Nil);
+            };
+            let Ok(name) = key_str.to_str() else {
+                return Ok(Value::Nil);
+            };
+            match enum_type_opt(lua, &name)? {
+                Some(ud) => Ok(Value::UserData(ud)),
+                None => Ok(Value::Nil),
             }
-            Ok(list)
         })?,
     )?;
+    mt.set_readonly(true);
+    enums.set_metatable(Some(mt))?;
     enums.set_readonly(true);
     lua.globals().set("Enum", enums)?;
     super::values::register_codec(

@@ -24,6 +24,10 @@ mimalloc = { version = "=0.1.52", default-features = false, features = ["overrid
 default = []
 embedded-worker = ["dep:headless-luau", "dep:rove-client-core"]
 
+[[test]]
+name = "worker"
+required-features = ["embedded-worker"]
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_System_ProcessStatus", "Win32_System_Threading"] }
 

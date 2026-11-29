@@ -488,6 +488,27 @@ fn http_get_getter(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::Resu
     Ok(Some(lua.globals().get("__game_http_get")?))
 }
 
+fn http_post_getter(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Option<Value>> {
+    if key != "HttpPost" && key != "HttpPostAsync" {
+        return Ok(None);
+    }
+    if !world::is_a(ctx, id, "DataModel") {
+        return Ok(None);
+    }
+    Ok(Some(lua.globals().get("__game_http_post")?))
+}
+
+fn marked_function<A, R, F>(lua: &Lua, callback: F) -> mlua::Result<Function>
+where
+    A: mlua::FromLuaMulti,
+    R: mlua::IntoLuaMulti,
+    F: Fn(&Lua, A) -> mlua::Result<R> + 'static,
+{
+    let function = lua.create_function(callback)?;
+    super::closures::mark_executor_closure(lua, &function)?;
+    Ok(function)
+}
+
 /// Installs the local host surface. This is called only after the VM's world,
 /// task scheduler, and value codecs have been registered.
 pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
@@ -499,7 +520,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     let state = Rc::new(RefCell::new(state_value));
     lua.set_app_data(state.clone());
     let globals = lua.globals();
-    let set_clipboard = lua.create_function(|_, text: String| {
+    let set_clipboard = marked_function(lua, |_, text: String| {
         if text.len() > 128 * 1024 {
             return Err(err("clipboard text exceeds 128 KiB"));
         }
@@ -512,13 +533,14 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         Ok(())
     })?;
     globals.set("setclipboard", set_clipboard.clone())?;
-    globals.set("toclipboard", set_clipboard)?;
+    globals.set("toclipboard", set_clipboard.clone())?;
+    globals.set("setrbxclipboard", set_clipboard)?;
     globals.set(
         "__network_start",
-        lua.create_function(|lua, request: Value| network_start(lua, request))?,
+        marked_function(lua, |lua, request: Value| network_start(lua, request))?,
     )?;
-    globals.set("__socket_read", lua.create_function(socket_read)?)?;
-    let emit_method = lua.create_function({
+    globals.set("__socket_read", marked_function(lua, socket_read)?)?;
+    let emit_method = marked_function(lua, {
         let state = state.clone();
         move |lua, args: Variadic<Value>| {
             let text = tostring_all(lua, args)?;
@@ -528,11 +550,11 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     })?;
     globals.set("rconsoleprint", emit_method.clone())?;
     globals.set("consoleprint", emit_method.clone())?;
-    globals.set("rprintconsole", emit_method.clone())?;
+    globals.set("rprintconsole", emit_method)?;
     let state_print_color = state.clone();
     globals.set(
         "printconsole",
-        lua.create_function(move |_, (text, color): (String, AnyUserData)| {
+        marked_function(lua, move |_, (text, color): (String, AnyUserData)| {
             let text = bounded_text(text, CONSOLE_TEXT_LIMIT)?;
             let color = *color.borrow::<super::numeric::Color3>()?;
             let channel = |value: f64| {
@@ -580,66 +602,48 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
             )
         })?,
     )?;
-    for (name, level) in [
-        ("rconsolewarn", "warn"),
-        ("rconsoleinfo", "info"),
-        ("rconsoleerror", "error"),
-        ("rconsoleerr", "error"),
-        ("consolewarn", "warn"),
-        ("consoleinfo", "info"),
-        ("consoleerror", "error"),
+    for (names, level) in [
+        (&["rconsolewarn", "consolewarn"][..], "warn"),
+        (&["rconsoleinfo", "consoleinfo"][..], "info"),
+        (&["rconsoleerror", "rconsoleerr", "consoleerror"][..], "error"),
     ] {
         let state = state.clone();
-        globals.set(
-            name,
-            lua.create_function(move |lua, args: Variadic<Value>| {
-                let text = tostring_all(lua, args)?;
-                write_console(&mut state.borrow_mut(), text, json!({"level":level}))
-            })?,
-        )?;
+        let func = marked_function(lua, move |lua, args: Variadic<Value>| {
+            let text = tostring_all(lua, args)?;
+            write_console(&mut state.borrow_mut(), text, json!({"level":level}))
+        })?;
+        for &name in names {
+            globals.set(name, func.clone())?;
+        }
     }
     let state_show = state.clone();
-    globals.set(
-        "rconsolecreate",
-        lua.create_function(move |_, ()| show(&mut state_show.borrow_mut()))?,
-    )?;
-    let state_show = state.clone();
-    globals.set(
-        "consolecreate",
-        lua.create_function(move |_, ()| show(&mut state_show.borrow_mut()))?,
-    )?;
-    let state_show = state.clone();
-    globals.set(
-        "rconsoleshow",
-        lua.create_function(move |_, ()| show(&mut state_show.borrow_mut()))?,
-    )?;
+    let show_console = marked_function(lua, move |_, ()| show(&mut state_show.borrow_mut()))?;
+    globals.set("rconsolecreate", show_console.clone())?;
+    globals.set("consolecreate", show_console.clone())?;
+    globals.set("rconsoleshow", show_console)?;
     let state_hide = state.clone();
-    globals.set(
-        "rconsolehide",
-        lua.create_function(move |_, ()| {
-            let mut state = state_hide.borrow_mut();
-            if state.visible {
-                push_event(&mut state, "destroy", None, None, Json::Null)?;
-                state.visible = false;
-            }
-            Ok(())
-        })?,
-    )?;
+    let hide_console = marked_function(lua, move |_, ()| {
+        let mut state = state_hide.borrow_mut();
+        if state.visible {
+            push_event(&mut state, "destroy", None, None, Json::Null)?;
+            state.visible = false;
+        }
+        Ok(())
+    })?;
+    globals.set("rconsolehide", hide_console.clone())?;
+    globals.set("consolehide", hide_console)?;
     let state_clear = state.clone();
-    globals.set(
-        "rconsoleclear",
-        lua.create_function(move |_, ()| {
-            let mut state = state_clear.borrow_mut();
-            push_event(&mut state, "clear", None, None, Json::Null)?;
-            state.text_bytes = 0;
-            state.text.clear();
-            Ok(())
-        })?,
-    )?;
-    let clear_console = globals.get::<Function>("rconsoleclear")?;
+    let clear_console = marked_function(lua, move |_, ()| {
+        let mut state = state_clear.borrow_mut();
+        push_event(&mut state, "clear", None, None, Json::Null)?;
+        state.text_bytes = 0;
+        state.text.clear();
+        Ok(())
+    })?;
+    globals.set("rconsoleclear", clear_console.clone())?;
     globals.set("consoleclear", clear_console)?;
     let state_title = state.clone();
-    let set_title = lua.create_function(move |_, title: String| {
+    let set_title = marked_function(lua, move |_, title: String| {
         let title = bounded_text(title, 256)?;
         if title.chars().any(char::is_control) {
             return Err(err("console title must not contain control characters"));
@@ -655,7 +659,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     let state_reset = state.clone();
     globals.set(
         "rconsolereset",
-        lua.create_function(move |_, ()| {
+        marked_function(lua, move |_, ()| {
             let mut state = state_reset.borrow_mut();
             state.text_bytes = 0;
             state.text.clear();
@@ -666,33 +670,30 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         })?,
     )?;
     let state_destroy = state.clone();
-    globals.set(
-        "rconsoledestroy",
-        lua.create_function(move |lua, ()| {
-            let pending = {
-                let mut state = state_destroy.borrow_mut();
-                if state.visible {
-                    push_event(&mut state, "destroy", None, None, Json::Null)?;
-                    state.visible = false;
-                }
-                state.text_bytes = 0;
-                state.text.clear();
-                std::mem::take(&mut state.inputs)
-            };
-            for (_, thread) in pending {
-                let error = lua.create_table()?;
-                error.set("__console_error", "console was destroyed")?;
-                scheduler::resume(lua, thread, MultiValue::from_vec(vec![Value::Table(error)]))?;
+    let destroy_console = marked_function(lua, move |lua, ()| {
+        let pending = {
+            let mut state = state_destroy.borrow_mut();
+            if state.visible {
+                push_event(&mut state, "destroy", None, None, Json::Null)?;
+                state.visible = false;
             }
-            Ok(())
-        })?,
-    )?;
-    let destroy_console = globals.get::<Function>("rconsoledestroy")?;
+            state.text_bytes = 0;
+            state.text.clear();
+            std::mem::take(&mut state.inputs)
+        };
+        for (_, thread) in pending {
+            let error = lua.create_table()?;
+            error.set("__console_error", "console was destroyed")?;
+            scheduler::resume(lua, thread, MultiValue::from_vec(vec![Value::Table(error)]))?;
+        }
+        Ok(())
+    })?;
+    globals.set("rconsoledestroy", destroy_console.clone())?;
     globals.set("consoledestroy", destroy_console)?;
     let state_submit = state.clone();
     globals.set(
         "rconsoleinputsubmit",
-        lua.create_function(move |lua, (id, text): (u64, String)| {
+        marked_function(lua, move |lua, (id, text): (u64, String)| {
             let text = bounded_text(text, CONSOLE_INPUT_TEXT_LIMIT)?;
             submit_input(
                 lua,
@@ -703,13 +704,12 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         })?,
     )?;
     let state_queue = state.clone();
-    let queue_tp = lua.create_function(move |lua, source: String| {
+    let queue_tp = marked_function(lua, move |lua, source: String| {
         let source = bounded_text(source, TELEPORT_SOURCE_LIMIT)?;
-        let loadstring: Function = lua.globals().get("loadstring")?;
-        let compiled: MultiValue = loadstring.call(source.clone())?;
-        if !matches!(compiled.into_iter().next(), Some(Value::Function(_))) {
-            return Err(err("queued teleport source did not compile"));
-        }
+        lua.load(&source)
+            .set_name("=queued-teleport-check")
+            .into_function()
+            .map_err(|_| err("queued teleport source did not compile"))?;
         let mut state = state_queue.borrow_mut();
         if state.queued.len() >= TELEPORT_COUNT_LIMIT
             || state.queued_bytes.saturating_add(source.len()) > TELEPORT_BYTES_LIMIT
@@ -726,7 +726,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     globals.set("queueonteleport", queue_tp.clone())?;
     globals.set("queueontp", queue_tp)?;
     let state_clear_queue = state.clone();
-    let clear_queue = lua.create_function(move |_, ()| {
+    let clear_queue = marked_function(lua, move |_, ()| {
         let mut state = state_clear_queue.borrow_mut();
         state.queued.clear();
         state.queued_bytes = 0;
@@ -744,7 +744,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     let state_get_queue = state.clone();
     globals.set(
         "getteleportqueue",
-        lua.create_function(move |lua, ()| {
+        marked_function(lua, move |lua, ()| {
             let state = state_get_queue.borrow();
             let table = lua.create_table_with_capacity(state.queued.len(), 0)?;
             for (i, (_, source)) in state.queued.iter().enumerate() {
@@ -756,7 +756,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     let state_input = state.clone();
     globals.set(
         "rconsoleinput",
-        lua.create_function(move |lua, ()| {
+        marked_function(lua, move |lua, ()| {
             let state = state_input.clone();
             if state.borrow().inputs.len() >= CONSOLE_INPUT_LIMIT {
                 return Err(err("console input limit exceeded"));
@@ -785,7 +785,9 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     // The authored Lua wrapper performs the actual yield in Luau so the
     // scheduler can park it and later resume with the UI's input string.
     let marker = state.borrow().marker.clone().unwrap();
-    let wrappers = lua.load(r#"
+    let wrappers = lua
+        .load(
+            r#"
       local marker = ...
       local networkStart, socketRead = __network_start, __socket_read
       __network_start, __socket_read = nil, nil
@@ -827,7 +829,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         end
         return merged
       end
-      local function request(options)
+      local function sendRequest(options)
         assert(type(options)=="table","request options required")
         local method=options.Method or "GET"
         assert(type(method)=="string","HTTP method must be text"); method=string.upper(method)
@@ -850,7 +852,7 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
         assert(compiled,"decompiler returned invalid Luau: "..tostring(compileError))
         return source
       end
-      http_request=request; _G.request=request; http={request=request}
+      request=sendRequest; http_request=sendRequest; http={request=sendRequest}
       WebSocket = {}
       function WebSocket.connect(url)
         assert(type(url)=="string", "WebSocket URL must be text")
@@ -893,21 +895,74 @@ pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
       end
       WebSocket.Connect=WebSocket.connect
       ws=WebSocket; Websocket=WebSocket; websocket=WebSocket
-      local function httpGet(url,cache)
+      local function doHttpGet(url,cache)
         assert(type(url)=="string","HttpGet URL must be text")
         assert(cache==nil or type(cache)=="boolean","HttpGet cache flag must be boolean")
-        local result=request({Url=url,Method="GET"})
+        local result=sendRequest({Url=url,Method="GET"})
         assert(result.Success,"HttpGet failed with HTTP status "..tostring(result.StatusCode).." "..tostring(result.StatusMessage))
         return result.Body
       end
-      _G.HttpGet=httpGet; HttpGet=httpGet; httpget=httpGet; http.HttpGet=httpGet
+      HttpGet=doHttpGet; httpget=doHttpGet; http.HttpGet=doHttpGet
       __game_http_get=function(self,url,cache)
         assert(typeof(self)=="Instance" and self.ClassName=="DataModel","HttpGet requires DataModel")
-        return HttpGet(url,cache)
+        return doHttpGet(url,cache)
       end
-    "#).set_name("=local-host-io").call::<()>(marker)?;
-    let _ = wrappers;
+      local enumContentTypes={
+        ApplicationJson="application/json",
+        ApplicationUrlEncoded="application/x-www-form-urlencoded",
+        TextPlain="text/plain",
+        TextXml="text/xml",
+        ApplicationXml="application/xml",
+      }
+      local function doHttpPost(url,data,contentType,compress,headers)
+        assert(type(url)=="string","HttpPost URL must be text")
+        assert(type(data)=="string","HttpPost data must be text")
+        local resolvedType=nil
+        if contentType~=nil then
+          if typeof(contentType)=="EnumItem" and tostring(contentType.EnumType)=="HttpContentType" then
+            resolvedType=enumContentTypes[contentType.Name] or "application/json"
+          else
+            assert(type(contentType)=="string","HttpPost contentType must be text")
+            resolvedType=contentType
+          end
+        end
+        assert(compress==nil or type(compress)=="boolean","HttpPost compress flag must be boolean")
+        assert(headers==nil or type(headers)=="table","HttpPost headers must be a table")
+        local merged={}
+        local ctKey="Content-Type"
+        local count=0
+        if headers~=nil then
+          for name,value in pairs(headers) do
+            count+=1
+            assert(count<=128,"request Headers exceed limit")
+            assert(type(name)=="string" and type(value)=="string","HttpPost headers must contain text")
+            if string.lower(name)=="content-type" then ctKey=name end
+            merged[name]=value
+          end
+        end
+        if resolvedType~=nil and resolvedType~="" then
+          merged[ctKey]=resolvedType
+        elseif merged[ctKey]==nil then
+          merged[ctKey]="application/json"
+        end
+        local result=sendRequest({Url=url,Method="POST",Body=data,Headers=merged})
+        assert(result.Success,"HttpPost failed with HTTP status "..tostring(result.StatusCode).." "..tostring(result.StatusMessage))
+        return result.Body
+      end
+      HttpPost=doHttpPost; httppost=doHttpPost; http.HttpPost=doHttpPost
+      __game_http_post=function(self,url,data,contentType,compress,headers)
+        assert(typeof(self)=="Instance" and self.ClassName=="DataModel","HttpPost requires DataModel")
+        return doHttpPost(url,data,contentType,compress,headers)
+      end
+    "#,
+        )
+        .set_name("=local-host-io")
+        .into_function()?;
+    super::closures::mark_executor_closure(lua, &wrappers)?;
+    wrappers.call::<()>(marker)?;
     world::register_keyed_getter(ctx, "HttpGet", http_get_getter);
     world::register_keyed_getter(ctx, "HttpGetAsync", http_get_getter);
+    world::register_keyed_getter(ctx, "HttpPost", http_post_getter);
+    world::register_keyed_getter(ctx, "HttpPostAsync", http_post_getter);
     Ok(())
 }

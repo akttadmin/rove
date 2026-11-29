@@ -1,8 +1,95 @@
 //! A shared frame order for the root VM and Actor VMs.
+#[path = "local_physics.rs"]
+pub(crate) mod local_physics;
+pub(crate) use local_physics::install_world;
+
 use super::{movement, playback, scheduler, signals, world};
-use mlua::{Lua, MultiValue, Value, Thread};
+use mlua::{Lua, MultiValue, Thread, Value};
 use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
 use std::time::{Duration, Instant};
+
+const DEFAULT_FPS_CAP: f64 = 60.0;
+const MAX_FPS_CAP: f64 = 10_000.0;
+
+#[derive(Clone)]
+struct FpsCapRef(Rc<RefCell<FpsCapState>>);
+
+struct FpsCapState {
+    configured: f64,
+    enforced_interval: Option<f64>,
+    shared_bits: Arc<AtomicU64>,
+}
+
+impl Default for FpsCapState {
+    fn default() -> Self {
+        Self {
+            configured: DEFAULT_FPS_CAP,
+            enforced_interval: None,
+            shared_bits: Arc::new(AtomicU64::new(u64::MAX)),
+        }
+    }
+}
+
+pub(crate) fn install(lua: &Lua) -> mlua::Result<()> {
+    let state = Rc::new(RefCell::new(FpsCapState::default()));
+    lua.set_app_data(FpsCapRef(state.clone()));
+    let globals = lua.globals();
+
+    let set_state = state.clone();
+    let set_fps = lua.create_function(move |_, value: Value| {
+        let raw = match value {
+            Value::Integer(n) => n as f64,
+            Value::Number(n) => n,
+            _ => {
+                return Err(mlua::Error::RuntimeError(
+                    "setfpscap expects a non-negative finite number".into(),
+                ))
+            }
+        };
+        if !raw.is_finite() || raw < 0.0 {
+            return Err(mlua::Error::RuntimeError(
+                "setfpscap expects a non-negative finite number".into(),
+            ));
+        }
+        let mut guard = set_state.borrow_mut();
+        if raw == 0.0 {
+            guard.configured = 0.0;
+            guard.enforced_interval = None;
+            guard.shared_bits.store(0.0f64.to_bits(), Ordering::Release);
+        } else {
+            let clamped = raw.min(MAX_FPS_CAP);
+            guard.configured = clamped;
+            guard.enforced_interval = Some(1.0 / clamped);
+            guard
+                .shared_bits
+                .store(clamped.to_bits(), Ordering::Release);
+        }
+        Ok(())
+    })?;
+    super::closures::mark_executor_closure(lua, &set_fps)?;
+    globals.set("setfpscap", set_fps)?;
+
+    let get_fps = lua.create_function(move |_, ()| Ok(state.borrow().configured))?;
+    super::closures::mark_executor_closure(lua, &get_fps)?;
+    globals.set("getfpscap", get_fps)?;
+    local_physics::install(lua)?;
+    Ok(())
+}
+
+pub(crate) fn fps_cap_handle(lua: &Lua) -> Option<Arc<AtomicU64>> {
+    lua.app_data_ref::<FpsCapRef>()
+        .map(|state| state.0.borrow().shared_bits.clone())
+}
+
+fn enforced_interval(lua: &Lua) -> Option<f64> {
+    lua.app_data_ref::<FpsCapRef>()
+        .and_then(|state| state.0.borrow().enforced_interval)
+}
 
 #[derive(Default)]
 struct Timings(std::collections::BTreeMap<&'static str, crate::stage_timing::StageTiming>);
@@ -33,9 +120,12 @@ pub(crate) fn step(
     admission.callbacks.retain(|(thread, yields)| {
         scheduler::frame_callback_unfinished(scheduler, thread, *yields)
     });
-    if !admission.callbacks.is_empty() {
+    if !admission.callbacks.is_empty()
+        || enforced_interval(lua).is_some_and(|min_dt| admission.elapsed < min_dt)
+    {
         // VM preemption is not a script yield. Finish the already admitted
-        // frame before producing another batch; ordinary jobs still advance.
+        // frame (or wait for the configured FPS interval) before producing
+        // another batch; ordinary jobs still advance.
         let report = scheduler::step(lua, scheduler, Instant::now(), budget);
         lua.set_app_data(admission);
         return Ok(report);
@@ -86,6 +176,7 @@ pub(crate) fn step(
         fire(&["PreSimulation", "Stepped"])
     })?;
     observe(lua, "pre_simulation", stage);
+    local_physics::step_auto(lua, ctx, elapsed)?;
     let stage = Instant::now();
     movement::flush_joint_poses(lua, ctx)?;
     observe(lua, "joints", stage);
@@ -252,5 +343,69 @@ mod tests {
         assert_eq!(scheduler::snapshot(&scheduler).active_tasks, 3);
         scheduler::step(&lua, &scheduler, Instant::now(), Duration::from_millis(30));
         lua.load("assert(count==111)").exec().unwrap();
+    }
+
+    #[test]
+    fn fps_cap_validates_inputs_paces_frames_and_keeps_ordinary_tasks_live() {
+        let lua = Lua::new();
+        let scheduler = Rc::new(RefCell::new(scheduler::Scheduler::new()));
+        scheduler::install(&lua, &scheduler).unwrap();
+        let ctx = Rc::new(RefCell::new(
+            world::World::from_snapshot(
+                &serde_json::json!({
+                    "version":1,"sequence":0,"services":{"RunService":"run"},"nodes":[
+                        {"id":"game","class_name":"DataModel","name":"game"},
+                        {"id":"run","class_name":"RunService","name":"RunService","parent":"game"}
+                    ]
+                }),
+                None,
+            )
+            .unwrap(),
+        ));
+        super::super::install_bindings(&lua, &ctx).unwrap();
+        lua.load(
+            r#"
+            assert(getfpscap() == 60)
+            assert(isexecutorclosure(setfpscap) and isexecutorclosure(getfpscap))
+            assert(not pcall(setfpscap, -1))
+            assert(not pcall(setfpscap, 0/0))
+            assert(not pcall(setfpscap, math.huge))
+            assert(not pcall(setfpscap, "60"))
+            frames = 0
+            last_dt = 0
+            game:GetService("RunService").RenderStepped:Connect(function(dt)
+                frames += 1
+                last_dt = dt
+            end)
+            setfpscap(20)
+            assert(getfpscap() == 20)
+        "#,
+        )
+        .exec()
+        .unwrap();
+
+        let started = Instant::now();
+        lua.load("spawned = 0; task.spawn(function() spawned += 1 end)")
+            .exec()
+            .unwrap();
+        // 20 ms + 20 ms < 50 ms (20 FPS): ordinary tasks advance immediately, frame waits.
+        step(&lua, &ctx, &scheduler, started, 0.02, Duration::from_millis(20)).unwrap();
+        lua.load("assert(spawned == 1 and frames == 0)").exec().unwrap();
+        step(&lua, &ctx, &scheduler, started, 0.02, Duration::from_millis(20)).unwrap();
+        lua.load("assert(frames == 0)").exec().unwrap();
+        // Crossing 50 ms admits the frame with the accumulated delta.
+        step(&lua, &ctx, &scheduler, started, 0.015, Duration::from_millis(20)).unwrap();
+        lua.load("assert(frames == 1 and math.abs(last_dt - 0.055) < 1e-6)")
+            .exec()
+            .unwrap();
+
+        // Uncapping (`0`) removes the interval gate immediately.
+        lua.load("setfpscap(0); assert(getfpscap() == 0)").exec().unwrap();
+        assert_eq!(
+            f64::from_bits(fps_cap_handle(&lua).unwrap().load(Ordering::Acquire)),
+            0.0
+        );
+        step(&lua, &ctx, &scheduler, started, 0.001, Duration::from_millis(20)).unwrap();
+        lua.load("assert(frames == 2)").exec().unwrap();
     }
 }

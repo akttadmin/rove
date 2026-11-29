@@ -524,6 +524,7 @@ pub fn strip_internal_fields(status: &mut Json) {
     let actor_origin = status.get("actor_id").cloned().unwrap_or(Json::Null);
     if let Some(rows) = status.get_mut("mutations").and_then(Json::as_array_mut) {
         for row in rows {
+            world::expand_create_row(row);
             if let Some(object) = row.as_object_mut() {
                 object.remove("_base_local_revision");
                 object.remove("_base_local_revisions");
@@ -537,6 +538,7 @@ pub fn strip_internal_fields(status: &mut Json) {
         .and_then(Json::as_array_mut)
     {
         for row in rows {
+            world::expand_create_row(row);
             if let Some(object) = row.as_object_mut() {
                 object.remove("_base_local_revision");
                 object.remove("_base_local_revisions");

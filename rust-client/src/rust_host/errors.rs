@@ -26,28 +26,41 @@ pub fn install(lua: &Lua) -> Result<()> {
             r#"
             return function(normalize_native_error)
                 local native_pcall, native_xpcall = pcall, xpcall
+                local pack, unpack = table.pack, table.unpack
+                local select_fn, type_fn = select, type
 
-                pcall = function(callback, ...)
-                    local result = table.pack(native_pcall(callback, ...))
+                pcall = function(...)
+                    if select_fn('#', ...) == 0 then
+                        return native_pcall()
+                    end
+                    local result = pack(native_pcall(...))
                     if not result[1] then
                         result[2] = normalize_native_error(result[2])
                     end
-                    return table.unpack(result, 1, result.n)
+                    return unpack(result, 1, result.n)
                 end
 
-                xpcall = function(callback, handler, ...)
+                xpcall = function(...)
+                    if select_fn('#', ...) < 2 then
+                        return native_xpcall(...)
+                    end
+                    local callback, handler = ...
+                    if type_fn(handler) ~= "function" then
+                        return native_xpcall(callback, handler)
+                    end
                     local function legacy_handler(value)
                         return handler(normalize_native_error(value))
                     end
-                    local result = table.pack(native_xpcall(callback, legacy_handler, ...))
+                    local result = pack(native_xpcall(callback, legacy_handler, select_fn(3, ...)))
                     if not result[1] then
                         result[2] = normalize_native_error(result[2])
                     end
-                    return table.unpack(result, 1, result.n)
+                    return unpack(result, 1, result.n)
                 end
             end
             "#,
         )
+        .set_name("=[C]")
         .eval()?;
     install.call::<()>(normalize_native_error)?;
     lua.set_app_data(ProtectedCallCompatibility);

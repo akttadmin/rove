@@ -42,7 +42,8 @@ pub(crate) fn alias(node: &world::Node, key: &str) -> Option<mlua::Result<Json>>
     // partial snapshot should yield the pivot's position, not a runtime error.
     Some(match from_frame(&cf, key) {
         Ok(value) => Ok(value),
-        Err(_) => Ok(json!({"$vector3":[0.,0.,0.]})),
+        Err(_) if key == "Position" => Ok(json!({"$vector3":[0.,0.,0.]})),
+        Err(e) => Err(e),
     })
 }
 /// Use the same projection for reads and per-action notifications.

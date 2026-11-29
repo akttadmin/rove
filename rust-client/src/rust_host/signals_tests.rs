@@ -533,3 +533,264 @@ fn getconnections_keeps_local_records_when_actor_runtime_is_not_installed() {
     lua.load("event:Connect(function() end); local rows=getconnections(event); assert(#rows==1 and rows[1].Connected and not rows[1].ForeignState)")
         .exec().unwrap();
 }
+
+#[test]
+fn borrowed_signal_keys_match_hashes_and_empty_lookups_leave_zero_entries() {
+    for (world_id, id, name) in [
+        (0usize, "", ""),
+        (1usize, "game", "Changed"),
+        (usize::MAX, "part-99182:child", "property:Position"),
+        (0x1234_5678, "local:42", "AncestryChanged"),
+    ] {
+        assert!(signals::borrowed_key_hashes_match(world_id, id, name));
+    }
+
+    let (lua, world, _sched) = fixture();
+    let hub = lua
+        .app_data_ref::<signals::SignalHubRef>()
+        .unwrap()
+        .clone();
+    assert_eq!(hub.borrow().signal_map_len(), 0);
+    assert_eq!(hub.borrow().signal_map_capacity(), 0);
+
+    for i in 0..64 {
+        let id = format!("node-{i}");
+        assert!(!signals::has_listeners(&lua, &world, &id, "Changed").unwrap());
+        assert!(!signals::has_receivers(&lua, &world, &id, "Changed").unwrap());
+        assert_eq!(
+            signals::owned_status(&lua, &world, &id, "Changed", "owner").unwrap(),
+            None
+        );
+        assert!(
+            signals::connection_descriptors(&lua, &world, &id, "Changed")
+                .unwrap()
+                .is_empty()
+        );
+        signals::disconnect_owned(&lua, &world, &id, "Changed", "owner").unwrap();
+        signals::fire(&lua, &world, &id, "Changed", MultiValue::new()).unwrap();
+    }
+    assert_eq!(hub.borrow().signal_map_len(), 0);
+    assert_eq!(hub.borrow().signal_map_capacity(), 0);
+}
+
+#[test]
+fn disconnecting_and_firing_remove_empty_signal_entries_and_shrink_map_capacity() {
+    let (lua, world, sched) = fixture();
+    let hub = lua
+        .app_data_ref::<signals::SignalHubRef>()
+        .unwrap()
+        .clone();
+
+    let mut handles = Vec::new();
+    for i in 0..160 {
+        let id = format!("ephemeral-{i}");
+        let sig = signals::signal(&lua, &world, &id, "Event").unwrap();
+        lua.globals().set("sig", sig).unwrap();
+        if i % 4 == 0 {
+            let conn: Value = lua.load("return sig:Connect(function() end)").eval().unwrap();
+            handles.push(conn);
+        } else if i % 4 == 1 {
+            lua.load("sig:Once(function() end)").exec().unwrap();
+        } else if i % 4 == 2 {
+            let cb: mlua::Function = lua.load("return function() end").eval().unwrap();
+            signals::connect_owned(&lua, &world, &id, "Event", cb, "job-batch", false).unwrap();
+        } else {
+            signals::connect_native(&lua, &world, &id, "Event", "native-single").unwrap();
+        }
+    }
+    assert_eq!(hub.borrow().signal_map_len(), 160);
+    assert!(hub.borrow().signal_map_capacity() >= 160);
+
+    for conn in handles {
+        lua.globals().set("conn", conn).unwrap();
+        lua.load("conn:Disconnect()").exec().unwrap();
+    }
+    for i in (1..160).step_by(4) {
+        let id = format!("ephemeral-{i}");
+        signals::fire(&lua, &world, &id, "Event", MultiValue::new()).unwrap();
+    }
+    tick(&lua, &sched);
+    assert_eq!(signals::cleanup_owner(&lua, "job-batch").unwrap(), 40);
+    for i in (3..160).step_by(4) {
+        let id = format!("ephemeral-{i}");
+        signals::disconnect_owned(&lua, &world, &id, "Event", "native-single").unwrap();
+    }
+
+    assert_eq!(hub.borrow().signal_map_len(), 0);
+    assert_eq!(hub.borrow().signal_map_capacity(), 0);
+}
+
+#[test]
+fn closed_instances_prune_purged_nodes_and_cap_growth_without_losing_destroyed_state() {
+    let snapshot = json!({
+        "version": 1,
+        "sequence": 0,
+        "nodes": [
+            {"id": "game", "class_name": "DataModel", "name": "game", "server_owned": true},
+            {"id": "ws", "class_name": "Workspace", "name": "Workspace", "parent": "game", "server_owned": true}
+        ],
+        "services": {"Workspace": "ws"}
+    });
+    let lua = Lua::new();
+    let world = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
+    let sched = Rc::new(RefCell::new(Scheduler::new()));
+    scheduler::install(&lua, &sched).unwrap();
+    errors::install(&lua).unwrap();
+    signals::install(&lua, &world).unwrap();
+    super::world::install(&lua, &world).unwrap();
+
+    let hub = lua
+        .app_data_ref::<signals::SignalHubRef>()
+        .unwrap()
+        .clone();
+
+    // Standalone opaque ID (never in world.nodes) stays tracked after cleanup.
+    signals::cleanup_instance(&lua, &world, "opaque-standalone").unwrap();
+    assert_eq!(signals::diagnostics(&lua).unwrap().destroyed_instances, 1);
+
+    // Create and destroy 4,500 real local parts; purge the middle 300 from world.nodes.
+    lua.load(
+        r#"
+        parts = {}
+        first_changed = nil
+        for i = 1, 4500 do
+            local p = Instance.new("Part", workspace)
+            if i == 1 then
+                first_changed = p.Changed
+                first_changed:Connect(function() error("destroyed #1 must never fire") end)
+            end
+            parts[i] = p
+        end
+        for i = 1, 4500 do
+            parts[i]:Destroy()
+        end
+        "#,
+    )
+    .exec()
+    .unwrap();
+
+    assert!(
+        hub.borrow().closed_map_len() <= 4096,
+        "closed_instances exceeded cap: {}",
+        hub.borrow().closed_map_len()
+    );
+
+    // Even #1 (evicted from the 4096-entry FIFO ring) still behaves as destroyed
+    // because world.nodes retains its compacted destroyed header!
+    lua.load(
+        r#"
+        firesignal(first_changed, "Name")
+        assert(#getconnections(first_changed) == 0)
+        "#,
+    )
+    .exec()
+    .unwrap();
+    let first_id = super::world::instance_id(&lua.load("return parts[1]").eval().unwrap()).unwrap();
+    assert!(signals::connect_native(&lua, &world, &first_id, "Changed", "idle").is_err());
+
+    // Purging world-backed nodes removes their closed_instances entries on sweep.
+    let tail_ids: Vec<String> = (4401..=4500)
+        .map(|i| {
+            super::world::instance_id(&lua.load(format!("return parts[{i}]")).eval().unwrap())
+                .unwrap()
+        })
+        .collect();
+    let before = signals::diagnostics(&lua).unwrap().destroyed_instances;
+    for id in &tail_ids {
+        world.borrow_mut().nodes.remove(id);
+    }
+    let after = signals::diagnostics(&lua).unwrap().destroyed_instances;
+    assert_eq!(after + tail_ids.len(), before);
+}
+
+#[test]
+fn signal_and_replication_globals_are_executor_closures_and_excluded_from_getrenv() {
+    let snapshot = json!({
+        "version": 1,
+        "sequence": 0,
+        "persistent": true,
+        "class_parents": {"TextButton": "GuiButton", "GuiButton": "GuiObject"},
+        "class_event_signatures": {
+            "GuiButton": {"MouseButton1Click": []},
+            "TextButton": {"MouseWheelForward": [10, 10], "Corrupt": [999]}
+        },
+        "services": {"Workspace": "ws"},
+        "nodes": [
+            {"id": "game", "class_name": "DataModel", "name": "game", "server_owned": true},
+            {"id": "ws", "class_name": "Workspace", "name": "Workspace", "parent": "game", "server_owned": true},
+            {"id": "btn", "class_name": "TextButton", "name": "Button", "parent": "ws", "server_owned": true, "properties": {}}
+        ]
+    });
+    let lua = Lua::new();
+    let world = Rc::new(RefCell::new(World::from_snapshot(&snapshot, None).unwrap()));
+    let sched = Rc::new(RefCell::new(Scheduler::new()));
+    scheduler::install(&lua, &sched).unwrap();
+    crate::rust_host::install_bindings(&lua, &world).unwrap();
+
+    lua.load(
+        r#"
+        for _, name in ipairs({"firesignal", "getconnections", "replicatesignal", "cansignalreplicate"}) do
+            local fn = _G[name] or getfenv(0)[name]
+            assert(type(fn) == "function", "missing global " .. name)
+            assert(isexecutorclosure(fn), name .. " must be marked as executor closure")
+            assert(checkclosure(fn), name .. " failed checkclosure")
+            assert(isourclosure(fn), name .. " failed isourclosure")
+        end
+
+        -- Inner C closures wrapped by normalize_executor_lua_errors must also be marked.
+        local fire_inner = debug.getupvalue(firesignal, 1)
+        local conn_inner = debug.getupvalue(getconnections, 1)
+        assert(type(fire_inner) == "function" and iscclosure(fire_inner) and isexecutorclosure(fire_inner))
+        assert(type(conn_inner) == "function" and iscclosure(conn_inner) and isexecutorclosure(conn_inner))
+        assert(iscclosure(replicatesignal) and iscclosure(cansignalreplicate))
+
+        -- RBXScriptSignal methods remain ordinary engine closures.
+        assert(not isexecutorclosure(workspace.Button.Changed.Connect))
+        assert(not isexecutorclosure(workspace.Button.Changed.Once))
+        assert(not isexecutorclosure(workspace.Button.Changed.Wait))
+
+        -- None of the executor signal globals may appear in getrenv() or default filtergc("function").
+        local renv = getrenv()
+        assert(renv.firesignal == nil)
+        assert(renv.getconnections == nil)
+        assert(renv.replicatesignal == nil)
+        assert(renv.cansignalreplicate == nil)
+
+        local non_exec_fns = filtergc("function")
+        for _, fn in ipairs(non_exec_fns) do
+            assert(fn ~= firesignal and fn ~= getconnections)
+            assert(fn ~= replicatesignal and fn ~= cansignalreplicate)
+            assert(fn ~= fire_inner and fn ~= conn_inner)
+        end
+
+        -- cansignalreplicate behavior across live/inherited/missing/corrupt/local/destroyed/non-signal inputs.
+        assert(cansignalreplicate(workspace.Button.MouseWheelForward) == true)
+        assert(cansignalreplicate(workspace.Button.MouseButton1Click) == true)
+        assert(cansignalreplicate(workspace.Button.MouseEnter) == false)
+        assert(cansignalreplicate(workspace.Button.Changed) == false)
+        assert(cansignalreplicate(workspace.Button:GetPropertyChangedSignal("Name")) == false)
+        assert(cansignalreplicate(workspace.Button.Corrupt) == false)
+
+        local local_btn = Instance.new("TextButton", workspace)
+        assert(cansignalreplicate(local_btn.MouseWheelForward) == false)
+        assert(cansignalreplicate(local_btn.MouseButton1Click) == false)
+
+        local cloned_btn = workspace.Button:Clone()
+        assert(cansignalreplicate(cloned_btn.MouseWheelForward) == false)
+
+        local conn = workspace.Button.MouseWheelForward:Connect(function() end)
+        for _, invalid in ipairs({123, "MouseButton1Click", true, {}, workspace.Button, conn}) do
+            local ok = pcall(cansignalreplicate, invalid)
+            assert(not ok, "cansignalreplicate must reject non-RBXScriptSignal input")
+        end
+        assert(not pcall(cansignalreplicate))
+        conn:Disconnect()
+
+        local saved_sig = workspace.Button.MouseWheelForward
+        workspace.Button:Destroy()
+        assert(cansignalreplicate(saved_sig) == false)
+        "#,
+    )
+    .exec()
+    .unwrap();
+}

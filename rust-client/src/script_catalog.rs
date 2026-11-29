@@ -4,19 +4,77 @@ use crate::{
     engine_world_view::SharedProjectedWorldView,
     program_check::{unpack_container, PublicTrust},
 };
+use serde::Serialize;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeSet, HashMap},
+    io,
     path::Path,
 };
-const MAX_CODE: usize = 128 * 1024;
+const MAX_CODE: usize = crate::bytecode_format::MAX_BYTES;
 const MAX_CATALOG: usize = 16 * 1024 * 1024;
-fn hash(b: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(b))
+
+struct ByteCount(usize);
+
+impl io::Write for ByteCount {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+
+    fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+        self.0 += buf.len();
+        Ok(())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
+
+fn json_byte_len(v: &Value) -> usize {
+    let mut counter = ByteCount(0);
+    serde_json::to_writer(&mut counter, v).expect("Value serialization to ByteCount is infallible");
+    counter.0
+}
+
+struct HashWriter(Sha256);
+
+impl io::Write for HashWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+        self.0.update(buf);
+        Ok(())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_sha256<T: Serialize>(value: &T) -> Result<[u8; 32], serde_json::Error> {
+    let mut writer = HashWriter(Sha256::new());
+    serde_json::to_writer(&mut writer, value)?;
+    Ok(writer.0.finalize().into())
+}
+
+fn hash(b: &[u8]) -> String {
+    hex(&Sha256::digest(b))
+}
+
 fn hex(b: &[u8]) -> String {
-    b.iter().map(|b| format!("{b:02x}")).collect()
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(b.len() * 2);
+    for &byte in b {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
 }
 fn bytes(v: &Value) -> Option<Vec<u8>> {
     let h = v.get("$bytes_hex")?.as_str()?;
@@ -77,11 +135,28 @@ fn prepared(
     {
         return Err("invalid_short_script_bytecode".into());
     }
-    let mut entry = json!({"bytecode_hex":hex(&normalized.bytes),"original_bytecode_hex":hex(original),
-  "signature_verified":!short,"provenance":if short {"session_small_bytecode"}else{"verified_bytecode"},
-  "origin":field,"input_field":field,"input_sha256":hash(raw),"original_sha256":hash(original),
-  "normalized_sha256":hash(&normalized.bytes),"digest":hash(original),
-  "bytecode_version":m["bytecode_version"],"type_version":m["type_version"]});
+    let original_hash = hash(original);
+    let input_hash = if std::ptr::eq(raw.as_ptr(), original.as_ptr()) && raw.len() == original.len()
+    {
+        original_hash.clone()
+    } else {
+        hash(raw)
+    };
+    let normalized_hash = hash(&normalized.bytes);
+    let mut entry = json!({
+        "signature_verified": !short,
+        "provenance": if short { "session_small_bytecode" } else { "verified_bytecode" },
+        "origin": field,
+        "input_field": field,
+        "bytecode_version": m["bytecode_version"],
+        "type_version": m["type_version"]
+    });
+    entry["bytecode_hex"] = Value::String(hex(&normalized.bytes));
+    entry["original_bytecode_hex"] = Value::String(hex(original));
+    entry["input_sha256"] = Value::String(input_hash);
+    entry["original_sha256"] = Value::String(original_hash.clone());
+    entry["normalized_sha256"] = Value::String(normalized_hash);
+    entry["digest"] = Value::String(original_hash);
     if short {
         entry["admission"] = json!("pinned_session_rsb_luau13_14_no_trailer_under_256");
     }
@@ -89,21 +164,33 @@ fn prepared(
 }
 fn prepare(props: &Value, trust: Option<&PublicTrust>, allow_small: bool) -> Value {
     let source = &props["Source"];
-    let raw = bytes(source);
-    let text = source.as_str().map(str::to_owned).or_else(|| {
-        raw.as_ref()
-            .and_then(|v| std::str::from_utf8(v).ok())
-            .filter(|s| {
-                s.chars()
-                    .all(|c| c >= ' ' || matches!(c, '\n' | '\r' | '\t'))
-            })
-            .map(str::to_owned)
-    });
+    let text = if let Some(s) = source.as_str() {
+        if s.len() > MAX_CODE {
+            return json!({"reason":"source_size_limit"});
+        }
+        Some(s.to_owned())
+    } else {
+        bytes(source).and_then(|v| {
+            let s = String::from_utf8(v).ok()?;
+            s.chars()
+                .all(|c| c >= ' ' || matches!(c, '\n' | '\r' | '\t'))
+                .then_some(s)
+        })
+    };
     if let Some(s) = text {
         if s.len() > MAX_CODE {
             return json!({"reason":"source_size_limit"});
         }
-        return json!({"source":s,"provenance":"source","origin":"Source","input_field":"Source","input_sha256":hash(s.as_bytes()),"source_sha256":hash(s.as_bytes())});
+        let source_hash = hash(s.as_bytes());
+        let mut entry = json!({
+            "provenance": "source",
+            "origin": "Source",
+            "input_field": "Source",
+        });
+        entry["source"] = Value::String(s);
+        entry["input_sha256"] = Value::String(source_hash.clone());
+        entry["source_sha256"] = Value::String(source_hash);
+        return entry;
     }
     let mut failure = json!({"reason":"code_unavailable"});
     let mut count = 0;
@@ -133,7 +220,7 @@ pub(crate) struct Catalog {
     trust: Option<PublicTrust>,
     allow_small: bool,
     entries: Map<String, Value>,
-    digests: HashMap<String, String>,
+    digests: HashMap<String, [u8; 32]>,
     bytes: usize,
     preparations: u64,
 }
@@ -170,10 +257,15 @@ impl Catalog {
             for a in actions {
                 let id = a["id"].as_str().or_else(|| a["node"]["id"].as_str());
                 if let Some(id) = id {
-                    if matches!(a["kind"].as_str(), Some("create" | "remove"))
-                        || ["Source", "Bytecode", "ScriptBytecode", "Name"]
-                            .iter()
-                            .any(|f| a["fields"].get(*f).is_some())
+                    if !ids.contains(id)
+                        && (matches!(a["kind"].as_str(), Some("create" | "remove"))
+                            || ["Source", "Bytecode", "ScriptBytecode", "Name"]
+                                .iter()
+                                .any(|f| a["fields"].get(*f).is_some()))
+                        && (self.entries.contains_key(id)
+                            || view.lookup_node(id).is_some_and(|n| {
+                                matches!(n.class_name(), "Script" | "LocalScript" | "ModuleScript")
+                            }))
                     {
                         ids.insert(id.to_owned());
                     }
@@ -181,24 +273,28 @@ impl Catalog {
             }
         }
         let mut changed = initial;
+        let mut removed = 0usize;
         for id in ids {
             let node = view
                 .lookup_node(&id)
                 .filter(|n| matches!(n.class_name(), "Script" | "LocalScript" | "ModuleScript"));
             let Some(node) = node else {
                 if let Some(v) = self.entries.remove(&id) {
-                    self.bytes -= serde_json::to_vec(&v).unwrap().len();
+                    self.bytes -= json_byte_len(&v);
                     self.digests.remove(&id);
+                    removed += 1;
                     changed = true;
                 }
                 continue;
             };
             let raw = node.raw();
-            let props = json!({"Source":raw.property("Source"),"Bytecode":raw.property("Bytecode"),"ScriptBytecode":raw.property("ScriptBytecode")});
-            let digest = hash(
-                &serde_json::to_vec(&json!([raw.created_sequence(), props, node.name().ok()]))
-                    .map_err(|e| e.to_string())?,
-            );
+            let mut props_map = Map::new();
+            for field in ["Source", "Bytecode", "ScriptBytecode"] {
+                props_map.insert(field.into(), raw.property(field).unwrap_or(Value::Null));
+            }
+            let props = Value::Object(props_map);
+            let digest = json_sha256(&(raw.created_sequence(), &props, node.name().ok()))
+                .map_err(|e| e.to_string())?;
             if self.digests.get(&id) == Some(&digest) {
                 continue;
             }
@@ -211,17 +307,28 @@ impl Catalog {
             let old = self
                 .entries
                 .remove(&id)
-                .map_or(0, |v| serde_json::to_vec(&v).unwrap().len());
+                .map_or(0, |v| json_byte_len(&v));
             self.bytes -= old;
-            let mut size = serde_json::to_vec(&entry).unwrap().len();
+            let mut size = json_byte_len(&entry);
             if self.bytes + size > MAX_CATALOG - 16384 * 64 {
                 entry = json!({"reason":"catalog_size_limit","class_name":node.class_name()});
-                size = serde_json::to_vec(&entry).unwrap().len();
+                size = json_byte_len(&entry);
             }
             self.bytes += size;
             self.entries.insert(id.clone(), entry);
             self.digests.insert(id, digest);
             changed = true;
+        }
+        if removed > 0 {
+            if self.entries.is_empty() {
+                self.entries = Map::new();
+                self.digests = HashMap::new();
+            } else if self.digests.capacity() > 64
+                && self.digests.capacity() > self.digests.len().saturating_mul(4)
+            {
+                self.digests
+                    .shrink_to(self.digests.len().saturating_mul(2).max(32));
+            }
         }
         Ok(changed.then(|| Value::Object(self.entries.clone())))
     }
@@ -264,6 +371,19 @@ mod tests {
         );
         assert!(e.get("bytecode_hex").is_none());
         assert!(e.get("signature_verified").is_none());
+    }
+    #[test]
+    fn streaming_json_byte_len_and_sha256_match_serialized_vec() {
+        for sample in [
+            json!({}),
+            json!([1, {"Source": "print('hi\n')", "Bytecode": null, "ScriptBytecode": null}, "Main"]),
+            json!({"unicode": "αβγ\u{1f680}", "nested": [true, false, -42.5, "escaped\"\\/\t"]}),
+        ] {
+            let encoded = serde_json::to_vec(&sample).unwrap();
+            assert_eq!(json_byte_len(&sample), encoded.len());
+            let streamed = json_sha256(&sample).unwrap();
+            assert_eq!(hex(&streamed), hash(&encoded));
+        }
     }
 }
 
@@ -325,6 +445,47 @@ mod integration_tests {
             Some(json!({}))
         );
         assert_eq!(catalog.bytes, 0);
+        assert_eq!(catalog.digests.capacity(), 0);
+    }
+    #[test]
+    fn mass_script_despawn_shrinks_digest_map_capacity_and_ignores_non_script_churn() {
+        let nodes: Vec<_> = (0..256)
+            .map(|i| json!({"id":format!("s{i}"),"class_name":"ModuleScript","name":format!("S{i}"),"properties":{"Source":format!("return {i}")}}))
+            .collect();
+        let mut store = WorldStore::from_snapshot(&json!({"version":1,"nodes":nodes})).unwrap();
+        let mut catalog = Catalog::new(Path::new("/nonexistent"), false);
+        catalog.update(&view(&store), &json!({}), true).unwrap();
+        assert_eq!(catalog.entries.len(), 256);
+        let peak_cap = catalog.digests.capacity();
+        assert!(peak_cap >= 256);
+
+        let mut seq = 0u64;
+        let remove_actions: Vec<_> = (8..256)
+            .map(|i| {
+                seq += 1;
+                json!({"kind":"remove","sequence":seq,"id":format!("s{i}")})
+            })
+            .collect();
+        let remove_delta = json!({"version":1,"delta":true,"sequence":seq,"actions":remove_actions});
+        store.apply_delta(&remove_delta).unwrap();
+        catalog.update(&view(&store), &remove_delta, false).unwrap();
+        assert_eq!(catalog.entries.len(), 8);
+        assert!(
+            catalog.digests.capacity() < peak_cap / 2,
+            "expected digest capacity to shrink from {peak_cap}, got {}",
+            catalog.digests.capacity()
+        );
+
+        let part_delta = json!({"version":1,"delta":true,"sequence":seq + 1,"actions":[
+            {"kind":"create","sequence":seq + 1,"node":{"id":"p1","class_name":"Part","name":"Part","properties":{}}}
+        ]});
+        store.apply_delta(&part_delta).unwrap();
+        let non_script_remove = json!({"version":1,"delta":true,"sequence":seq + 2,"actions":[
+            {"kind":"remove","sequence":seq + 2,"id":"p1"}
+        ]});
+        store.apply_delta(&non_script_remove).unwrap();
+        assert!(catalog.update(&view(&store), &part_delta, false).unwrap().is_none());
+        assert!(catalog.update(&view(&store), &non_script_remove, false).unwrap().is_none());
     }
     #[test]
     fn catalog_admitted_source_runs_in_official_vm() {

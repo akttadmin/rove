@@ -123,7 +123,6 @@ struct Graph<'a> {
     changed: Vec<String>,
     created: HashSet<String>,
     dead: HashSet<String>,
-    children: Option<HashMap<String, Vec<&'a str>>>,
 }
 impl<'a> Graph<'a> {
     fn new(world: &'a World) -> Self {
@@ -133,7 +132,6 @@ impl<'a> Graph<'a> {
             changed: Vec::new(),
             created: HashSet::new(),
             dead: HashSet::new(),
-            children: None,
         }
     }
     fn live(&self, id: &str) -> bool {
@@ -170,15 +168,6 @@ impl<'a> Graph<'a> {
         id == root || self.ancestors(self.parent(id)).iter().any(|id| id == root)
     }
     fn subtree(&mut self, root: &str) -> mlua::Result<Vec<String>> {
-        if self.children.is_none() {
-            let mut children = HashMap::<String, Vec<&str>>::new();
-            for id in self.world.header_order() {
-                if let Some(parent) = self.world.nodes.live_parent(id) {
-                    children.entry(parent).or_default().push(id);
-                }
-            }
-            self.children = Some(children);
-        }
         let mut pending = vec![root.to_owned()];
         let mut selected = Vec::new();
         let mut seen = HashSet::new();
@@ -186,17 +175,16 @@ impl<'a> Graph<'a> {
             if !self.live(&id) || !seen.insert(id.clone()) {
                 continue;
             }
+            // Same receipt-ordered live children as grouping the whole world
+            // by `live_parent`, but answered by the node map's child index
+            // instead of being rebuilt for every Destroy/reparent.
             let mut children = self
-                .children
-                .as_ref()
-                .unwrap()
-                .get(&id)
+                .world
+                .live_children(&id)
                 .into_iter()
-                .flatten()
                 .filter(|child| {
                     self.live(child) && self.parent(child).as_deref() == Some(id.as_str())
                 })
-                .map(|child| (*child).to_owned())
                 .collect::<Vec<_>>();
             for child in &self.changed {
                 if self.live(child)

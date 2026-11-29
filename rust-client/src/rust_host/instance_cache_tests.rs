@@ -1,5 +1,6 @@
 use super::world::World;
 use super::*;
+use mlua::ObjectLike;
 use serde_json::json;
 use std::{cell::RefCell, rc::Rc};
 
@@ -256,4 +257,182 @@ fn completed_received_creations_use_catalog_defaults_but_partial_and_explicit_va
     assert_eq!(world::get_property(&projected, "complete_image", "Active").unwrap(), json!(false));
     assert_eq!(world::get_property(&projected, "explicit_bool", "Value").unwrap(), json!(true));
     assert_eq!(world::get_property(&projected, "partial_bool", "Value").unwrap(), json!(false));
+}
+
+#[test]
+fn projected_enumeration_leaves_five_hundred_part_stubs_unmaterialized() {
+    use crate::{
+        engine_world_projection::ProjectionContext,
+        engine_world_view::{SharedProjectedWorldView, SharedWorldView},
+    };
+    use rove_client_core::{schema::Schema, world::WorldStore};
+    use std::collections::HashMap;
+
+    let mut nodes = vec![
+        json!({"id":"game","class_name":"DataModel","name":"game","parent":null,"properties":{}}),
+        json!({"id":"ws","class_name":"Workspace","name":"Workspace","parent":"game","properties":{}}),
+        json!({"id":"core","class_name":"CoreGui","name":"CoreGui","parent":"game","properties":{}}),
+        json!({"id":"core_mod","class_name":"ModuleScript","name":"CoreMod","parent":"core","properties":{}}),
+        json!({"id":"container","class_name":"Folder","name":"Container","parent":"ws","properties":{}}),
+    ];
+    for i in 0..500 {
+        nodes.push(json!({
+            "id": format!("part_{i}"),
+            "class_name": "Part",
+            "name": format!("Part_{i}"),
+            "parent": "ws",
+            "properties": {"Anchored": true}
+        }));
+    }
+    nodes.push(json!({
+        "id": "mod_alpha",
+        "class_name": "ModuleScript",
+        "name": "ModAlpha",
+        "parent": "ws",
+        "properties": {}
+    }));
+    nodes.push(json!({
+        "id": "mod_beta",
+        "class_name": "ModuleScript",
+        "name": "ModBeta",
+        "parent": "container",
+        "properties": {}
+    }));
+    nodes.push(json!({
+        "id": "detached_folder",
+        "class_name": "Folder",
+        "name": "DetachedFolder",
+        "parent": null,
+        "properties": {}
+    }));
+
+    let store = WorldStore::from_snapshot(&json!({
+        "version": 1,
+        "sequence": 1,
+        "services": {"Workspace": "ws", "CoreGui": "core"},
+        "nodes": nodes
+    }))
+    .unwrap();
+    let schema = Schema {
+        version: 3,
+        flags: 0,
+        enums: vec![],
+        classes: vec![],
+        properties: vec![],
+        events: vec![],
+        strings: vec![],
+        names: vec![],
+        lr_types: vec![],
+        parent_property_id: 0,
+        decoded_bytes: 0,
+    };
+    let view: SharedProjectedWorldView = SharedWorldView::projected(
+        store.view(),
+        ProjectionContext::new(&schema, HashMap::new()).unwrap(),
+    );
+    let world = Rc::new(RefCell::new(
+        World::from_snapshot(
+            &json!({
+                "version": 1,
+                "sequence": 1,
+                "services": {"Workspace": "ws", "CoreGui": "core"},
+                "nodes": []
+            }),
+            Some(&view),
+        )
+        .unwrap(),
+    ));
+    let lua = Lua::new();
+    world::install(&lua, &world).unwrap();
+    super::super::closures::install(&lua).unwrap();
+    install(&lua, &world).unwrap();
+
+    for i in 0..500 {
+        let id = format!("part_{i}");
+        assert!(
+            world.borrow().nodes.peek(&id).is_none(),
+            "{id} should start as an unmaterialized ProjectedNode stub"
+        );
+    }
+
+    let (scripts, nil_instances): (Vec<String>, Vec<String>) = lua
+        .load(
+            r#"
+            local function names(items)
+                local out = {}
+                for _, item in ipairs(items) do
+                    table.insert(out, item.Name)
+                end
+                return out
+            end
+            return names(getscripts()), names(getnilinstances())
+        "#,
+        )
+        .eval()
+        .unwrap();
+
+    assert_eq!(scripts, ["ModAlpha", "ModBeta"]);
+    assert_eq!(nil_instances, ["game", "DetachedFolder"]);
+
+    let cached_ids: std::collections::HashSet<String> = world::cached_instance_ids(&lua, &world)
+        .unwrap()
+        .into_iter()
+        .collect();
+    let borrowed = world.borrow();
+    for i in 0..500 {
+        let id = format!("part_{i}");
+        assert!(
+            borrowed.nodes.peek(&id).is_none(),
+            "{id} must stay unmaterialized after getscripts() and getnilinstances()"
+        );
+        assert!(
+            !cached_ids.contains(&id),
+            "{id} must not allocate a cached InstanceHandle wrapper"
+        );
+    }
+    for id in [
+        "ws",
+        "core",
+        "core_mod",
+        "container",
+        "mod_alpha",
+        "mod_beta",
+        "detached_folder",
+    ] {
+        assert!(
+            borrowed.nodes.peek(id).is_none(),
+            "{id} must also stay unmaterialized across header-only enumeration"
+        );
+    }
+}
+
+#[test]
+fn all_instance_cache_and_enumeration_closures_are_marked_executor_closures() {
+    let (lua, _world) = fixture();
+    let all_marked: bool = lua
+        .load(
+            r#"
+            for _, fn in ipairs({
+                cloneref,
+                compareinstances,
+                cache.invalidate,
+                cache.iscached,
+                cache.cached,
+                cache.replace,
+                cache.cloneref,
+                cache.compareinstances,
+                getinstances,
+                getnilinstances,
+                getscripts,
+            }) do
+                if not isexecutorclosure(fn) then
+                    return false
+                end
+            end
+            return true
+        "#,
+        )
+        .eval()
+        .unwrap();
+    assert!(all_marked);
 }

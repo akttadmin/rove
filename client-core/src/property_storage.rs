@@ -3,7 +3,10 @@
 //! ROVE_PROPERTY_CACHE_MIB=0..16 overrides the cache (0 disables paging).
 //! The private temporary backing file is unlinked right away on unix.
 //! the bytes stay lossless. no credentials or network traffic go through here.
-use std::{borrow::Cow, sync::Arc};
+use std::{
+    borrow::Cow,
+    sync::{Arc, OnceLock},
+};
 
 pub fn statistics() -> serde_json::Value {
     #[cfg(any(unix, windows))]
@@ -29,6 +32,10 @@ pub(crate) enum StoredBytes {
 
 impl StoredBytes {
     pub fn new(bytes: Vec<u8>) -> Self {
+        if bytes.is_empty() {
+            static EMPTY: OnceLock<Arc<[u8]>> = OnceLock::new();
+            return Self::Memory(Arc::clone(EMPTY.get_or_init(|| Arc::from([] as [u8; 0]))));
+        }
         #[cfg(any(unix, windows))]
         if bytes.len() >= 64 {
             if let Some(store) = paged::current() {
@@ -39,6 +46,18 @@ impl StoredBytes {
                             offset,
                             length: bytes.len() as u32,
                         }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::StorageFull => {
+                        if let Some(fresh) = paged::rotate() {
+                            if let Ok(offset) = fresh.append(&bytes) {
+                                return Self::Paged {
+                                    store: fresh,
+                                    offset,
+                                    length: bytes.len() as u32,
+                                };
+                            }
+                        }
+                        paged::record_memory_fallback(bytes.len());
                     }
                     Err(_) => paged::record_memory_fallback(bytes.len()),
                 }
@@ -198,9 +217,9 @@ mod paged {
         _directory: TemporaryDirectory,
     }
 
-    pub(super) fn current() -> Option<Arc<Store>> {
+    fn cache_limit() -> usize {
         static LIMIT: OnceLock<usize> = OnceLock::new();
-        let limit = *LIMIT.get_or_init(|| {
+        *LIMIT.get_or_init(|| {
             std::env::var("ROVE_PROPERTY_CACHE_MIB")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
@@ -208,7 +227,28 @@ mod paged {
                 .unwrap_or(if cfg!(feature = "paged-properties") { 1 } else { 0 })
                 * 1024
                 * 1024
-        });
+        })
+    }
+
+    fn create_and_register(limit: usize) -> Option<Arc<Store>> {
+        let store = match Store::new(limit) {
+            Ok(store) => Arc::new(store),
+            Err(_) => {
+                CREATE_FAILURES.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+        };
+        let mut registry = STORES
+            .get_or_init(|| Mutex::new(Vec::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        registry.retain(|entry| entry.strong_count() > 0);
+        registry.push(Arc::downgrade(&store));
+        Some(store)
+    }
+
+    pub(super) fn current() -> Option<Arc<Store>> {
+        let limit = cache_limit();
         if limit == 0 {
             return None;
         }
@@ -216,19 +256,22 @@ mod paged {
             if let Some(store) = slot.borrow().upgrade() {
                 return Some(store);
             }
-            let store = match Store::new(limit) {
-                Ok(store) => Arc::new(store),
-                Err(_) => {
-                    CREATE_FAILURES.fetch_add(1, Ordering::Relaxed);
-                    return None;
-                }
-            };
-            let mut registry = STORES
-                .get_or_init(|| Mutex::new(Vec::new()))
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            registry.retain(|entry| entry.strong_count() > 0);
-            registry.push(Arc::downgrade(&store));
+            let store = create_and_register(limit)?;
+            *slot.borrow_mut() = Arc::downgrade(&store);
+            Some(store)
+        })
+    }
+
+    /// Replace the thread's active backing store when the current one hits
+    /// `MAX_FILE`. Existing `StoredBytes` keep their old `Arc<Store>` until
+    /// dropped, so long-lived sessions don't permanently fall back to RAM.
+    pub(super) fn rotate() -> Option<Arc<Store>> {
+        let limit = cache_limit();
+        if limit == 0 {
+            return None;
+        }
+        CURRENT.with(|slot| {
+            let store = create_and_register(limit)?;
             *slot.borrow_mut() = Arc::downgrade(&store);
             Some(store)
         })
@@ -288,7 +331,10 @@ mod paged {
                 .map_err(|_| io::Error::other("property storage lock poisoned"))?;
             let offset = inner.committed as usize + inner.active.len();
             if bytes.len() > MAX_FILE.saturating_sub(offset) {
-                return Err(io::Error::other("property backing limit exceeded"));
+                return Err(io::Error::new(
+                    io::ErrorKind::StorageFull,
+                    "property backing limit exceeded",
+                ));
             }
             let mut remaining = bytes;
             while !remaining.is_empty() {

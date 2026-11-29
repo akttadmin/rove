@@ -7,20 +7,74 @@ use super::{
     scheduler,
     world::{self, World, WorldRef},
 };
+use hashbrown::{Equivalent, HashMap as RawHashMap};
 use mlua::{
     Function, Lua, MetaMethod, MultiValue, Result, Thread, UserData, UserDataFields,
     UserDataMethods, Value,
 };
 use std::{
     cell::RefCell,
-    collections::{HashMap, HashSet},
+    collections::{hash_map::RandomState, HashMap, HashSet, VecDeque},
+    hash::{Hash, Hasher},
     rc::{Rc, Weak},
+    sync::Arc,
 };
 
 pub type SignalHubRef = Rc<RefCell<SignalHub>>;
-type SignalKey = (usize, String, String);
+type SignalKey = (usize, Arc<str>, Arc<str>);
+type ClosedKey = (usize, Arc<str>);
 
 const MAX_CONNECTIONS: usize = 4096;
+const MAX_CLOSED_INSTANCES: usize = 4096;
+const INITIAL_CLOSED_SWEEP: usize = 256;
+
+#[derive(Clone, Copy)]
+struct SignalKeyRef<'a>(usize, &'a str, &'a str);
+
+impl Hash for SignalKeyRef<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+        self.1.hash(state);
+        self.2.hash(state);
+    }
+}
+
+impl Equivalent<SignalKey> for SignalKeyRef<'_> {
+    fn equivalent(&self, key: &SignalKey) -> bool {
+        self.0 == key.0 && self.1 == key.1.as_ref() && self.2 == key.2.as_ref()
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ClosedKeyRef<'a>(usize, &'a str);
+
+impl Hash for ClosedKeyRef<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+        self.1.hash(state);
+    }
+}
+
+impl Equivalent<ClosedKey> for ClosedKeyRef<'_> {
+    fn equivalent(&self, key: &ClosedKey) -> bool {
+        self.0 == key.0 && self.1 == key.1.as_ref()
+    }
+}
+
+fn key_ref(key: &SignalKey) -> SignalKeyRef<'_> {
+    SignalKeyRef(key.0, &key.1, &key.2)
+}
+
+fn shared_instance_id(ctx: &WorldRef, id: &str) -> Arc<str> {
+    ctx.try_borrow()
+        .ok()
+        .and_then(|world| world.nodes.shared_id(id))
+        .unwrap_or_else(|| Arc::from(id))
+}
+
+fn make_signal_key(ctx: &WorldRef, id: &str, name: &str) -> SignalKey {
+    (world_key(ctx), shared_instance_id(ctx, id), Arc::from(name))
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 pub struct SignalDiagnostics {
@@ -35,11 +89,29 @@ fn world_key(ctx: &WorldRef) -> usize {
     Rc::as_ptr(ctx) as usize
 }
 
-#[derive(Default)]
+struct ClosedEntry {
+    world: Weak<RefCell<World>>,
+    was_in_world: bool,
+}
+
 pub struct SignalHub {
-    signals: HashMap<SignalKey, Vec<ConnectionRecord>>,
-    closed_instances: HashSet<(usize, String)>,
+    signals: RawHashMap<SignalKey, Vec<ConnectionRecord>, RandomState>,
+    closed_instances: RawHashMap<ClosedKey, ClosedEntry, RandomState>,
+    closed_order: VecDeque<ClosedKey>,
+    closed_sweep_at: usize,
     next_id: u64,
+}
+
+impl Default for SignalHub {
+    fn default() -> Self {
+        Self {
+            signals: RawHashMap::with_hasher(RandomState::new()),
+            closed_instances: RawHashMap::with_hasher(RandomState::new()),
+            closed_order: VecDeque::new(),
+            closed_sweep_at: INITIAL_CLOSED_SWEEP,
+            next_id: 0,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -51,7 +123,7 @@ struct ConnectionRecord {
     connected: bool,
     enabled: bool,
     once: bool,
-    owner: Option<String>,
+    owner: Option<Box<str>>,
     native: bool,
 }
 
@@ -79,8 +151,8 @@ struct ForeignConnection {
     generation: u64,
     root_world: Weak<RefCell<World>>,
     instance_class: String,
-    instance_id: String,
-    signal_name: String,
+    instance_id: Arc<str>,
+    signal_name: Arc<str>,
     connection_id: u64,
     lua_connection: bool,
 }
@@ -88,6 +160,7 @@ struct ForeignConnection {
 #[derive(Clone, Debug)]
 pub(crate) struct ActorConnectionDescriptor {
     pub id: u64,
+    #[allow(dead_code)]
     pub enabled: bool,
     pub lua_connection: bool,
 }
@@ -98,15 +171,36 @@ pub(crate) fn connection_descriptors(
     lua: &Lua, ctx: &WorldRef, instance_id: &str, signal_name: &str,
 ) -> Result<Vec<ActorConnectionDescriptor>> {
     let hub = app_hub(lua)?;
-    let key = (world_key(ctx), instance_id.to_owned(), signal_name.to_owned());
+    let key = SignalKeyRef(world_key(ctx), instance_id, signal_name);
     let mut state = hub.borrow_mut();
-    state.prune(lua, &key);
-    Ok(state.signals.get(&key).into_iter().flatten()
-        .filter(|record| record.connected || record.waiter.is_some())
-        .map(|record| ActorConnectionDescriptor {
-            id: record.id, enabled: record.connected && record.enabled,
-            lua_connection: !record.native,
-        }).collect())
+    let mut remove_key = false;
+    let out = if let Some(records) = state.signals.get_mut(&key) {
+        records.retain(|record| record.is_live(lua));
+        maybe_shrink_records(records);
+        remove_key = records.is_empty();
+        records
+            .iter()
+            .filter(|record| record.connected || record.waiter.is_some())
+            .map(|record| ActorConnectionDescriptor {
+                id: record.id,
+                enabled: record.connected && record.enabled,
+                lua_connection: !record.native,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if remove_key {
+        state.signals.remove(&key);
+        state.maybe_shrink_signals();
+    }
+    Ok(out)
+}
+
+fn maybe_shrink_records(records: &mut Vec<ConnectionRecord>) {
+    if records.capacity() > 16 && records.len() * 4 <= records.capacity() {
+        records.shrink_to(records.len().saturating_mul(2).max(4));
+    }
 }
 
 impl SignalHub {
@@ -118,10 +212,120 @@ impl SignalHub {
         self.signals.entry(key.clone()).or_default()
     }
 
-    fn prune(&mut self, lua: &Lua, key: &SignalKey) {
-        if let Some(records) = self.signals.get_mut(key) {
+    fn prune_ref(&mut self, lua: &Lua, key: SignalKeyRef<'_>) {
+        let remove_key = if let Some(records) = self.signals.get_mut(&key) {
             records.retain(|record| record.is_live(lua));
+            maybe_shrink_records(records);
+            records.is_empty()
+        } else {
+            false
+        };
+        if remove_key {
+            self.signals.remove(&key);
+            self.maybe_shrink_signals();
         }
+    }
+
+    fn maybe_shrink_signals(&mut self) {
+        let len = self.signals.len();
+        let cap = self.signals.capacity();
+        if len == 0 {
+            if cap > 8 {
+                self.signals.shrink_to_fit();
+            }
+        } else if cap > 16 && len * 4 <= cap {
+            self.signals.shrink_to(len * 2);
+        }
+    }
+
+    fn prune_closed_instances(&mut self) {
+        self.closed_instances.retain(|key, entry| {
+            let Some(world) = entry.world.upgrade() else {
+                return false;
+            };
+            if entry.was_in_world {
+                if let Ok(state) = world.try_borrow() {
+                    if !state.nodes.contains_key(&key.1) {
+                        return false;
+                    }
+                }
+            }
+            true
+        });
+        let closed_map = &self.closed_instances;
+        self.closed_order.retain(|key| closed_map.contains_key(key));
+        self.maybe_shrink_closed();
+        self.closed_sweep_at = self
+            .closed_instances
+            .len()
+            .saturating_mul(2)
+            .clamp(INITIAL_CLOSED_SWEEP, MAX_CLOSED_INSTANCES);
+    }
+
+    fn maybe_shrink_closed(&mut self) {
+        let len = self.closed_instances.len();
+        let cap = self.closed_instances.capacity();
+        if len == 0 {
+            if cap > 8 {
+                self.closed_instances.shrink_to_fit();
+            }
+            if self.closed_order.capacity() > 16 {
+                self.closed_order.shrink_to_fit();
+            }
+        } else {
+            if cap > 16 && len * 4 <= cap {
+                self.closed_instances.shrink_to(len * 2);
+            }
+            if self.closed_order.capacity() > 32 && self.closed_order.len() * 4 <= self.closed_order.capacity() {
+                self.closed_order.shrink_to(self.closed_order.len() * 2);
+            }
+        }
+    }
+
+    fn record_closed_instance(&mut self, ctx: &WorldRef, id: &str) {
+        let key_borrow = ClosedKeyRef(world_key(ctx), id);
+        let was_in_world = ctx
+            .try_borrow()
+            .ok()
+            .is_some_and(|world| world.nodes.contains_key(id));
+        if let Some(existing) = self.closed_instances.get_mut(&key_borrow) {
+            existing.was_in_world |= was_in_world;
+            return;
+        }
+        if self.closed_instances.len() >= self.closed_sweep_at {
+            self.prune_closed_instances();
+        }
+        while self.closed_instances.len() >= MAX_CLOSED_INSTANCES {
+            let Some(oldest) = self.closed_order.pop_front() else {
+                self.closed_instances.clear();
+                break;
+            };
+            self.closed_instances.remove(&oldest);
+        }
+        let key = (world_key(ctx), shared_instance_id(ctx, id));
+        self.closed_instances.insert(
+            key.clone(),
+            ClosedEntry {
+                world: Rc::downgrade(ctx),
+                was_in_world,
+            },
+        );
+        self.closed_order.push_back(key);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn signal_map_len(&self) -> usize {
+        self.signals.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn signal_map_capacity(&self) -> usize {
+        self.signals.capacity()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn closed_map_len(&self) -> usize {
+        self.closed_instances.len()
     }
 }
 
@@ -137,14 +341,34 @@ fn app_hub(lua: &Lua) -> Result<SignalHubRef> {
         .ok_or_else(|| mlua::Error::RuntimeError("local signal hub is not installed".into()))
 }
 
+pub(super) fn is_instance_closed(lua: &Lua, ctx: &WorldRef, id: &str) -> bool {
+    lua.app_data_ref::<SignalHubRef>().is_some_and(|hub| {
+        hub.borrow()
+            .closed_instances
+            .contains_key(&ClosedKeyRef(world_key(ctx), id))
+    })
+}
+
 pub(crate) fn has_listeners(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> Result<bool> {
     let hub = app_hub(lua)?;
     let mut hub = hub.borrow_mut();
-    let key = (world_key(ctx), id.into(), key.into());
-    hub.prune(lua, &key);
-    Ok(hub.signals.get(&key).is_some_and(|records| {
-        records.iter().any(|r| r.connected && (r.callback.is_some() || r.waiter.is_some()))
-    }))
+    let key_ref = SignalKeyRef(world_key(ctx), id, key);
+    let mut remove_key = false;
+    let has = if let Some(records) = hub.signals.get_mut(&key_ref) {
+        records.retain(|record| record.is_live(lua));
+        maybe_shrink_records(records);
+        remove_key = records.is_empty();
+        records
+            .iter()
+            .any(|r| r.connected && (r.callback.is_some() || r.waiter.is_some()))
+    } else {
+        false
+    };
+    if remove_key {
+        hub.signals.remove(&key_ref);
+        hub.maybe_shrink_signals();
+    }
+    Ok(has)
 }
 
 /// Counts registered local listeners and parked signal waiters. Fired
@@ -154,8 +378,11 @@ pub fn diagnostics(lua: &Lua) -> Result<SignalDiagnostics> {
     let mut hub = hub.borrow_mut();
     hub.signals.retain(|_, records| {
         records.retain(|record| record.is_live(lua));
+        maybe_shrink_records(records);
         !records.is_empty()
     });
+    hub.maybe_shrink_signals();
+    hub.prune_closed_instances();
     let mut result = SignalDiagnostics {
         active_signal_keys: hub
             .signals
@@ -190,11 +417,30 @@ fn normalize_lua_errors(lua: &Lua, function: Function) -> Result<Function> {
     factory.call(function)
 }
 
+fn normalize_executor_lua_errors(lua: &Lua, function: Function) -> Result<Function> {
+    super::closures::mark_executor_closure(lua, &function)?;
+    let chunk = lua
+        .load(
+            "return function(core) return function(...)\n\
+            local result = table.pack(pcall(core, ...))\n\
+            if not result[1] then error(tostring(result[2]), 2) end\n\
+            return table.unpack(result, 2, result.n)\n\
+        end end",
+        )
+        .into_function()?;
+    super::closures::mark_executor_closure(lua, &chunk)?;
+    let factory: Function = chunk.call(())?;
+    super::closures::mark_executor_closure(lua, &factory)?;
+    let wrapped: Function = factory.call(function)?;
+    super::closures::mark_executor_closure(lua, &wrapped)?;
+    Ok(wrapped)
+}
+
 /// Return a handle for an opaque, world-scoped local event identifier.
 pub fn signal(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> Result<Value> {
     let hub = app_hub(lua)?;
     Ok(Value::UserData(lua.create_userdata(SignalHandle {
-        key: (world_key(ctx), id.to_owned(), key.to_owned()),
+        key: make_signal_key(ctx, id, key),
         world: Rc::downgrade(ctx),
         hub: Rc::downgrade(&hub),
     })?))
@@ -203,11 +449,17 @@ pub fn signal(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> Result<Value> {
 /// Return a signal's canonical target and key only when the handle belongs to
 /// the currently installed SignalHub and this exact world. Compatibility APIs
 /// must never accept a structurally similar userdata from another VM.
-pub(crate) fn replicated_key(lua: &Lua, ctx: &WorldRef, value: &Value) -> Result<(String, String)> {
+pub(crate) fn replicated_key(
+    lua: &Lua,
+    ctx: &WorldRef,
+    value: &Value,
+) -> Result<(Arc<str>, Arc<str>)> {
     let Value::UserData(data) = value else {
         return Err(mlua::Error::RuntimeError("RBXScriptSignal expected".into()));
     };
-    let handle = data.borrow::<SignalHandle>()?;
+    let handle = data
+        .borrow::<SignalHandle>()
+        .map_err(|_| mlua::Error::RuntimeError("RBXScriptSignal expected".into()))?;
     let world = handle.world.upgrade()
         .ok_or_else(|| mlua::Error::RuntimeError("signal world has been released".into()))?;
     let hub = handle.hub.upgrade()
@@ -234,13 +486,13 @@ pub fn connect_owned(
     world::watch_property_signal(lua, ctx, id, key)?;
     let hub = app_hub(lua)?;
     let mut hub = hub.borrow_mut();
-    let key = (world_key(ctx), id.to_owned(), key.to_owned());
+    let signal_key = make_signal_key(ctx, id, key);
     // The engine accepts new connections on a destroyed instance; they simply
     // may never fire. Games rely on this when re-registering handlers.
-    hub.prune(lua, &key);
+    hub.prune_ref(lua, key_ref(&signal_key));
     let active = hub
         .signals
-        .get(&key)
+        .get(&signal_key)
         .map_or(0, |v| v.iter().filter(|c| c.connected).count());
     if active >= MAX_CONNECTIONS {
         return Err(mlua::Error::RuntimeError(
@@ -248,19 +500,20 @@ pub fn connect_owned(
         ));
     }
     hub.next_id = hub.next_id.wrapping_add(1).max(1);
-    let id = hub.next_id;
-    hub.records_mut(&key).push(ConnectionRecord {
-        id,
+    let conn_id = hub.next_id;
+    let owner_str: String = owner.into();
+    hub.records_mut(&signal_key).push(ConnectionRecord {
+        id: conn_id,
         callback: Some(callback),
         waiter: None,
         creator_thread: Some(lua.current_thread()),
         connected: true,
         enabled: true,
         once,
-        owner: Some(owner.into()),
+        owner: Some(owner_str.into_boxed_str()),
         native: false,
     });
-    Ok(id)
+    Ok(conn_id)
 }
 
 /// Add an engine-owned record without a Luau callback. It appears in
@@ -275,16 +528,21 @@ pub fn connect_native(
 ) -> Result<u64> {
     let hub = app_hub(lua)?;
     let mut hub = hub.borrow_mut();
-    let signal_key = (world_key(ctx), instance_id.to_owned(), key.to_owned());
-    if hub
-        .closed_instances
-        .contains(&(signal_key.0, signal_key.1.clone()))
+    let world_id = world_key(ctx);
+    let destroyed_in_world = ctx.try_borrow().ok().is_some_and(|world| {
+        world.nodes.contains_key(instance_id) && !world.nodes.is_live(instance_id)
+    });
+    if destroyed_in_world
+        || hub
+            .closed_instances
+            .contains_key(&ClosedKeyRef(world_id, instance_id))
     {
         return Err(mlua::Error::RuntimeError(
             "cannot connect to a destroyed local instance".into(),
         ));
     }
-    hub.prune(lua, &signal_key);
+    let signal_key = make_signal_key(ctx, instance_id, key);
+    hub.prune_ref(lua, key_ref(&signal_key));
     if hub
         .signals
         .get(&signal_key)
@@ -295,19 +553,20 @@ pub fn connect_native(
         ));
     }
     hub.next_id = hub.next_id.wrapping_add(1).max(1);
-    let id = hub.next_id;
+    let conn_id = hub.next_id;
+    let owner_str: String = owner.into();
     hub.records_mut(&signal_key).push(ConnectionRecord {
-        id,
+        id: conn_id,
         callback: None,
         waiter: None,
         creator_thread: None,
         connected: true,
         enabled: true,
         once: false,
-        owner: Some(owner.into()),
+        owner: Some(owner_str.into_boxed_str()),
         native: true,
     });
-    Ok(id)
+    Ok(conn_id)
 }
 
 /// Return whether an owner-tagged connection is present and enabled. This is
@@ -322,8 +581,8 @@ pub fn owned_status(
 ) -> Result<Option<(bool, bool)>> {
     let hub = app_hub(lua)?;
     let hub = hub.borrow();
-    let key = (world_key(ctx), id.to_owned(), key.to_owned());
-    Ok(hub.signals.get(&key).and_then(|rows| {
+    let key_ref = SignalKeyRef(world_key(ctx), id, key);
+    Ok(hub.signals.get(&key_ref).and_then(|rows| {
         rows.iter()
             .find(|row| row.owner.as_deref() == Some(owner))
             .map(|row| (row.connected, row.enabled))
@@ -333,9 +592,18 @@ pub fn owned_status(
 /// Remove all connections registered by a specific engine-owned subscription.
 pub fn disconnect_owned(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, owner: &str) -> Result<()> {
     let hub = app_hub(lua)?;
-    let key = (world_key(ctx), id.to_owned(), key.to_owned());
-    if let Some(rows) = hub.borrow_mut().signals.get_mut(&key) {
+    let mut state = hub.borrow_mut();
+    let key_ref = SignalKeyRef(world_key(ctx), id, key);
+    let remove_key = if let Some(rows) = state.signals.get_mut(&key_ref) {
         rows.retain(|row| row.owner.as_deref() != Some(owner));
+        maybe_shrink_records(rows);
+        rows.is_empty()
+    } else {
+        false
+    };
+    if remove_key {
+        state.signals.remove(&key_ref);
+        state.maybe_shrink_signals();
     }
     Ok(())
 }
@@ -346,10 +614,15 @@ pub fn cleanup_owner(lua: &Lua, owner: &str) -> Result<usize> {
     let hub = app_hub(lua)?;
     let mut hub = hub.borrow_mut();
     let mut removed = 0;
-    for records in hub.signals.values_mut() {
+    hub.signals.retain(|_, records| {
         let before = records.len();
         records.retain(|c| c.owner.as_deref() != Some(owner));
         removed += before - records.len();
+        maybe_shrink_records(records);
+        !records.is_empty()
+    });
+    if removed > 0 {
+        hub.maybe_shrink_signals();
     }
     Ok(removed)
 }
@@ -358,21 +631,22 @@ pub fn cleanup_owner(lua: &Lua, owner: &str) -> Result<usize> {
 /// tuple so destroying a node cannot leave scheduler tasks parked forever.
 pub fn cleanup_instance(lua: &Lua, ctx: &WorldRef, id: &str) -> Result<usize> {
     let hub = app_hub(lua)?;
-    let instance = (world_key(ctx), id.to_owned());
+    let world_id = world_key(ctx);
     let waiters = {
         let mut state = hub.borrow_mut();
-        state.closed_instances.insert(instance.clone());
-        let keys = state
-            .signals
-            .keys()
-            .filter(|key| key.0 == instance.0 && key.1 == instance.1)
-            .cloned()
-            .collect::<Vec<_>>();
+        state.record_closed_instance(ctx, id);
         let mut waiters = Vec::new();
-        for key in keys {
-            if let Some(records) = state.signals.remove(&key) {
-                waiters.extend(records.into_iter().filter_map(|record| record.waiter));
+        let before = state.signals.len();
+        state.signals.retain(|key, records| {
+            if key.0 == world_id && key.1.as_ref() == id {
+                waiters.extend(records.drain(..).filter_map(|record| record.waiter));
+                false
+            } else {
+                true
             }
+        });
+        if state.signals.len() != before {
+            state.maybe_shrink_signals();
         }
         waiters
     };
@@ -397,17 +671,27 @@ pub fn cleanup_instance(lua: &Lua, ctx: &WorldRef, id: &str) -> Result<usize> {
 /// Incoming event arguments need not be materialized when no script receives them.
 pub(super) fn has_receivers(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> Result<bool> {
     let hub = app_hub(lua)?;
-    let key = (world_key(ctx), id.to_owned(), key.to_owned());
+    let key_ref = SignalKeyRef(world_key(ctx), id, key);
     let mut state = hub.borrow_mut();
-    state.prune(lua, &key);
-    Ok(state.signals.get(&key).is_some_and(|records| {
+    let mut remove_key = false;
+    let has = if let Some(records) = state.signals.get_mut(&key_ref) {
+        records.retain(|record| record.is_live(lua));
+        maybe_shrink_records(records);
+        remove_key = records.is_empty();
         records.iter().any(|record| {
             record.connected
                 && record.enabled
                 && !record.native
                 && (record.callback.is_some() || record.waiter.is_some())
         })
-    }))
+    } else {
+        false
+    };
+    if remove_key {
+        state.signals.remove(&key_ref);
+        state.maybe_shrink_signals();
+    }
+    Ok(has)
 }
 
 /// A receipt needs only IDs of subscribed hierarchy signals, never cloned Lua
@@ -415,12 +699,19 @@ pub(super) fn has_receivers(lua: &Lua, ctx: &WorldRef, id: &str, key: &str) -> R
 pub(super) fn observed_ids(lua: &Lua, ctx: &WorldRef, names: &[&str]) -> HashMap<String, HashSet<String>> {
     let Some(hub) = lua.app_data_ref::<SignalHubRef>().map(|hub| hub.clone()) else { return HashMap::new() };
     let mut observed = HashMap::<String, HashSet<String>>::new();
+    let expected_world = world_key(ctx);
     for ((owner, id, name), records) in &hub.borrow().signals {
-        if *owner == world_key(ctx) && names.contains(&name.as_str()) && records.iter().any(|record| {
+        if *owner == expected_world && names.contains(&name.as_ref()) && records.iter().any(|record| {
             record.connected && record.enabled && !record.native && record.is_live(lua)
                 && (record.callback.is_some() || record.waiter.is_some())
         }) {
-            observed.entry(name.clone()).or_default().insert(id.clone());
+            if let Some(ids) = observed.get_mut(name.as_ref()) {
+                ids.insert(id.as_ref().to_owned());
+            } else {
+                let mut ids = HashSet::new();
+                ids.insert(id.as_ref().to_owned());
+                observed.insert(name.as_ref().to_owned(), ids);
+            }
         }
     }
     observed
@@ -430,12 +721,12 @@ pub(super) fn observed_ids(lua: &Lua, ctx: &WorldRef, names: &[&str]) -> HashMap
 /// Callbacks are queued on the local scheduler; waiters resume with that tuple.
 pub fn fire(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, args: MultiValue) -> Result<()> {
     let hub = app_hub(lua)?;
-    let key = (world_key(ctx), id.to_owned(), key.to_owned());
+    let key_ref = SignalKeyRef(world_key(ctx), id, key);
     let mut deliveries = Vec::new();
     {
         let mut state = hub.borrow_mut();
-        state.prune(lua, &key);
-        if let Some(records) = state.signals.get_mut(&key) {
+        let remove_key = if let Some(records) = state.signals.get_mut(&key_ref) {
+            records.retain(|record| record.is_live(lua));
             for record in records.iter_mut() {
                 if !record.connected || !record.enabled || record.native {
                     continue;
@@ -452,6 +743,14 @@ pub fn fire(lua: &Lua, ctx: &WorldRef, id: &str, key: &str, args: MultiValue) ->
                 }
             }
             records.retain(|r| r.connected || r.waiter.is_some());
+            maybe_shrink_records(records);
+            records.is_empty()
+        } else {
+            false
+        };
+        if remove_key {
+            state.signals.remove(&key_ref);
+            state.maybe_shrink_signals();
         }
     }
     for delivery in deliveries {
@@ -498,19 +797,15 @@ fn is_destroyed(handle: &SignalHandle, hub: &SignalHubRef) -> bool {
     if hub
         .borrow()
         .closed_instances
-        .contains(&(handle.key.0, handle.key.1.clone()))
+        .contains_key(&ClosedKeyRef(handle.key.0, &handle.key.1))
     {
         return true;
     }
     let Some(world) = handle.world.upgrade() else {
         return true;
     };
-    let destroyed = world
-        .borrow()
-        .nodes
-        .get(&handle.key.1)
-        .is_some_and(|node| node.destroyed);
-    destroyed
+    let world = world.borrow();
+    world.nodes.contains_key(&handle.key.1) && !world.nodes.is_live(&handle.key.1)
 }
 
 /// Local counterpart of the executor compatibility global. It queues authored
@@ -530,16 +825,17 @@ fn firesignal(lua: &Lua, args: MultiValue) -> Result<()> {
     let mut deliveries = Vec::new();
     {
         let mut state = hub.borrow_mut();
-        state.prune(lua, &handle.key);
+        let kref = key_ref(&handle.key);
+        state.prune_ref(lua, kref);
         let ids = state
             .signals
-            .get(&handle.key)
+            .get(&kref)
             .into_iter()
             .flatten()
             .filter(|record| record.connected && record.enabled && !record.native)
             .map(|record| record.id)
             .collect::<Vec<_>>();
-        if let Some(records) = state.signals.get_mut(&handle.key) {
+        let remove_key = if let Some(records) = state.signals.get_mut(&kref) {
             for id in ids {
                 let Some(record) = records.iter_mut().find(|record| record.id == id) else {
                     continue;
@@ -558,6 +854,14 @@ fn firesignal(lua: &Lua, args: MultiValue) -> Result<()> {
                 }
             }
             records.retain(|record| record.connected || record.waiter.is_some());
+            maybe_shrink_records(records);
+            records.is_empty()
+        } else {
+            false
+        };
+        if remove_key {
+            state.signals.remove(&kref);
+            state.maybe_shrink_signals();
         }
     }
     for delivery in deliveries {
@@ -577,7 +881,7 @@ fn firesignal(lua: &Lua, args: MultiValue) -> Result<()> {
 
 fn getconnections(lua: &Lua, signal_value: Value) -> Result<mlua::Table> {
     let (handle, hub) = signal_from_value(lua, signal_value)?;
-    hub.borrow_mut().prune(lua, &handle.key);
+    hub.borrow_mut().prune_ref(lua, key_ref(&handle.key));
     let ids = if is_destroyed(&handle, &hub) {
         Vec::new()
     } else {
@@ -600,20 +904,29 @@ fn getconnections(lua: &Lua, signal_value: Value) -> Result<mlua::Table> {
         })?)?;
     }
     let Some(root_world) = handle.world.upgrade() else { return Ok(result) };
-    let root_node = root_world.borrow().nodes.get(&handle.key.1).cloned();
+    let root_class = {
+        let world = root_world.borrow();
+        if !handle.key.1.starts_with("local:")
+            && world.nodes.is_live(&handle.key.1)
+            && world.nodes.server_owned(&handle.key.1) == Some(true)
+        {
+            world.nodes.class_name(&handle.key.1).map(str::to_owned)
+        } else {
+            None
+        }
+    };
     // Only shared received instances have identity across Actor worlds. Local
     // IDs can collide only within one VM and are intentionally excluded.
-    if let Some(root_node) = root_node.filter(|node| !node.destroyed && node.server_owned
-        && !handle.key.1.starts_with("local:")) {
+    if let Some(root_class) = root_class {
         for (actor_id, generation, descriptor) in super::actors::foreign_connections(
-            lua, &root_world, &handle.key.1, &root_node.class_name, &handle.key.2,
+            lua, &root_world, &handle.key.1, &root_class, &handle.key.2,
         )? {
             index += 1;
             result.raw_set(index, lua.create_userdata(ConnectionHandle {
                 key: handle.key.clone(), id: descriptor.id, hub: Rc::downgrade(&hub),
                 foreign: Some(ForeignConnection {
                     actor_id, generation, root_world: Rc::downgrade(&root_world),
-                    instance_class: root_node.class_name.clone(), instance_id: handle.key.1.clone(),
+                    instance_class: root_class.clone(), instance_id: handle.key.1.clone(),
                     signal_name: handle.key.2.clone(), connection_id: descriptor.id, lua_connection: descriptor.lua_connection,
                 }),
             })?)?;
@@ -629,7 +942,7 @@ fn register_waiter(lua: &Lua, key: SignalKey, hub: Weak<RefCell<SignalHub>>) -> 
         .ok_or_else(|| mlua::Error::RuntimeError("local signal hub has been released".into()))?;
     {
         let mut state = hub.borrow_mut();
-        state.prune(lua, &key);
+        state.prune_ref(lua, key_ref(&key));
         let active = state
             .signals
             .get(&key)
@@ -721,6 +1034,7 @@ impl UserData for SignalHandle {
                         let hub = weak.upgrade().ok_or_else(|| {
                             mlua::Error::RuntimeError("local signal hub has been released".into())
                         })?;
+                        hub.borrow_mut().prune_ref(lua, key_ref(&key));
                         let ids: Vec<u64> = hub
                             .borrow()
                             .signals
@@ -759,7 +1073,7 @@ fn connect_to(
     once: bool,
 ) -> Result<ConnectionHandle> {
     let mut state = hub.borrow_mut();
-    state.prune(lua, key);
+    state.prune_ref(lua, key_ref(key));
     let active = state
         .signals
         .get(key)
@@ -867,29 +1181,34 @@ fn foreign_status(lua: &Lua, foreign: &ForeignConnection) -> Option<(bool, bool)
     super::actors::with_actor_generation_world(lua, &actor_id, generation, |actor_lua, actor_world| {
         if !foreign_world_matches(&root, actor_world, foreign) { return Ok(None); }
         let hub = app_hub(actor_lua)?;
-        let key = (world_key(actor_world), foreign.instance_id.clone(), foreign.signal_name.clone());
-        hub.borrow_mut().prune(actor_lua, &key);
+        let key_ref = SignalKeyRef(world_key(actor_world), &foreign.instance_id, &foreign.signal_name);
+        hub.borrow_mut().prune_ref(actor_lua, key_ref);
         let state = hub.borrow();
-        Ok(state.signals.get(&key).into_iter().flatten().find(|r| r.id == foreign.connection_id)
+        Ok(state.signals.get(&key_ref).into_iter().flatten().find(|r| r.id == foreign.connection_id)
             .map(|r| (r.connected || r.waiter.is_some(), r.connected && r.enabled)))
     }).ok().flatten().flatten()
 }
 
 fn foreign_world_matches(root: &WorldRef, actor: &WorldRef, foreign: &ForeignConnection) -> bool {
     let Some(expected) = foreign.root_world.upgrade() else { return false };
-    if !Rc::ptr_eq(&expected, root) { return false; }
-    let root_node = root.borrow().nodes.get(&foreign.instance_id).cloned();
-    let actor_node = actor.borrow().nodes.get(&foreign.instance_id).cloned();
-    matches!((root_node, actor_node), (Some(root), Some(actor))
-        if !root.destroyed && !actor.destroyed && root.server_owned && actor.server_owned
-            && !foreign.instance_id.starts_with("local:")
-            && root.class_name == foreign.instance_class && actor.class_name == foreign.instance_class)
+    if !Rc::ptr_eq(&expected, root) || foreign.instance_id.starts_with("local:") {
+        return false;
+    }
+    let root_state = root.borrow();
+    let actor_state = actor.borrow();
+    let id = &*foreign.instance_id;
+    root_state.nodes.is_live(id)
+        && actor_state.nodes.is_live(id)
+        && root_state.nodes.server_owned(id) == Some(true)
+        && actor_state.nodes.server_owned(id) == Some(true)
+        && root_state.nodes.class_name(id) == Some(foreign.instance_class.as_str())
+        && actor_state.nodes.class_name(id) == Some(foreign.instance_class.as_str())
 }
 
 fn set_connection_enabled(lua: &Lua, ctx: &WorldRef, id: &str, name: &str, connection_id: u64, enabled: bool) -> Result<()> {
     let hub = app_hub(lua)?;
-    let key = (world_key(ctx), id.to_owned(), name.to_owned());
-    if let Some(record) = hub.borrow_mut().signals.get_mut(&key).into_iter().flatten().find(|r| r.id == connection_id) { record.enabled = enabled; }
+    let key_ref = SignalKeyRef(world_key(ctx), id, name);
+    if let Some(record) = hub.borrow_mut().signals.get_mut(&key_ref).into_iter().flatten().find(|r| r.id == connection_id) { record.enabled = enabled; }
     Ok(())
 }
 
@@ -956,7 +1275,19 @@ fn fire_connection(lua: &Lua, this: &ConnectionHandle, args: MultiValue, defer: 
 fn disconnect(lua: &Lua, this: &ConnectionHandle) -> Result<()> {
     if let Some(foreign) = &this.foreign { return disconnect_foreign(lua, foreign); }
     let Some(hub) = this.hub.upgrade() else { return Ok(()) };
-    if let Some(records) = hub.borrow_mut().signals.get_mut(&this.key) { records.retain(|record| record.id != this.id); }
+    let mut state = hub.borrow_mut();
+    let kref = key_ref(&this.key);
+    let remove_key = if let Some(records) = state.signals.get_mut(&kref) {
+        records.retain(|record| record.id != this.id);
+        maybe_shrink_records(records);
+        records.is_empty()
+    } else {
+        false
+    };
+    if remove_key {
+        state.signals.remove(&kref);
+        state.maybe_shrink_signals();
+    }
     Ok(())
 }
 
@@ -966,8 +1297,19 @@ fn disconnect_foreign(lua: &Lua, foreign: &ForeignConnection) -> Result<()> {
     let _ = super::actors::with_actor_generation_world(lua, &actor_id, generation, |actor_lua, actor_world| {
         if !foreign_world_matches(&root, actor_world, foreign) { return Ok(()); }
         let hub = app_hub(actor_lua)?;
-        let key = (world_key(actor_world), foreign.instance_id.clone(), foreign.signal_name.clone());
-        if let Some(rows) = hub.borrow_mut().signals.get_mut(&key) { rows.retain(|r| r.id != foreign.connection_id); }
+        let mut state = hub.borrow_mut();
+        let kref = SignalKeyRef(world_key(actor_world), &foreign.instance_id, &foreign.signal_name);
+        let remove_key = if let Some(rows) = state.signals.get_mut(&kref) {
+            rows.retain(|r| r.id != foreign.connection_id);
+            maybe_shrink_records(rows);
+            rows.is_empty()
+        } else {
+            false
+        };
+        if remove_key {
+            state.signals.remove(&kref);
+            state.maybe_shrink_signals();
+        }
         Ok(())
     })?;
     Ok(())
@@ -981,11 +1323,28 @@ pub fn install(lua: &Lua, _ctx: &WorldRef) -> Result<()> {
     }
     let globals = lua.globals();
     let fire = lua.create_function(|lua, args: MultiValue| firesignal(lua, args))?;
-    globals.set("firesignal", normalize_lua_errors(lua, fire)?)?;
+    globals.set("firesignal", normalize_executor_lua_errors(lua, fire)?)?;
     let connections = lua.create_function(|lua, mut args: MultiValue| {
         let signal = args.pop_front().unwrap_or(Value::Nil);
         getconnections(lua, signal)
     })?;
-    globals.set("getconnections", normalize_lua_errors(lua, connections)?)?;
+    globals.set(
+        "getconnections",
+        normalize_executor_lua_errors(lua, connections)?,
+    )?;
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn borrowed_key_hashes_match(world_id: usize, id: &str, name: &str) -> bool {
+    use std::hash::BuildHasher;
+    let state = RandomState::new();
+    let owned: SignalKey = (world_id, Arc::from(id), Arc::from(name));
+    let borrowed = SignalKeyRef(world_id, id, name);
+    let closed_owned: ClosedKey = (world_id, Arc::from(id));
+    let closed_borrowed = ClosedKeyRef(world_id, id);
+    state.hash_one(&owned) == state.hash_one(&borrowed)
+        && borrowed.equivalent(&owned)
+        && state.hash_one(&closed_owned) == state.hash_one(&closed_borrowed)
+        && closed_borrowed.equivalent(&closed_owned)
 }

@@ -1,28 +1,40 @@
 //! AttributesReplicate snapshots, shared by the canonical store and VM adapter.
 //! A bad explicit blob invalidates the map; it is never a known empty map.
 use crate::{replication::read_attribute_value, wire::{Reader, WireError}};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value};
+use std::borrow::Cow;
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
 
 fn decode(value: &Value) -> Result<Map<String, Value>, WireError> {
-    let bytes = if let Some(text) = value.as_str() {
+    let bytes: Cow<'_, [u8]> = if let Some(text) = value.as_str() {
         if text.len() > 1024 * 1024 { return Err(WireError::new("Attribute blob exceeds limit")); }
-        text.as_bytes().to_vec()
+        Cow::Borrowed(text.as_bytes())
     } else {
         let text = value.get("$bytes_hex").and_then(Value::as_str)
             .filter(|s| s.len() <= 2 * 1024 * 1024 && s.len() % 2 == 0)
             .ok_or_else(|| WireError::new("Invalid attribute blob"))?;
-        text.as_bytes().chunks_exact(2).map(|c| {
-            let a = (c[0] as char).to_digit(16);
-            let b = (c[1] as char).to_digit(16);
-            a.zip(b).map(|(a,b)| (a*16+b) as u8)
-                .ok_or_else(|| WireError::new("Invalid attribute hex"))
-        }).collect::<Result<Vec<_>,_>>()?
+        let mut decoded = Vec::with_capacity(text.len() / 2);
+        for c in text.as_bytes().chunks_exact(2) {
+            let (Some(a), Some(b)) = (hex_nibble(c[0]), hex_nibble(c[1])) else {
+                return Err(WireError::new("Invalid attribute hex"));
+            };
+            decoded.push((a << 4) | b);
+        }
+        Cow::Owned(decoded)
     };
-    let mut result = Map::new();
-    if bytes.is_empty() { return Ok(result); }
+    if bytes.is_empty() { return Ok(Map::new()); }
     let mut reader = Reader::new(&bytes);
     let count = reader.u32()?;
     if count > 1024 { return Err(WireError::new("Attribute count exceeds limit")); }
+    let mut result = Map::with_capacity(count as usize);
     for _ in 0..count {
         let len = reader.u32()? as usize;
         if !(1..=100).contains(&len) { return Err(WireError::new("Invalid attribute name")); }
@@ -38,17 +50,31 @@ fn decode(value: &Value) -> Result<Map<String, Value>, WireError> {
 }
 
 pub(crate) fn snapshot(blob: &Value) -> Map<String, Value> {
+    let mut map = Map::with_capacity(2);
     match decode(blob) {
-        Ok(values) => json!({"attributes":values,"attributes_known":true}).as_object().unwrap().clone(),
-        Err(_) => json!({"attributes":{},"attributes_known":false}).as_object().unwrap().clone(),
+        Ok(values) => {
+            map.insert("attributes".to_owned(), Value::Object(values));
+            map.insert("attributes_known".to_owned(), Value::Bool(true));
+        }
+        Err(_) => {
+            map.insert("attributes".to_owned(), Value::Object(Map::new()));
+            map.insert("attributes_known".to_owned(), Value::Bool(false));
+        }
     }
+    map
 }
 
 pub(crate) fn creation(blob: Option<&Value>, fresh_complete: bool) -> Map<String, Value> {
     if let Some(blob) = blob { return snapshot(blob); }
     if fresh_complete {
-        return json!({"attributes":{},"attributes_known":true,"attributes_origin":"constructor_default"})
-            .as_object().unwrap().clone();
+        let mut map = Map::with_capacity(3);
+        map.insert("attributes".to_owned(), Value::Object(Map::new()));
+        map.insert("attributes_known".to_owned(), Value::Bool(true));
+        map.insert(
+            "attributes_origin".to_owned(),
+            Value::String("constructor_default".to_owned()),
+        );
+        return map;
     }
     Map::new()
 }
@@ -57,6 +83,7 @@ pub(crate) fn creation(blob: Option<&Value>, fresh_complete: bool) -> Map<String
 mod tests {
     use super::*;
     use crate::world::WorldStore;
+    use serde_json::json;
     fn blob(bytes: &[u8]) -> Value {
         json!({"$bytes_hex":bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()})
     }
@@ -72,8 +99,28 @@ mod tests {
             assert_eq!(snapshot(&blob(raw))["attributes_known"], false);
         }
         assert!(creation(None, false).is_empty());
-        assert_eq!(creation(None, true)["attributes_known"], true);
+        assert_eq!(
+            Value::Object(creation(None, true)),
+            json!({"attributes":{},"attributes_known":true,"attributes_origin":"constructor_default"})
+        );
         assert_eq!(creation(Some(&Value::Null), true)["attributes_known"], false);
+        // Borrowed string blobs decode losslessly without hex wrapping.
+        let empty_str = Value::String(String::new());
+        assert_eq!(
+            Value::Object(snapshot(&empty_str)),
+            json!({"attributes":{},"attributes_known":true})
+        );
+        let inline_raw = [1,0,0,0, 2,0,0,0,b'h',b'i', 2,2,0,0,0,b'o',b'k'];
+        let inline_str = Value::String(std::str::from_utf8(&inline_raw).unwrap().to_owned());
+        assert_eq!(
+            Value::Object(snapshot(&inline_str)),
+            json!({"attributes":{"hi":"ok"},"attributes_known":true})
+        );
+        // Uppercase hex is accepted identically.
+        assert_eq!(
+            Value::Object(snapshot(&json!({"$bytes_hex":"0100000001000000780202000000FF0A"}))),
+            json!({"attributes":{"x":{"$bytes_hex":"ff0a"}},"attributes_known":true})
+        );
     }
     #[test]
     fn canonical_creation_updates_and_bad_blobs_preserve_knowledge() {

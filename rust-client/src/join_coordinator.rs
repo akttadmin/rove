@@ -229,6 +229,7 @@ fn owned_private_server_ids(
     Ok((place_id, universe_id, vip_server_id))
 }
 
+#[allow(dead_code)]
 fn metadata_u64(value: &Value) -> Option<u64> {
     value.as_u64()
 }
@@ -399,6 +400,7 @@ fn parse_share_code(share_url: &str) -> Result<String, SessionError> {
 }
 
 /// Non-sensitive shape check used by local CLI validation.
+#[allow(dead_code)]
 pub(crate) fn valid_share_link_shape(value: &str) -> bool {
     parse_share_code(value).is_ok()
 }
@@ -457,7 +459,7 @@ fn read_private_json(path: impl AsRef<Path>) -> Result<Value, SessionError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let mut file = options
+        let file = options
             .open(path)
             .map_err(|_| SessionError::new("Private target file is unavailable"))?;
         let metadata = file
@@ -558,7 +560,12 @@ fn is_verified_playable_row(rows: &[Value], place_id: u64) -> bool {
 }
 
 pub const MAX_ALLOCATION_ATTEMPTS: u8 = 8;
+/// A queue for a full server can take minutes; keep polling like the
+/// official client does (about 3 minutes at the normal delay).
+pub const MAX_QUEUED_ATTEMPTS: u8 = 60;
 pub const PENDING_RETRY_DELAY: Duration = Duration::from_secs(3);
+/// Backoff when Roblox reports the join requests as flooded (rate-limited).
+pub const FLOODED_RETRY_DELAY: Duration = Duration::from_secs(6);
 const CANCEL_POLL: Duration = Duration::from_millis(50);
 
 /// Cloneable cancellation shared between the session owner and UI commands.
@@ -615,6 +622,7 @@ pub enum JoinOutcome {
         attempts: u8,
         http_status: u16,
         status: Option<i64>,
+        message: Option<String>,
     },
     Ready {
         attempts: u8,
@@ -699,6 +707,7 @@ fn progress_for(attempt: u8, result: &AllocationResult) -> JoinProgress {
         AllocationResult::Rejected {
             http_status,
             status,
+            ..
         } => (*http_status, *status, ProgressState::Rejected),
         AllocationResult::Ready(_) => (200, Some(2), ProgressState::Ready),
     };
@@ -715,8 +724,8 @@ fn run_policy(
     mut request: impl FnMut(u8) -> Result<AllocationResult, SessionError>,
     mut wait: impl FnMut(Duration, &CancellationToken) -> bool,
 ) -> Result<JoinOutcome, SessionError> {
-    let mut attempts = 0;
-    while attempts < MAX_ALLOCATION_ATTEMPTS {
+    let mut attempts: u8 = 0;
+    loop {
         if cancellation.is_cancelled() {
             return Ok(JoinOutcome::Cancelled { attempts });
         }
@@ -741,31 +750,42 @@ fn run_policy(
             AllocationResult::Rejected {
                 http_status,
                 status,
+                message,
             } => {
                 return Ok(JoinOutcome::Rejected {
                     attempts,
                     http_status,
                     status,
+                    message,
                 });
             }
             AllocationResult::Pending {
                 http_status,
                 status,
             } => {
-                if attempts == MAX_ALLOCATION_ATTEMPTS {
+                let budget = if status == crate::allocation::JOIN_STATUS_QUEUED {
+                    MAX_QUEUED_ATTEMPTS
+                } else {
+                    MAX_ALLOCATION_ATTEMPTS
+                };
+                if attempts >= budget {
                     return Ok(JoinOutcome::PendingExhausted {
                         attempts,
                         http_status,
                         status,
                     });
                 }
-                if !wait(PENDING_RETRY_DELAY, cancellation) {
+                let delay = if status == crate::allocation::JOIN_STATUS_FLOODED {
+                    FLOODED_RETRY_DELAY
+                } else {
+                    PENDING_RETRY_DELAY
+                };
+                if !wait(delay, cancellation) {
                     return Ok(JoinOutcome::Cancelled { attempts });
                 }
             }
         }
     }
-    unreachable!("the allocation loop returns on its final attempt")
 }
 
 fn sleep_cancellable(delay: Duration, cancellation: &CancellationToken) -> bool {
@@ -959,6 +979,7 @@ mod tests {
                     AllocationResult::Rejected {
                         http_status: 403,
                         status: Some(9),
+                        message: None,
                     }
                 })
             },
@@ -970,7 +991,8 @@ mod tests {
             JoinOutcome::Rejected {
                 attempts: 3,
                 http_status: 403,
-                status: Some(9)
+                status: Some(9),
+                ..
             }
         ));
         assert_eq!(calls.get(), 3);
@@ -997,6 +1019,57 @@ mod tests {
             }
         ));
         assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn a_queue_keeps_polling_past_the_normal_budget_and_flooding_backs_off() {
+        let cancellation = CancellationToken::new();
+        let calls = Cell::new(0_u8);
+        let result = run_policy(
+            &cancellation,
+            |_| {
+                let next = calls.get() + 1;
+                calls.set(next);
+                Ok(if next < 20 {
+                    AllocationResult::Pending { status: crate::allocation::JOIN_STATUS_QUEUED, http_status: 200 }
+                } else {
+                    AllocationResult::Rejected { http_status: 200, status: Some(6), message: None }
+                })
+            },
+            |delay, _| delay == PENDING_RETRY_DELAY,
+        )
+        .unwrap();
+        assert!(matches!(result, JoinOutcome::Rejected { attempts: 20, status: Some(6), .. }));
+        let calls = Cell::new(0_u8);
+        let result = run_policy(
+            &cancellation,
+            |_| {
+                calls.set(calls.get() + 1);
+                Ok(AllocationResult::Pending { status: crate::allocation::JOIN_STATUS_QUEUED, http_status: 200 })
+            },
+            |_, _| true,
+        )
+        .unwrap();
+        assert!(matches!(result, JoinOutcome::PendingExhausted { attempts: MAX_QUEUED_ATTEMPTS, status: 22, .. }));
+        let delays = std::cell::RefCell::new(Vec::new());
+        let calls = Cell::new(0_u8);
+        let _ = run_policy(
+            &cancellation,
+            |_| {
+                let next = calls.get() + 1;
+                calls.set(next);
+                Ok(if next < 3 {
+                    AllocationResult::Pending { status: crate::allocation::JOIN_STATUS_FLOODED, http_status: 200 }
+                } else {
+                    AllocationResult::Rejected { http_status: 200, status: Some(12), message: None }
+                })
+            },
+            |delay, _| {
+                delays.borrow_mut().push(delay);
+                true
+            },
+        );
+        assert_eq!(*delays.borrow(), vec![FLOODED_RETRY_DELAY, FLOODED_RETRY_DELAY]);
     }
 
     #[test]

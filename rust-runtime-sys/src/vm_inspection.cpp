@@ -211,7 +211,12 @@ extern "C" {
 
 int rove_vm_getgc(lua_State* L) {
     const bool include_tables = lua_toboolean(L, 1) != 0;
+    if (!lua_checkstack(L, 3)) {
+        luaL_error(L, "stack space unavailable");
+        return 0;
+    }
     collect_before_snapshot(L);
+    PrototypeSnapshotGuard guard(L);
     GcSnapshot count{L, nullptr, include_tables};
     luaM_visitgco(L, &count, visit_gc);
     lua_createtable(L, count.count, 0);
@@ -290,6 +295,10 @@ int rove_vm_functiondata(lua_State* L) {
 
 void rove_vm_pushproto(lua_State* L, Closure* parent, Proto* proto, int active) {
     if (active) {
+        if (!lua_checkstack(L, 3)) {
+            luaL_error(L, "stack space unavailable");
+            return;
+        }
         PrototypeSnapshotGuard guard(L);
         GcSnapshot count{L, proto, false};
         luaM_visitgco(L, &count, visit_gc);

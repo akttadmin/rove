@@ -374,6 +374,7 @@ fn websocket_url(raw: &str, base: Option<&url::Url>) -> Result<url::Url, String>
     }
     Ok(url)
 }
+#[allow(dead_code)]
 fn connect_socket(raw: &str) -> Result<Socket, String> {
     connect_socket_with_timeout(raw, WEBSOCKET_CONNECT_TIMEOUT)
 }
@@ -600,10 +601,13 @@ fn operation_with_ws_timeout(v: Value, websocket_timeout: Duration) -> Result<Va
             if !["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"].contains(&method) {
                 return Err("unsupported HTTP method".into());
             }
-            let agent = ureq::AgentBuilder::new()
-                .timeout(HTTP_REQUEST_TIMEOUT)
-                .redirects(3)
-                .build();
+            static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+            let agent = AGENT.get_or_init(|| {
+                ureq::AgentBuilder::new()
+                    .timeout(HTTP_REQUEST_TIMEOUT)
+                    .redirects(3)
+                    .build()
+            });
             let mut request = agent
                 .request(method, url)
                 .set("User-Agent", headless_luau::EXECUTOR_USER_AGENT);
@@ -720,7 +724,11 @@ fn operation_with_ws_timeout(v: Value, websocket_timeout: Duration) -> Result<Va
                 sockets().lock().map_err(|_| "socket pool lock failed")?
             };
             if v["operation"] == "close" {
-                if let Some(mut socket) = pool.sockets.remove(&id) {
+                let socket = pool.sockets.remove(&id);
+                // Release the global pool lock before closing the stream so
+                // blocking TLS/TCP close I/O cannot stall other WebSockets.
+                drop(pool);
+                if let Some(mut socket) = socket {
                     let _ = socket.close(None);
                 }
                 return Ok(json!({"closed":true}));

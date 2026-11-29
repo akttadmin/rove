@@ -48,6 +48,7 @@ pub fn install() {
     });
 }
 
+#[allow(dead_code)]
 fn fuzzy_component(current: f64, other: f64, epsilon: f64) -> bool {
     let a = current as f32;
     let b = other as f32;
@@ -55,6 +56,7 @@ fn fuzzy_component(current: f64, other: f64, epsilon: f64) -> bool {
     a == b || (a - b).abs() <= e * (1.0 + a.abs())
 }
 
+#[allow(dead_code)]
 fn calculate(
     operation: u32,
     a: Option<Vector2Value>,
@@ -151,6 +153,7 @@ fn calculate(
     })
 }
 
+#[allow(dead_code)]
 fn sign(value: f64) -> f64 {
     if value > 0.0 {
         1.0
@@ -161,6 +164,7 @@ fn sign(value: f64) -> f64 {
     }
 }
 
+#[allow(dead_code)]
 unsafe extern "C" fn apply(
     operation: u32,
     a: *const Vector2Value,

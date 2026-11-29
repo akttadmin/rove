@@ -90,4 +90,22 @@ mod tests {
         assert!(GrowingMemoryBudget::new(128, 0).is_err());
         assert!(GrowingMemoryBudget::new(0, 10).is_err());
     }
+
+    #[test]
+    fn sample_process_observes_live_rss_without_shrinking_granted_headroom() {
+        let mut budget = GrowingMemoryBudget::new(1, 10 * MB).unwrap();
+        if let Some(rss) = budget.sample_process() {
+            assert!(rss > 0);
+            let granted = budget.limit_bytes();
+            assert!(granted >= rss.saturating_add(10 * MB));
+            assert_eq!(budget.observe(0), granted);
+        }
+    }
+
+    #[test]
+    fn saturates_cleanly_with_extreme_buffer_sizes() {
+        let mut budget = GrowingMemoryBudget::new(1, u64::MAX).unwrap();
+        assert_eq!(budget.observe(0), u64::MAX);
+        assert_eq!(budget.observe(u64::MAX), u64::MAX);
+    }
 }

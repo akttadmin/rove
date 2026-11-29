@@ -76,7 +76,7 @@ fn executable_runs_the_official_vm_and_reports_resident_memory() {
         .find_map(|line| serde_json::from_str::<Value>(line).ok())
         .expect("final JSON result");
     assert_eq!(result["ok"], true, "{result}");
-    assert_eq!(result["values"][0]["passed"], 12.0, "{result}");
+    assert_eq!(result["values"][0]["passed"], 19.0, "{result}");
     assert!(result["resident_bytes_at_end"].as_u64().unwrap() > 0);
     assert_eq!(result["live_game_session"], false);
 }

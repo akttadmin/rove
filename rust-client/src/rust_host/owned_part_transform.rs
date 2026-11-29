@@ -127,29 +127,24 @@ pub(crate) fn discard_invalid(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
 
 pub(super) fn prepare(ctx: &WorldRef, id: &str, frame: &CFrameValue) -> mlua::Result<Option<Json>> {
     let world = ctx.borrow();
-    let Some(node) = world
-        .nodes
-        .get(id)
-        .filter(|n| n.server_owned && !n.destroyed)
-    else {
+    // Read without caching a wrapper: every moved received part comes here.
+    let Some((created, owner)) = world.nodes.with_node(id, |node| {
+        if !node.server_owned || node.destroyed {
+            return None;
+        }
+        let raw = node.projected.as_ref()?.raw();
+        let created = raw.created_sequence()?;
+        let owner = raw.property("NetworkOwnerV3")?;
+        // Local reparenting or anchoring must never manufacture send authority.
+        if node.local_overrides.contains_key("Parent")
+            || node.local_overrides.get("Anchored") == Some(&json!(true))
+        {
+            return None;
+        }
+        Some((created, owner))
+    }).flatten() else {
         return Ok(None);
     };
-    let Some(projected) = &node.projected else {
-        return Ok(None);
-    };
-    let raw = projected.raw();
-    let Some(created) = raw.created_sequence() else {
-        return Ok(None);
-    };
-    let Some(owner) = raw.property("NetworkOwnerV3") else {
-        return Ok(None);
-    };
-    // Local reparenting or anchoring must never manufacture send authority.
-    if node.local_overrides.contains_key("Parent")
-        || node.local_overrides.get("Anchored") == Some(&json!(true))
-    {
-        return Ok(None);
-    }
     if !frame.rotation_known
         || !crate::physics_sender::validate_rotation(frame.rotation)
         || frame

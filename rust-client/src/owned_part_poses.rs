@@ -3,10 +3,12 @@
 use crate::physics_properties as received;
 use rove_client_core::{session::SessionRecord, world::WorldView};
 use serde_json::{json, Value};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 pub(crate) const LIMIT: usize = 64;
+const TOPOLOGY_IDLE_RESET_TICKS: u16 = 64;
 
 #[derive(Clone, Debug)]
 pub(crate) struct PartFrame {
@@ -18,12 +20,19 @@ pub(crate) struct PartFrame {
 }
 
 #[derive(Default)]
+struct TopologyCache {
+    ready: bool,
+    used_this_tick: bool,
+    idle_ticks: u16,
+    characters: HashSet<Arc<str>>,
+    connected: HashSet<Arc<str>>,
+}
+
+#[derive(Default)]
 pub(crate) struct OwnedPartPoses {
     pub python_submitted_model: bool,
     pending: BTreeMap<String, Value>,
-    topology_ready: bool,
-    characters: HashSet<String>,
-    connected: HashSet<String>,
+    topology: RefCell<TopologyCache>,
     accepted: u64,
     prepared: u64,
     coalesced: u64,
@@ -32,8 +41,10 @@ pub(crate) struct OwnedPartPoses {
     simulation: simulation::Simulation,
 }
 
-fn reference(value: Option<Value>) -> Option<String> {
-    value?.get("$ref")?.as_str().map(str::to_owned)
+fn shared_node_id(view: &WorldView, id: &str) -> Arc<str> {
+    view.read_only_node(id)
+        .map(|n| n.shared_id())
+        .unwrap_or_else(|| Arc::from(id))
 }
 fn vector<const N: usize>(value: &Value) -> Option<[f64; N]> {
     let values = value.get("$vector3").unwrap_or(value).as_array()?;
@@ -93,28 +104,44 @@ impl OwnedPartPoses {
                 })
             })
         {
-            self.topology_ready = false;
+            let t = self.topology.get_mut();
+            t.ready = false;
+            if t.idle_ticks > 0 && (t.characters.capacity() > 0 || t.connected.capacity() > 0) {
+                *t = TopologyCache::default();
+            }
         }
     }
 
-    fn topology(&mut self, view: &WorldView, parents: &HashMap<String, String>) {
-        if self.topology_ready {
+    fn ensure_topology(&self, view: &WorldView, parents: &HashMap<String, String>) {
+        let mut topology = self.topology.borrow_mut();
+        topology.used_this_tick = true;
+        topology.idle_ticks = 0;
+        if topology.ready {
             return;
         }
-        self.characters.clear();
-        self.connected.clear();
+        let TopologyCache {
+            characters,
+            connected,
+            ..
+        } = &mut *topology;
+        characters.clear();
+        connected.clear();
         view.for_each_node(|node| {
             if node.class_name() == "Player" {
-                if let Some(id) = reference(node.property("Character")) {
-                    self.characters.insert(id);
+                if let Some(v) = node.property("Character") {
+                    if let Some(id) = v.get("$ref").and_then(Value::as_str) {
+                        characters.insert(shared_node_id(view, id));
+                    }
                 }
             }
             if is_a(node.class_name(), "JointInstance", parents)
                 || node.class_name() == "WeldConstraint"
             {
                 for name in ["Part0", "Part1"] {
-                    if let Some(id) = reference(node.property(name)) {
-                        self.connected.insert(id);
+                    if let Some(v) = node.property(name) {
+                        if let Some(id) = v.get("$ref").and_then(Value::as_str) {
+                            connected.insert(shared_node_id(view, id));
+                        }
                     }
                 }
             }
@@ -122,16 +149,23 @@ impl OwnedPartPoses {
             // solver exists, treat either endpoint as connected even if disabled.
             if is_a(node.class_name(), "Constraint", parents) {
                 for name in ["Attachment0", "Attachment1"] {
-                    if let Some(part) = reference(node.property(name))
-                        .as_deref()
-                        .and_then(|id| view.parent(id))
-                    {
-                        self.connected.insert(part.to_owned());
-                    }
+                    if let Some(v) = node.property(name) {
+                        if let Some(att_id) = v.get("$ref").and_then(Value::as_str) {
+                            if let Some(part) = view.parent(att_id) {
+                                connected.insert(shared_node_id(view, part));
+                            }
+                        }
+                     }
                 }
             }
         });
-        self.topology_ready = true;
+        if characters.capacity() > characters.len().saturating_mul(4).max(16) {
+            characters.shrink_to(characters.len().max(8));
+        }
+        if connected.capacity() > connected.len().saturating_mul(4).max(64) {
+            connected.shrink_to(connected.len().max(16));
+        }
+        topology.ready = true;
     }
 
     pub fn observe(&mut self, intents: &[Value]) {
@@ -166,9 +200,8 @@ impl OwnedPartPoses {
         if self.pending.is_empty() {
             return Vec::new();
         }
-        self.topology(view, parents);
         let pending = std::mem::take(&mut self.pending);
-        let mut frames = Vec::new();
+        let mut frames = Vec::with_capacity(pending.len());
         for (id, intent) in pending {
             let result = if legacy_pv_enabled {
                 self.frame(view, parents, scope, &id, &intent)
@@ -216,7 +249,8 @@ impl OwnedPartPoses {
         if received::property(view, id, "Anchored") != Some(json!(false)) {
             return Err("part_not_known_unanchored");
         }
-        if self.connected.contains(id)
+        self.ensure_topology(view, parents);
+        if self.topology.borrow().connected.contains(id)
             || [
                 "PhysicsRepRootPart",
                 "PhysicsRepRootRef",
@@ -251,20 +285,23 @@ impl OwnedPartPoses {
         }) {
             return Err("newer_received_state");
         }
-        let mut cursor = id;
-        let mut in_workspace = false;
-        for _ in 0..256 {
-            if self.characters.contains(cursor) {
-                return Err("character_pose_excluded");
+        {
+            let topology = self.topology.borrow();
+            let mut cursor = id;
+            let mut in_workspace = false;
+            for _ in 0..256 {
+                if topology.characters.contains(cursor) {
+                    return Err("character_pose_excluded");
+                }
+                if view.class_name(cursor) == Some("Workspace") {
+                    in_workspace = true;
+                    break;
+                }
+                cursor = view.parent(cursor).ok_or("outside_received_workspace")?;
             }
-            if view.class_name(cursor) == Some("Workspace") {
-                in_workspace = true;
-                break;
+            if !in_workspace {
+                return Err("outside_received_workspace");
             }
-            cursor = view.parent(cursor).ok_or("outside_received_workspace")?;
-        }
-        if !in_workspace {
-            return Err("outside_received_workspace");
         }
         let raw = &intent["cframe"]["$cframe"];
         let position = vector(&raw["position"]).ok_or("invalid_part_pose")?;
@@ -279,7 +316,7 @@ impl OwnedPartPoses {
         if scope_word == 0 || scope_word == u32::MAX {
             return Err("invalid_part_reference");
         }
-        let (linear, angular, source) = velocities(view, id)?;
+        let (linear, angular, source) = velocities(view, &node)?;
         Ok((
             PartFrame {
                 id: (scope_word as u64) << 32 | index as u64,
@@ -303,7 +340,7 @@ impl OwnedPartPoses {
         legacy: bool,
         now: f64,
     ) -> simulation::Step {
-        self.topology(view, parents);
+        self.topology.get_mut().used_this_tick = false;
         let mut simulation = std::mem::take(&mut self.simulation);
         let result = if self.python_submitted_model {
             simulation.advance_submitted(self, view, parents, scope, legacy)
@@ -311,6 +348,17 @@ impl OwnedPartPoses {
             simulation.advance(self, view, parents, scope, legacy, now)
         };
         self.simulation = simulation;
+        let t = self.topology.get_mut();
+        if t.used_this_tick {
+            t.idle_ticks = 0;
+        } else {
+            t.idle_ticks = t.idle_ticks.saturating_add(1);
+            if (!t.ready || t.idle_ticks >= TOPOLOGY_IDLE_RESET_TICKS)
+                && (t.characters.capacity() > 0 || t.connected.capacity() > 0)
+            {
+                *t = TopologyCache::default();
+            }
+        }
         result
     }
     pub fn report(&self) -> Value {
@@ -354,9 +402,9 @@ fn compact_velocity(value: &Value) -> Option<[f64; 3]> {
 
 fn velocities(
     view: &WorldView,
-    id: &str,
+    node: &rove_client_core::world::ReadOnlyNode,
 ) -> Result<([f64; 3], [f64; 3], &'static str), &'static str> {
-    if let Some(pv) = view.get_property(id, "ReplicationPV") {
+    if let Some(pv) = node.property("ReplicationPV") {
         let pv = pv.get("$cframe").unwrap_or(&pv);
         if let Some(v) = pv
             .get("decoded_velocities")
@@ -382,7 +430,7 @@ fn velocities(
             "received_replication_pv",
         ));
     }
-    if !received::constructor_known(view, id) {
+    if !received::constructor_known(view, node.id()) {
         return Err("received_velocity_unavailable");
     }
     static INITIAL: OnceLock<Value> = OnceLock::new();
@@ -392,7 +440,7 @@ fn velocities(
         ))
         .expect("pinned initial velocities")
     });
-    let v = &catalog[view.class_name(id).ok_or("part_removed")?];
+    let v = &catalog[node.class_name()];
     Ok((
         vector(&v[0]).ok_or("constructor_velocity_unavailable")?,
         vector(&v[1]).ok_or("constructor_velocity_unavailable")?,

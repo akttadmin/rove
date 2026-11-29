@@ -34,7 +34,11 @@ otherwise parks the coroutine. Received creation, local reparenting/renaming,
 and Actor synchronization can resume it. A supplied timeout returns nil; zero
 performs an immediate lookup. Destroying its parent releases a pending wait with
 nil. The outstanding waiter limit is 2048 per VM, shared with InstanceHandle
-waits. The optional native five-second infinite-yield warning is not implemented.
+waits. A wait without a timeout that is still parked after five seconds emits, once,
+the native warning `Infinite yield possible on 'Workspace:WaitForChild("Name")'`.
+It goes through the same console and `LogService.MessageOut` (MessageWarning)
+path as `warn`. The frame loop's waiter sweep checks the deadline, so the
+warning needs no extra scheduler task per wait.
 Cancelled child and InstanceHandle waits cannot be restarted by a later arrival
 or timeout. Registration and the shared root/Actor frame loop release cancelled
 wait records and their timers, including when no world changes arrive.

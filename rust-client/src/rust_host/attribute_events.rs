@@ -121,7 +121,7 @@ pub(super) fn prepare(ctx: &WorldRef, actions: &[Json], previous: Option<u64>) -
             states.insert(
                 id.to_owned(),
                 State {
-                    values: node.attributes.clone(),
+                    values: node.attributes.to_map(),
                     known: node.attributes_known,
                 },
             );

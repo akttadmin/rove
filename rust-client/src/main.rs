@@ -3,10 +3,14 @@ use std::os::unix::net::UnixStream;
 // Cargo attaches build.rs native link metadata to the package library target.
 extern crate headless_luau;
 
+#[cfg(not(feature = "rust-host"))]
 mod codecs;
+#[cfg(not(feature = "rust-host"))]
 mod decompiler;
+#[cfg(not(feature = "rust-host"))]
 mod host_io;
 mod native;
+#[cfg(not(feature = "rust-host"))]
 mod network;
 mod session;
 mod test_limits;

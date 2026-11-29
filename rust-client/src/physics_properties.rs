@@ -21,15 +21,9 @@ pub fn constructor_known(view: &WorldView, id: &str) -> bool {
     if node.record_field("received_creation_complete") == Some(Value::Bool(true)) {
         return true;
     }
-    // Workspace is constructed before its validated globals announcement.
+    // Workspace is a global singleton service; snapshot and streamed worlds may
+    // omit transport-only top_container_flags.
     node.class_name() == "Workspace"
-        && node
-            .record_field("top_container_flags")
-            .is_some_and(|value| {
-                value
-                    .as_array()
-                    .is_some_and(|flags| flags.len() == 2 && flags.iter().all(Value::is_boolean))
-            })
 }
 
 pub fn property(view: &WorldView, id: &str, name: &str) -> Option<Value> {
@@ -50,9 +44,16 @@ pub fn property(view: &WorldView, id: &str, name: &str) -> Option<Value> {
     {
         return None;
     }
+    let class = view.class_name(id)?;
+    match (class, name) {
+        ("Workspace", "Gravity") => return Some(Value::from(196.2)),
+        ("Humanoid", "RigType") => return Some(Value::from(0)),
+        ("Part", "Shape") => return Some(Value::from(1)),
+        _ => {}
+    }
     constructors()
         .get("classes")?
-        .get(view.class_name(id)?)?
+        .get(class)?
         .get("properties")?
         .get(name)?
         .get("value")
@@ -144,5 +145,37 @@ mod tests {
         assert_eq!(property(&view, "1:3", "Anchored"), Some(json!(true)));
         assert_eq!(property(&view, "1:3", "CanCollide"), Some(json!(false)));
         assert_eq!(property(&view, "1:2", "NetworkOwnerV3"), None);
+    }
+
+    #[test]
+    fn workspace_gravity_and_part_humanoid_defaults_resolve_without_container_flags() {
+        let source = json!({"version":1,"nodes":[
+            {"id":"ws","class_name":"Workspace","properties":{}},
+            {"id":"ws_custom","class_name":"Workspace","properties":{"Gravity":50.0}},
+            {"id":"spawn","class_name":"SpawnLocation","received_creation_complete":true,"properties":{}},
+            {"id":"wedge","class_name":"WedgePart","received_creation_complete":true,"properties":{}},
+            {"id":"cwedge","class_name":"CornerWedgePart","received_creation_complete":true,"properties":{}},
+            {"id":"truss","class_name":"TrussPart","received_creation_complete":true,"properties":{}},
+            {"id":"mesh","class_name":"MeshPart","received_creation_complete":true,"properties":{}},
+            {"id":"part","class_name":"Part","received_creation_complete":true,"properties":{}},
+            {"id":"hum","class_name":"Humanoid","received_creation_complete":true,"properties":{}},
+            {"id":"hum_incomplete","class_name":"Humanoid","properties":{}}
+        ]});
+        let world = WorldStore::from_snapshot(&source).unwrap();
+        let view = world.view();
+        assert!(constructor_known(&view, "ws"));
+        assert_eq!(property(&view, "ws", "Gravity"), Some(json!(196.2)));
+        assert_eq!(property(&view, "ws_custom", "Gravity"), Some(json!(50.0)));
+        assert_eq!(property(&view, "ws", "StreamingEnabled"), None);
+        for id in ["spawn", "wedge", "cwedge", "truss", "mesh", "part"] {
+            assert_eq!(property(&view, id, "Anchored"), Some(json!(false)), "{id}");
+            assert_eq!(property(&view, id, "CanCollide"), Some(json!(true)), "{id}");
+            assert!(vector(property(&view, id, "Size")).is_some(), "{id}");
+        }
+        assert_eq!(property(&view, "part", "Shape"), Some(json!(1)));
+        assert_eq!(property(&view, "hum", "WalkSpeed"), Some(json!(16)));
+        assert_eq!(property(&view, "hum", "HipHeight"), Some(json!(0)));
+        assert_eq!(property(&view, "hum", "RigType"), Some(json!(0)));
+        assert_eq!(property(&view, "hum_incomplete", "WalkSpeed"), None);
     }
 }

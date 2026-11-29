@@ -29,6 +29,7 @@ struct Zstd {
 unsafe extern "C" {
     fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    fn dlclose(handle: *mut c_void) -> c_int;
 }
 
 #[cfg(windows)]
@@ -36,6 +37,7 @@ unsafe extern "C" {
 unsafe extern "system" {
     fn LoadLibraryA(filename: *const c_char) -> *mut c_void;
     fn GetProcAddress(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    fn FreeLibrary(handle: *mut c_void) -> c_int;
 }
 #[cfg(windows)]
 unsafe fn dlopen(filename: *const c_char, _flag: c_int) -> *mut c_void {
@@ -44,6 +46,10 @@ unsafe fn dlopen(filename: *const c_char, _flag: c_int) -> *mut c_void {
 #[cfg(windows)]
 unsafe fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void {
     GetProcAddress(handle, symbol)
+}
+#[cfg(windows)]
+unsafe fn dlclose(handle: *mut c_void) -> c_int {
+    FreeLibrary(handle)
 }
 
 fn zstd() -> Option<&'static Zstd> {
@@ -74,6 +80,7 @@ fn zstd() -> Option<&'static Zstd> {
                     || frame_content_size.is_null()
                     || is_error.is_null()
                 {
+                    dlclose(handle);
                     continue;
                 }
                 return Some(Zstd {
@@ -144,13 +151,23 @@ pub unsafe extern "C" fn apply(
             result
         }
         3 | 4 | 5 => {
+            const ZSTD_CONTENTSIZE_UNKNOWN: u64 = u64::MAX;
+            const ZSTD_CONTENTSIZE_ERROR: u64 = u64::MAX - 1;
             let Some(zstd) = zstd() else { return 3 };
+            let size = unsafe { (zstd.frame_content_size)(input.as_ptr(), input.len()) };
             let capacity = if operation == 3 {
-                MAX_CODEC_SIZE
+                if size == ZSTD_CONTENTSIZE_ERROR {
+                    return 2;
+                } else if size == ZSTD_CONTENTSIZE_UNKNOWN {
+                    MAX_CODEC_SIZE
+                } else if size > MAX_CODEC_SIZE as u64 {
+                    return 2;
+                } else {
+                    size as usize
+                }
             } else {
                 // Both Zstd sentinel values for unknown size and invalid headers
                 // are greater than the output cap.
-                let size = unsafe { (zstd.frame_content_size)(input.as_ptr(), input.len()) };
                 if size > MAX_CODEC_SIZE as u64 {
                     return 2;
                 }

@@ -50,7 +50,7 @@ impl AssetError {
                     "malformed" => "animation_asset_payload_malformed",
                     _ => "animation_asset_decrypt_failed",
                 },
-                Self::Http(_) | Self::DecodeFailed(_) | Self::DecryptFailed(_) => unreachable!(),
+                Self::Http(_) | Self::DecodeFailed(_) => unreachable!(),
             }
             .into(),
         }

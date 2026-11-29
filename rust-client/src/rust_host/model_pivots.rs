@@ -47,26 +47,34 @@ impl Frame {
         {
             return Err(err("pivot requires a finite, complete CFrame"));
         }
+        let r = cf.rotation;
         for i in 0..3 {
             for j in 0..3 {
                 let dot = (0..3)
-                    .map(|k| cf.rotation[k * 3 + i] * cf.rotation[k * 3 + j])
+                    .map(|k| r[k * 3 + i] * r[k * 3 + j])
                     .sum::<f64>();
-                if (dot - if i == j { 1. } else { 0. }).abs() > 2e-4 {
+                if (dot - if i == j { 1. } else { 0. }).abs() > 2e-3 {
                     return Err(err("pivot rotation must be orthonormal"));
                 }
             }
         }
-        let r = cf.rotation;
         let det = r[0] * (r[4] * r[8] - r[5] * r[7]) - r[1] * (r[3] * r[8] - r[5] * r[6])
             + r[2] * (r[3] * r[7] - r[4] * r[6]);
         if det < 0. {
             return Err(err("pivot rotation must be right handed"));
         }
-        Ok(Self { p: cf.position, r })
+        let ortho = orthonormalize_rotation(r)
+            .ok_or_else(|| err("pivot rotation must be orthonormal"))?;
+        Ok(Self {
+            p: cf.position,
+            r: ortho,
+        })
     }
     fn decode(v: &Json) -> mlua::Result<Self> {
         Self::from_cf(&cframe_from_json(v)?)
+    }
+    fn decode_shorthand(v: &Json) -> mlua::Result<Self> {
+        Self::from_cf(&cframe_from_json_lenient(v)?)
     }
     fn value(self) -> CFrameValue {
         CFrameValue::new(self.p, self.r)
@@ -86,10 +94,11 @@ impl Frame {
     }
 }
 fn frame(ctx: &WorldRef, id: &str, key: &str) -> mlua::Result<Frame> {
-    Frame::decode(&world::get_property(ctx, id, key)?)
+    Frame::decode_shorthand(&world::get_property(ctx, id, key)?)
 }
 fn live(ctx: &WorldRef, id: &str) -> mlua::Result<()> {
-    if ctx.borrow().nodes.get(id).is_none_or(|n| n.destroyed) {
+    // Header-only check: do not expand a shared received record into a wrapper.
+    if !ctx.borrow().nodes.is_live(id) {
         return Err(err("pivot receiver is unavailable or destroyed"));
     }
     Ok(())
@@ -99,6 +108,42 @@ fn model(ctx: &WorldRef, id: &str) -> bool {
 }
 fn movable(ctx: &WorldRef, id: &str) -> bool {
     model(ctx, id) || world::is_a(ctx, id, "BasePart") || world::is_a(ctx, id, "Camera")
+}
+
+/// Prepare a `PivotTo` movement intent for `LocalPlayer.Character`, including R6 / custom
+/// characters (`Torso` / `UpperTorso` fallback when `HumanoidRootPart` & `PrimaryPart` are absent).
+fn prepare_character_pivot(
+    lua: &Lua,
+    ctx: &WorldRef,
+    id: &str,
+    next: &[Record],
+) -> mlua::Result<Option<Json>> {
+    if let Some(intent) = character_pivot_intents::prepare(lua, ctx, id, next)? {
+        return Ok(Some(intent));
+    }
+    if world::is_a(ctx, id, "BasePart") {
+        return Ok(None);
+    }
+    let Some((player, character, root)) = character_velocity::local_root(ctx) else {
+        return Ok(None);
+    };
+    if character != id {
+        return Ok(None);
+    }
+    let Some(record) = next.iter().find(|r| r.id == root && r.kind == Kind::Part) else {
+        return Ok(None);
+    };
+    if record.frame.p.iter().any(|v| v.abs() >= 1e9) {
+        return Err(err("character pivot exceeds supported physics coordinates"));
+    }
+    validate_intent_queue(lua, ctx)?;
+    Ok(Some(json!({
+        "kind": "PivotTo",
+        "instance_id": id,
+        "player_id": player,
+        "root_id": root,
+        "cframe": record.frame.json(),
+    })))
 }
 
 // One adjacency table per operation avoids scanning the whole catalog for each
@@ -200,9 +245,17 @@ fn automatic(ctx: &WorldRef, id: &str) -> bool {
     // explicit identities retain MARKER through the ordinary clone journal.
     n.properties
         .get("WorldPivot")
-        .is_none_or(|v| Frame::decode(v).is_ok_and(|f| f == Frame::identity()))
+        .is_none_or(|v| Frame::decode_shorthand(v).is_ok_and(|f| f == Frame::identity()))
 }
 fn bounds(ctx: &WorldRef, ids: &[String], axes: Frame) -> mlua::Result<(Frame, [f64; 3])> {
+    bounds_impl(ctx, ids, axes, false)
+}
+fn bounds_impl(
+    ctx: &WorldRef,
+    ids: &[String],
+    axes: Frame,
+    tolerate_missing_size: bool,
+) -> mlua::Result<(Frame, [f64; 3])> {
     let mut low = [f64::INFINITY; 3];
     let mut high = [f64::NEG_INFINITY; 3];
     let mut any = false;
@@ -228,20 +281,31 @@ fn bounds(ctx: &WorldRef, ids: &[String], axes: Frame) -> mlua::Result<(Frame, [
             continue;
         }
         let cf = inv.mul(frame(ctx, id, "CFrame")?)?;
-        let value = world::get_property(ctx, id, "Size")?;
-        let size = value
-            .get("$vector3")
-            .and_then(Json::as_array)
-            .filter(|v| v.len() == 3)
-            .ok_or_else(|| err("model bounds require complete part Size"))?;
-        let mut half = [0.; 3];
-        for i in 0..3 {
-            half[i] = size[i]
-                .as_f64()
-                .filter(|v| v.is_finite() && *v >= 0. && *v <= f32::MAX as f64)
-                .ok_or_else(|| err("invalid model bounds Size"))?
-                / 2.;
-        }
+        let half = match world::get_property(ctx, id, "Size") {
+            Ok(value) => {
+                if let Some(size) = value
+                    .get("$vector3")
+                    .and_then(Json::as_array)
+                    .filter(|v| v.len() == 3)
+                {
+                    let mut half = [0.; 3];
+                    for i in 0..3 {
+                        half[i] = size[i]
+                            .as_f64()
+                            .filter(|v| v.is_finite() && *v >= 0. && *v <= f32::MAX as f64)
+                            .ok_or_else(|| err("invalid model bounds Size"))?
+                            / 2.;
+                    }
+                    half
+                } else if tolerate_missing_size {
+                    [0.; 3]
+                } else {
+                    return Err(err("model bounds require complete part Size"));
+                }
+            }
+            Err(_) if tolerate_missing_size => [0.; 3],
+            Err(e) => return Err(e),
+        };
         for row in 0..3 {
             let extent = (0..3)
                 .map(|col| cf.r[row * 3 + col].abs() * half[col])
@@ -273,31 +337,44 @@ fn world_pivot(ctx: &WorldRef, id: &str, ids: Option<&[String]>) -> mlua::Result
                 .is_some_and(|p| p.property("WorldPivot").ok().flatten().is_some());
         if !known {
             // Streaming models often omit WorldPivot and PrimaryPart. Use
-            // the PrimaryPart when present, otherwise the geometric bounds
-            // of the model's parts, which is what the engine does for an
-            // automatic pivot.
-            let primary = primary(ctx, id)?;
-            if let Some(part) = primary {
+            // the PrimaryPart when present, otherwise character root parts
+            // (HumanoidRootPart / Torso / UpperTorso) or geometric bounds.
+            drop(w);
+            if let Some(part) = primary(ctx, id)? {
                 return frame(ctx, &part, "CFrame");
             }
-            let names = w.nodes.values().map(|n| (n.id.to_string(), n.name.clone(), n.class_name.clone())).collect::<Vec<_>>();
-            drop(w);
-            // Prefer a HumanoidRootPart child: it is the canonical character
-            // pivot and needs no Size reads.
-            if let Some((root, _, _)) = names
-                .iter()
-                .find(|(_, name, _)| name == "HumanoidRootPart")
-            {
-                return frame(ctx, root, "CFrame");
+            if let Some(char_root) = character_velocity::character_root_of_model(ctx, id) {
+                return frame(ctx, &char_root, "CFrame");
             }
             let owned = descendants(ctx, id)?;
-            if !owned.is_empty() {
-                return Ok(bounds(ctx, &owned, Frame::identity())?.0);
+            for root_name in ["HumanoidRootPart", "Torso", "UpperTorso"] {
+                if let Some(root) = owned.iter().find(|d| {
+                    d.as_str() != id
+                        && world::is_a(ctx, d, "BasePart")
+                        && ctx
+                            .borrow()
+                            .nodes
+                            .header_name(d)
+                            .is_some_and(|n| n.as_ref() == root_name)
+                }) {
+                    return frame(ctx, root, "CFrame");
+                }
+            }
+            if owned.iter().any(|d| {
+                d.as_str() != id
+                    && (world::is_a(ctx, d, "BasePart") || world::is_a(ctx, d, "Terrain"))
+            }) {
+                return Ok(bounds_impl(ctx, &owned, Frame::identity(), true)?.0);
             }
             return Err(err("model pivot is unavailable in the snapshot"));
         }
         drop(w);
         return frame(ctx, id, "WorldPivot");
+    }
+    if let Some(char_root) = character_velocity::character_root_of_model(ctx, id) {
+        if ctx.borrow().nodes.get(id).is_some_and(|n| n.server_owned) {
+            return frame(ctx, &char_root, "CFrame");
+        }
     }
     let owned;
     let ids = if let Some(ids) = ids {
@@ -306,7 +383,8 @@ fn world_pivot(ctx: &WorldRef, id: &str, ids: Option<&[String]>) -> mlua::Result
         owned = descendants(ctx, id)?;
         &owned
     };
-    Ok(bounds(ctx, ids, Frame::identity())?.0)
+    let has_humanoid = ids.iter().any(|d| world::is_a(ctx, d, "Humanoid"));
+    Ok(bounds_impl(ctx, ids, Frame::identity(), has_humanoid)?.0)
 }
 fn pivot(ctx: &WorldRef, id: &str, ids: Option<&[String]>) -> mlua::Result<Frame> {
     live(ctx, id)?;
@@ -365,7 +443,7 @@ fn automatic_frames(ctx: &WorldRef, ids: &[String]) -> mlua::Result<HashMap<Stri
             }
         };
         if world::is_a(ctx, id, "BasePart") {
-            let (cf, size) = bounds(ctx, std::slice::from_ref(id), Frame::identity())?;
+            let (cf, size) = bounds_impl(ctx, std::slice::from_ref(id), Frame::identity(), true)?;
             merge(
                 &mut bound,
                 (
@@ -413,7 +491,9 @@ fn records(ctx: &WorldRef, ids: &[String], legacy: bool) -> mlua::Result<Vec<Rec
             {
                 Ok(f) => (Kind::Model, f),
                 Err(e) => {
-                    if primary(ctx, id)?.is_some() {
+                    if primary(ctx, id)?.is_some()
+                        || character_velocity::character_root_of_model(ctx, id).is_some()
+                    {
                         continue;
                     } else {
                         return Err(e);
@@ -598,9 +678,11 @@ fn pivot_to(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Resu
     if cache.bytes() > MAX_CACHE_BYTES {
         return Err(err("model pivot cache budget exceeded"));
     }
-    let intent = character_pivot_intents::prepare(lua, ctx, id, &next)?;
+    let intent = prepare_character_pivot(lua, ctx, id, &next)?;
     let changes = world::apply_pose_batch(ctx, &writes(&next), true)?;
-    if let Some(intent) = intent { queue_intent(lua, ctx, intent)?; }
+    if let Some(intent) = intent {
+        queue_intent(lua, ctx, intent)?;
+    }
     // Read the effective post-move pivot: primary offsets may add a last-bit
     // rounding difference, which must not invalidate an otherwise stable cache.
     let cache = Cache {
@@ -645,7 +727,15 @@ fn legacy_move(
             delta.mul(r.frame)?
         };
     }
+    let intent = if primary_mode {
+        prepare_character_pivot(lua, ctx, id, &next)?
+    } else {
+        None
+    };
     let changes = world::apply_pose_batch(ctx, &writes(&next), false)?;
+    if let Some(intent) = intent {
+        queue_intent(lua, ctx, intent)?;
+    }
     world::pose_events(lua, ctx, changes)?;
     Ok(MultiValue::new())
 }
@@ -686,6 +776,46 @@ fn set_offset(lua: &Lua, ctx: &WorldRef, id: &str, value: Value) -> mlua::Result
     world::set_property(lua, ctx, id, "PivotOffset", value.json())?;
     Ok(true)
 }
+
+/// Move all descendant parts of a model by `delta` relative to `anchor_id = target`
+/// (used when teleporting a remote streamed character whose joints are not materialized).
+pub(super) fn move_model_parts_with_root(
+    lua: &Lua,
+    ctx: &WorldRef,
+    model_id: &str,
+    anchor_id: &str,
+    target: &CFrameValue,
+) -> mlua::Result<()> {
+    let target_frame = Frame::from_cf(target)?;
+    let old_root = frame(ctx, anchor_id, "CFrame")?;
+    let delta = target_frame.mul(old_root.inv())?;
+    let ids = descendants(ctx, model_id)?;
+    let mut batch_writes = Vec::new();
+    for part_id in &ids {
+        if !world::is_a(ctx, part_id, "BasePart") {
+            continue;
+        }
+        let next_frame = if part_id == anchor_id {
+            target_frame
+        } else {
+            let Ok(part_cf) = frame(ctx, part_id, "CFrame") else {
+                continue;
+            };
+            delta.mul(part_cf)?
+        };
+        let fields = part_fields(&next_frame.value())
+            .into_iter()
+            .map(|(k, v)| (k.into(), v))
+            .collect();
+        batch_writes.push(world::PoseWrite {
+            id: part_id.clone(),
+            fields,
+        });
+    }
+    let changes = world::apply_pose_batch(ctx, &batch_writes, false)?;
+    world::pose_events(lua, ctx, changes)
+}
+
 pub(super) fn install(ctx: &WorldRef) {
     move_to::install(ctx);
     scaling::install(ctx);

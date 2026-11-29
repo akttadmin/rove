@@ -26,6 +26,30 @@ struct Cause {
     all: u64,
     fields: HashMap<String, u64>,
 }
+fn is_assembly_create_class(class: &str) -> bool {
+    joint_graph::rigid_class(class)
+        || matches!(
+            class,
+            "BasePart" | "WorldRoot" | "Workspace" | "WorldModel" | "JointsService"
+        )
+        || world::class_chain(class)
+            .iter()
+            .any(|p| matches!(p.as_str(), "BasePart" | "WorldRoot"))
+}
+fn is_assembly_remove_class(class: &str) -> bool {
+    is_assembly_create_class(class)
+        || class == "Attachment"
+        || world::class_chain(class).iter().any(|p| p == "Attachment")
+}
+fn remove_id_relevant(w: &World, id: &str) -> bool {
+    let Some(class) = w.nodes.class_name(id) else {
+        return true;
+    };
+    if is_assembly_remove_class(class) || w.assembly_history.tracks_id(id) {
+        return true;
+    }
+    !w.nodes.child_ids(id).is_empty()
+}
 pub(crate) struct Causes(HashMap<String, Cause>);
 impl Causes {
     pub(crate) fn received(w: &World, delta: &Json) -> Option<Self> {
@@ -33,12 +57,73 @@ impl Causes {
         if rows.len() > 10_000 {
             return None;
         }
-        let relevant = |row: &Json| {
+        let mut orphan_parents: Option<HashSet<String>> = None;
+        let mut relevant = |row: &Json| {
             if row["sequence"].as_u64().unwrap_or(0) <= w.sequence {
                 return false;
             }
-            if matches!(row["kind"].as_str(), Some("create" | "remove" | "destroy")) {
-                return true;
+            match row["kind"].as_str() {
+                Some("create") => {
+                    let Some(record) = row.get("node").and_then(Json::as_object) else {
+                        return true;
+                    };
+                    let (Some(id), Some(class)) = (
+                        record.get("id").and_then(Json::as_str),
+                        record.get("class_name").and_then(Json::as_str),
+                    ) else {
+                        return true;
+                    };
+                    if id.is_empty() || class.is_empty() {
+                        return true;
+                    }
+                    if is_assembly_create_class(class) || w.assembly_history.tracks_id(id) {
+                        return true;
+                    }
+                    if let Some(existing_class) = w.nodes.class_name(id) {
+                        return is_assembly_remove_class(existing_class)
+                            || !w.nodes.child_ids(id).is_empty();
+                    }
+                    let unresolved = orphan_parents.get_or_insert_with(|| {
+                        w.nodes
+                            .orphan_ids()
+                            .into_iter()
+                            .filter_map(|child| w.nodes.parent(&child).flatten())
+                            .collect()
+                    });
+                    return unresolved.contains(id);
+                }
+                Some("remove" | "destroy") => {
+                    let has_id = row.get("id").and_then(Json::as_str).is_some();
+                    let has_ids = row.get("ids").and_then(Json::as_array).is_some();
+                    if !has_id && !has_ids {
+                        return true;
+                    }
+                    if let Some(raw_id) = row.get("id").filter(|v| !v.is_null()) {
+                        let Some(id) = raw_id.as_str().filter(|s| !s.is_empty()) else {
+                            return true;
+                        };
+                        if remove_id_relevant(w, id) {
+                            return true;
+                        }
+                    }
+                    if let Some(raw_ids) = row.get("ids").filter(|v| !v.is_null()) {
+                        let Some(ids) = raw_ids.as_array() else {
+                            return true;
+                        };
+                        if ids.iter().any(|v| v.as_str().is_none_or(str::is_empty)) {
+                            return true;
+                        }
+                        if ids
+                            .iter()
+                            .filter_map(Json::as_str)
+                            .any(|id| remove_id_relevant(w, id))
+                        {
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+                _ => {}
             }
             let Some(id) = row["id"].as_str() else {
                 return false;
@@ -61,7 +146,7 @@ impl Causes {
                             && w.nodes.class_name(id).is_some_and(joint_graph::rigid_class))
                 })
         };
-        if !rows.iter().any(relevant) {
+        if !rows.iter().any(&mut relevant) {
             return None;
         }
         if !super::session::json_fits(delta, 8 * 1024 * 1024) {
@@ -191,7 +276,7 @@ pub(crate) fn capture(w: &World, causes: &Causes) -> Snapshot {
     for id in &ids {
         identity_bytes = identity_bytes.saturating_add(id.len());
         for key in ["Part0", "Part1"] {
-            if let Ok(v) = world::get_property_from_world(w, id, key) {
+            if let Ok(v) = joint_graph::property_in_world(w, id, key) {
                 identity_bytes =
                     identity_bytes.saturating_add(v["$ref"].as_str().map_or(0, str::len));
             }
@@ -211,18 +296,45 @@ pub(crate) fn capture(w: &World, causes: &Causes) -> Snapshot {
         .map(|e| (e.id.clone(), e))
         .collect::<HashMap<_, _>>();
     for id in ids {
-        let node = w.nodes.get(id).unwrap();
-        let original = std::array::from_fn(|i| {
-            let key = if i == 0 { "Part0" } else { "Part1" };
-            node.projected
-                .as_ref()
-                .and_then(|p| p.property(key).ok().flatten())
-                .or_else(|| node.properties.get(key).cloned())
-                .and_then(|v| v["$ref"].as_str().map(|id| shared(w, id)))
-        });
-        let retired = node.destroyed
-            && node.local_overrides.contains_key("Parent")
-            && !w.assembly_history.received_removed(id);
+        let (original, retired) = if let Some(node) = w.nodes.peek(id) {
+            let original = std::array::from_fn(|i| {
+                let key = if i == 0 { "Part0" } else { "Part1" };
+                node.projected
+                    .as_ref()
+                    .and_then(|p| p.property(key).ok().flatten())
+                    .or_else(|| node.properties.get(key).cloned())
+                    .and_then(|v| v["$ref"].as_str().map(|id| shared(w, id)))
+            });
+            let retired = node.destroyed
+                && node.local_overrides.contains_key("Parent")
+                && !w.assembly_history.received_removed(id);
+            (original, retired)
+        } else if !w.nodes.is_live(id) {
+            let Some(node) = w.nodes.get(id) else {
+                continue;
+            };
+            let original = std::array::from_fn(|i| {
+                let key = if i == 0 { "Part0" } else { "Part1" };
+                node.projected
+                    .as_ref()
+                    .and_then(|p| p.property(key).ok().flatten())
+                    .or_else(|| node.properties.get(key).cloned())
+                    .and_then(|v| v["$ref"].as_str().map(|id| shared(w, id)))
+            });
+            let retired = node.destroyed
+                && node.local_overrides.contains_key("Parent")
+                && !w.assembly_history.received_removed(id);
+            (original, retired)
+        } else {
+            let original = std::array::from_fn(|i| {
+                let key = if i == 0 { "Part0" } else { "Part1" };
+                w.nodes
+                    .projected(id)
+                    .and_then(|p| p.property(key).ok().flatten())
+                    .and_then(|v| v["$ref"].as_str().map(|id| shared(w, id)))
+            });
+            (original, false)
+        };
         let (ends, active, error) = if let Some(e) = graph_edges.remove(id) {
             (
                 [
@@ -274,7 +386,7 @@ pub(crate) fn capture(w: &World, causes: &Causes) -> Snapshot {
     let mut groups = Vec::new();
     for id in adjacency.keys() {
         let (sequence, local) = ancestry(w, id, causes, &["Anchored"]);
-        let anchored = world::get_property_from_world(w, id, "Anchored").ok();
+        let anchored = joint_graph::property_in_world(w, id, "Anchored").ok();
         parts.insert(
             id.clone(),
             Part {
@@ -312,6 +424,9 @@ pub(crate) fn capture(w: &World, causes: &Causes) -> Snapshot {
     }))
 }
 impl AssemblyHistory {
+    fn tracks_id(&self, id: &str) -> bool {
+        self.0.parts.contains_key(id) || self.0.removed.contains(id)
+    }
     pub(crate) fn forget_removed(&mut self, id: &str) {
         if !self.0.removed.contains(id) {
             return;
@@ -576,5 +691,155 @@ mod tests {
             .unwrap()
             .active("force")
             .is_err());
+    }
+    #[test]
+    fn frame_and_decal_deltas_over_projected_world_keep_stubs_unmaterialized_and_preserve_invariants()
+    {
+        use crate::{
+            engine_world_projection::ProjectionContext, engine_world_view::SharedWorldView,
+        };
+        use rove_client_core::{schema::Schema, world::WorldStore};
+
+        let mut data = json!({
+            "version": 1,
+            "sequence": 0,
+            "services": { "Workspace": "ws" },
+            "nodes": [
+                { "id": "game", "class_name": "DataModel", "name": "game" },
+                { "id": "ws", "class_name": "Workspace", "name": "Workspace", "parent": "game" },
+                { "id": "gui", "class_name": "ScreenGui", "name": "Hud", "parent": "game" },
+                { "id": "model", "class_name": "Model", "name": "Vehicle", "parent": "ws" },
+                { "id": "p", "class_name": "Part", "name": "p", "parent": "model", "properties": { "Anchored": false } },
+                { "id": "q", "class_name": "Part", "name": "q", "parent": "model", "properties": { "Anchored": false } },
+                { "id": "j", "class_name": "WeldConstraint", "name": "j", "parent": "model",
+                  "properties": { "Part0": { "$ref": "p" }, "Part1": { "$ref": "q" }, "Enabled": true } }
+            ]
+        });
+        for i in 0..64 {
+            data["nodes"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({ "id": format!("part{i}"), "class_name": "Part", "parent": "model", "properties": { "Anchored": true } }));
+        }
+        let mut store = WorldStore::from_snapshot(&data).unwrap();
+        let schema = Schema {
+            version: 3,
+            flags: 0,
+            enums: vec![],
+            classes: vec![],
+            properties: vec![],
+            events: vec![],
+            strings: vec![],
+            names: vec![],
+            lr_types: vec![],
+            parent_property_id: 0,
+            decoded_bytes: 0,
+        };
+        let projection = ProjectionContext::new(&schema, HashMap::new()).unwrap();
+        let view0 = SharedWorldView::projected(store.view(), projection.clone());
+        let mut world = World::from_snapshot(
+            &json!({ "version": 1, "sequence": 0, "services": { "Workspace": "ws" }, "nodes": [] }),
+            Some(&view0),
+        )
+        .unwrap();
+        let baseline = world.nodes.materialized_count();
+        assert!(baseline <= 1);
+
+        // Creating Frame and Decal over projected world must skip assembly captures and leave stubs unmaterialized.
+        let create_store_delta = json!({
+            "version": 1,
+            "delta": true,
+            "sequence": 2,
+            "actions": [
+                {
+                    "kind": "create",
+                    "sequence": 1,
+                    "node": { "id": "frame1", "class_name": "Frame", "name": "Frame", "parent": "gui", "properties": { "Visible": true } }
+                },
+                {
+                    "kind": "create",
+                    "sequence": 2,
+                    "node": { "id": "decal1", "class_name": "Decal", "name": "Decal", "parent": "p", "properties": { "Transparency": 0.2 } }
+                }
+            ]
+        });
+        let create_worker_delta = json!({
+            "version": 1,
+            "delta": true,
+            "sequence": 2,
+            "actions": [
+                {
+                    "kind": "create",
+                    "sequence": 1,
+                    "node": { "id": "frame1", "class_name": "Frame", "name": "Frame", "parent": "gui", "properties": {} }
+                },
+                {
+                    "kind": "create",
+                    "sequence": 2,
+                    "node": { "id": "decal1", "class_name": "Decal", "name": "Decal", "parent": "p", "properties": {} }
+                }
+            ]
+        });
+        assert!(Causes::received(&world, &create_worker_delta).is_none());
+        store.apply_delta(&create_store_delta).unwrap();
+        let view1 = SharedWorldView::projected(store.view(), projection.clone());
+        world.apply_delta(&create_worker_delta, Some(&view1)).unwrap();
+        assert_eq!(world.nodes.materialized_count(), baseline);
+        for id in ["ws", "model", "p", "q", "j", "frame1", "decal1"] {
+            assert!(world.nodes.peek(id).is_none(), "{id} must stay a stub");
+        }
+        assert!(world.assembly_history.current("p", 0));
+        assert!(world.assembly_history.current("q", 0));
+
+        // Destroying leaf Frame and Decal must also skip assembly captures and keep Part/Workspace/Model stubs unmaterialized.
+        let destroy_store_delta = json!({
+            "version": 1,
+            "delta": true,
+            "sequence": 4,
+            "actions": [
+                { "kind": "remove", "sequence": 3, "id": "frame1" },
+                { "kind": "remove", "sequence": 4, "id": "decal1" }
+            ]
+        });
+        let destroy_worker_delta = json!({
+            "version": 1,
+            "delta": true,
+            "sequence": 4,
+            "actions": [
+                { "kind": "destroy", "sequence": 3, "id": "frame1" },
+                { "kind": "remove", "sequence": 4, "ids": ["decal1"] }
+            ]
+        });
+        assert!(Causes::received(&world, &destroy_worker_delta).is_none());
+        store.apply_delta(&destroy_store_delta).unwrap();
+        let view2 = SharedWorldView::projected(store.view(), projection.clone());
+        world.apply_delta(&destroy_worker_delta, Some(&view2)).unwrap();
+        assert_eq!(world.nodes.materialized_count(), baseline);
+        for id in ["ws", "model", "p", "q", "j"] {
+            assert!(world.nodes.peek(id).is_none(), "{id} must stay a stub");
+        }
+        for i in 0..64 {
+            assert!(world.nodes.peek(&format!("part{i}")).is_none());
+        }
+        assert!(world.assembly_history.current("p", 0));
+
+        // Real rigid joint removal still updates assembly_history and keeps Part/Workspace/Model stubs unmaterialized.
+        let remove_joint = json!({
+            "version": 1,
+            "delta": true,
+            "sequence": 5,
+            "actions": [{ "kind": "remove", "sequence": 5, "id": "j" }]
+        });
+        assert!(Causes::received(&world, &remove_joint).is_some());
+        store.apply_delta(&remove_joint).unwrap();
+        let view3 = SharedWorldView::projected(store.view(), projection);
+        world.apply_delta(&remove_joint, Some(&view3)).unwrap();
+        assert!(!world.assembly_history.current("p", 4));
+        assert!(!world.assembly_history.current("q", 4));
+        assert!(world.assembly_history.current("p", 5));
+        assert!(world.assembly_history.current("q", 5));
+        for id in ["ws", "model", "p", "q"] {
+            assert!(world.nodes.peek(id).is_none(), "{id} must stay a stub");
+        }
     }
 }

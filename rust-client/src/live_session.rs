@@ -203,7 +203,7 @@ impl PingCounts {
                     ));
                 }
                 let flags = reader.u8()?;
-                if flags & !5 != 0 {
+                if flags & !0x1f != 0 {
                     return Err(rove_client_core::wire::WireError::new("invalid ping flags"));
                 }
                 reader.u64()?;
@@ -211,6 +211,15 @@ impl PingCounts {
                 if flags & 1 != 0 {
                     for _ in 0..6 {
                         reader.u32()?;
+                    }
+                } else if flags & 2 != 0 {
+                    for _ in 0..3 {
+                        let stat = reader.f32()?;
+                        if !stat.is_finite() {
+                            return Err(rove_client_core::wire::WireError::new(
+                                "non-finite ping client stat",
+                            ));
+                        }
                     }
                 }
                 reader.u32()?;
@@ -223,6 +232,31 @@ impl PingCounts {
                 if flags & 4 != 0 {
                     reader.u32()?;
                 }
+                if flags & 0x10 != 0 {
+                    let extra_f32 = reader.f32()?;
+                    if !extra_f32.is_finite() {
+                        return Err(rove_client_core::wire::WireError::new(
+                            "non-finite ping extra float",
+                        ));
+                    }
+                }
+                if flags & 0x08 != 0 {
+                    let tracer_marker = reader.u8()?;
+                    if tracer_marker > 1 {
+                        return Err(rove_client_core::wire::WireError::new(
+                            "invalid ping tracer marker",
+                        ));
+                    }
+                    if tracer_marker == 1 && reader.remaining() >= 4 {
+                        let pos = reader.position();
+                        let raw_len = u32::from_le_bytes(
+                            reader.slice()[pos..pos + 4]
+                                .try_into()
+                                .expect("4-byte tracer length"),
+                        ) as usize;
+                        let _ = reader.take(raw_len.min(reader.remaining()))?;
+                    }
+                }
                 counts.observe(kind, flags);
             }
             Err(rove_client_core::wire::WireError::new("unterminated pings"))
@@ -234,6 +268,619 @@ impl PingCounts {
 /// The sole owner of this session's received world. An optional VM consumer
 /// receives one initial globals snapshot followed by bounded ordered deltas.
 use crate::stage_timing::StageTiming;
+
+const MAX_PHYSICS_PACKET_ROOTS: usize = 256;
+const MAX_RECEIVED_TOUCH_TRANSITIONS: usize = 256;
+const MAX_TRACKED_REMOTE_PHYSICS_ROOTS: usize = 64;
+const MAX_DIRTY_REMOTE_PHYSICS_POSES: usize = 256;
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct DecodedPhysicsRoot {
+    pub guid: (u32, u32),
+    pub humanoid_state: u8,
+    pub isolated: bool,
+    pub position: [f64; 3],
+    pub rotation: [f64; 9],
+    pub linear_velocity: [f64; 3],
+    pub angular_velocity: [f64; 3],
+    pub world_space: bool,
+    pub reference_guid: Option<(u32, u32)>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct DecodedPhysicsPacket {
+    pub roots: Vec<DecodedPhysicsRoot>,
+    pub stopped_at_complex_subtree: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+struct RemotePhysicsPose {
+    position: [f64; 3],
+    linear_velocity: [f64; 3],
+    angular_velocity: [f64; 3],
+    humanoid_state: u8,
+    isolated: bool,
+    world_space: bool,
+    remote_timestamp_ms: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct DecodedTouchTransition {
+    pub first: (u32, u32),
+    pub second: (u32, u32),
+    pub state: u8,
+}
+
+fn read_wire_guid(reader: &mut Reader<'_>) -> Result<Option<(u32, u32)>, &'static str> {
+    let scope = reader.varuint(32).map_err(|_| "invalid-guid-scope")? as u32;
+    if scope == 0 {
+        return Ok(None);
+    }
+    if scope == u32::MAX {
+        return Err("invalid-guid-scope");
+    }
+    let index = reader.u32().map_err(|_| "truncated-guid-index")?;
+    Ok(Some((scope, index)))
+}
+
+fn decode_compact_position(reader: &mut Reader<'_>) -> Result<[f64; 3], &'static str> {
+    let header = reader.u8().map_err(|_| "truncated-physics-position")?;
+    let exponent = i32::from(header >> 3);
+    let width: u32 = if exponent <= 4 {
+        10
+    } else if exponent <= 10 {
+        16
+    } else {
+        21
+    };
+    let (ux, uy, uz) = match width {
+        10 => {
+            let word = reader.u32().map_err(|_| "truncated-physics-position")?;
+            ((word >> 20) & 0x3ff, (word >> 10) & 0x3ff, word & 0x3ff)
+        }
+        16 => {
+            let x = u32::from(reader.u16().map_err(|_| "truncated-physics-position")?);
+            let y = u32::from(reader.u16().map_err(|_| "truncated-physics-position")?);
+            let z = u32::from(reader.u16().map_err(|_| "truncated-physics-position")?);
+            (x, y, z)
+        }
+        21 => {
+            let w0 = reader.u32().map_err(|_| "truncated-physics-position")?;
+            let w1 = reader.u32().map_err(|_| "truncated-physics-position")?;
+            let x = (w0 >> 11) & 0x1f_ffff;
+            let y = ((w0 & 0x7ff) << 10) | ((w1 >> 21) & 0x3ff);
+            let z = w1 & 0x1f_ffff;
+            (x, y, z)
+        }
+        _ => unreachable!(),
+    };
+    let scale = f64::from((1_u32 << width) - 1);
+    let divisor = (2.0_f64).powi(exponent);
+    let unpack = |raw: u32, negative: bool| -> f64 {
+        let signed = if negative {
+            (raw as i32) - (1_i32 << width)
+        } else {
+            raw as i32
+        };
+        (f64::from(signed) / scale) * divisor
+    };
+    let out = [
+        unpack(ux, (header & 4) != 0),
+        unpack(uy, (header & 2) != 0),
+        unpack(uz, (header & 1) != 0),
+    ];
+    if !out.iter().all(|v| v.is_finite()) {
+        return Err("invalid-physics-position");
+    }
+    Ok(out)
+}
+
+fn decode_compact_velocity(reader: &mut Reader<'_>) -> Result<[f64; 3], &'static str> {
+    let header = reader.u8().map_err(|_| "truncated-physics-velocity")?;
+    if header == 0 {
+        return Ok([0.0, 0.0, 0.0]);
+    }
+    let body = reader.u32().map_err(|_| "truncated-physics-velocity")?;
+    let exponent = i32::from(header >> 4) - 1;
+    let divisor = (2.0_f64).powi(exponent);
+    let sign_extend_12 = |raw: u32| -> i32 { ((raw << 20) as i32) >> 20 };
+    let ux = (body >> 20) & 0xfff;
+    let uy = (body >> 8) & 0xfff;
+    let uz = (((body & 0xff) << 4) | u32::from(header & 0x0f)) & 0xfff;
+    let out = [
+        (f64::from(sign_extend_12(ux)) / 2047.0) * divisor,
+        (f64::from(sign_extend_12(uy)) / 2047.0) * divisor,
+        (f64::from(sign_extend_12(uz)) / 2047.0) * divisor,
+    ];
+    if !out.iter().all(|v| v.is_finite()) {
+        return Err("invalid-physics-velocity");
+    }
+    Ok(out)
+}
+
+fn decode_compact_rotation(reader: &mut Reader<'_>) -> Result<[f64; 9], &'static str> {
+    let low = reader.u16().map_err(|_| "truncated-physics-rotation")?;
+    let high = reader.u32().map_err(|_| "truncated-physics-rotation")?;
+    let omitted = ((high >> 30) & 0x3) as usize;
+    let packed = [
+        u32::from(low) & 0x7fff,
+        (high >> 15) & 0x7fff,
+        high & 0x7fff,
+    ];
+    let sign_extend_15 = |raw: u32| -> i32 { ((raw << 17) as i32) >> 17 };
+    let mut q = [0.0_f64; 4];
+    let mut next = 0usize;
+    let mut sum_sq = 0.0_f64;
+    for (index, slot) in q.iter_mut().enumerate() {
+        if index == omitted {
+            continue;
+        }
+        let component = (f64::from(sign_extend_15(packed[next])) / 16383.0) * 0.70710677_f64;
+        *slot = component;
+        sum_sq += component * component;
+        next += 1;
+    }
+    q[omitted] = (1.0 - sum_sq).max(0.0).sqrt();
+    let norm = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+    if !norm.is_finite() || norm <= 0.0 {
+        return Err("invalid-physics-rotation");
+    }
+    let [x, y, z, w] = q.map(|v| v / norm);
+    Ok([
+        1.0 - 2.0 * (y * y + z * z),
+        2.0 * (x * y - z * w),
+        2.0 * (x * z + y * w),
+        2.0 * (x * y + z * w),
+        1.0 - 2.0 * (x * x + z * z),
+        2.0 * (y * z - x * w),
+        2.0 * (x * z - y * w),
+        2.0 * (y * z + x * w),
+        1.0 - 2.0 * (x * x + y * y),
+    ])
+}
+
+pub(crate) fn decode_received_physics_packet(
+    payload: &[u8],
+) -> Result<DecodedPhysicsPacket, &'static str> {
+    if payload.len() > MAX_FRAME {
+        return Err("physics-packet-too-large");
+    }
+    let mut reader = Reader::new(payload);
+    if !matches!(
+        reader.u8().map_err(|_| "empty-physics-packet")?,
+        0x85 | 0xe7
+    ) {
+        return Err("invalid-physics-packet-id");
+    }
+    let mut roots = Vec::new();
+    for _ in 0..MAX_PHYSICS_PACKET_ROOTS {
+        let guid = match read_wire_guid(&mut reader) {
+            Ok(Some(guid)) => guid,
+            Ok(None) => {
+                return Ok(DecodedPhysicsPacket {
+                    roots,
+                    stopped_at_complex_subtree: false,
+                });
+            }
+            Err(err) if roots.is_empty() => return Err(err),
+            Err(_) => {
+                return Ok(DecodedPhysicsPacket {
+                    roots,
+                    stopped_at_complex_subtree: true,
+                });
+            }
+        };
+        let header = match reader.take(5) {
+            Ok(bytes) => bytes,
+            Err(_) if roots.is_empty() => return Err("truncated-physics-root-header"),
+            Err(_) => {
+                return Ok(DecodedPhysicsPacket {
+                    roots,
+                    stopped_at_complex_subtree: true,
+                });
+            }
+        };
+        let [cached_flag, has_current, humanoid_state, motor_count, rot_mode] =
+            [header[0], header[1], header[2], header[3], header[4]];
+        if cached_flag != 0 || has_current != 1 || motor_count != 0 || rot_mode > 1 {
+            return Ok(DecodedPhysicsPacket {
+                roots,
+                stopped_at_complex_subtree: true,
+            });
+        }
+        let position = match decode_compact_position(&mut reader) {
+            Ok(pos) => pos,
+            Err(err) if roots.is_empty() => return Err(err),
+            Err(_) => {
+                return Ok(DecodedPhysicsPacket {
+                    roots,
+                    stopped_at_complex_subtree: true,
+                });
+            }
+        };
+        let rotation = if rot_mode == 0 {
+            match decode_compact_rotation(&mut reader) {
+                Ok(rot) => rot,
+                Err(err) if roots.is_empty() => return Err(err),
+                Err(_) => {
+                    return Ok(DecodedPhysicsPacket {
+                        roots,
+                        stopped_at_complex_subtree: true,
+                    });
+                }
+            }
+        } else {
+            physics_sender::IDENTITY
+        };
+        let linear_velocity = match decode_compact_velocity(&mut reader) {
+            Ok(vel) => vel,
+            Err(err) if roots.is_empty() => return Err(err),
+            Err(_) => {
+                return Ok(DecodedPhysicsPacket {
+                    roots,
+                    stopped_at_complex_subtree: true,
+                });
+            }
+        };
+        let angular_velocity = match decode_compact_velocity(&mut reader) {
+            Ok(vel) => vel,
+            Err(err) if roots.is_empty() => return Err(err),
+            Err(_) => {
+                return Ok(DecodedPhysicsPacket {
+                    roots,
+                    stopped_at_complex_subtree: true,
+                });
+            }
+        };
+        let world_ref = match read_wire_guid(&mut reader) {
+            Ok(reference) => reference,
+            Err(err) if roots.is_empty() => return Err(err),
+            Err(_) => {
+                return Ok(DecodedPhysicsPacket {
+                    roots,
+                    stopped_at_complex_subtree: true,
+                });
+            }
+        };
+        let isolated = (humanoid_state & 0x20) != 0;
+        roots.push(DecodedPhysicsRoot {
+            guid,
+            humanoid_state,
+            isolated,
+            position,
+            rotation,
+            linear_velocity,
+            angular_velocity,
+            world_space: world_ref.is_none(),
+            reference_guid: world_ref,
+        });
+        if !isolated {
+            match read_wire_guid(&mut reader) {
+                Ok(None) => {}
+                Ok(Some(_)) | Err(_) => {
+                    return Ok(DecodedPhysicsPacket {
+                        roots,
+                        stopped_at_complex_subtree: true,
+                    });
+                }
+            }
+        }
+    }
+    let stopped_at_complex_subtree = !matches!(read_wire_guid(&mut reader), Ok(None));
+    Ok(DecodedPhysicsPacket {
+        roots,
+        stopped_at_complex_subtree,
+    })
+}
+
+pub(crate) fn decode_received_touches_packet(
+    payload: &[u8],
+) -> Result<Vec<DecodedTouchTransition>, &'static str> {
+    if payload.len() > MAX_FRAME {
+        return Err("touch-packet-too-large");
+    }
+    let mut reader = Reader::new(payload);
+    if !matches!(reader.u8().map_err(|_| "empty-touch-packet")?, 134 | 189) {
+        return Err("invalid-touch-packet-id");
+    }
+    let mut transitions = Vec::new();
+    for _ in 0..=MAX_RECEIVED_TOUCH_TRANSITIONS {
+        let Some(first) = read_wire_guid(&mut reader)? else {
+            reader.finish().map_err(|_| "trailing-touch-packet-bytes")?;
+            return Ok(transitions);
+        };
+        let second = read_wire_guid(&mut reader)?.ok_or("null-second-touch-participant")?;
+        if first == second {
+            return Err("identical-touch-participants");
+        }
+        let state = reader.u8().map_err(|_| "truncated-touch-state")?;
+        if state > 4 {
+            return Err("invalid-touch-state");
+        }
+        if transitions.len() >= MAX_RECEIVED_TOUCH_TRANSITIONS {
+            return Err("touch-transition-batch-limit");
+        }
+        transitions.push(DecodedTouchTransition {
+            first,
+            second,
+            state,
+        });
+    }
+    Err("unterminated-touch-packet")
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct DecodedClusterPacket {
+    pub terrain_guid: (u32, u32),
+    pub streaming_sub_id: Option<u8>,
+    pub streaming_extra: Option<i32>,
+    pub compressed_len: u32,
+    pub uncompressed_len: u32,
+}
+
+pub(crate) fn decode_received_cluster_packet(
+    payload: &[u8],
+) -> Result<DecodedClusterPacket, &'static str> {
+    if payload.len() > MAX_FRAME {
+        return Err("cluster-packet-too-large");
+    }
+    let mut reader = Reader::new(payload);
+    if reader.u8().map_err(|_| "empty-cluster-packet")? != 141 {
+        return Err("invalid-cluster-packet-id");
+    }
+    let terrain_guid = read_wire_guid(&mut reader)?.ok_or("null-cluster-terrain-guid")?;
+    let rem = &payload[reader.position()..];
+    let check_compressed_stream = |buf: &[u8]| -> Option<(u32, u32)> {
+        if buf.len() < 8 {
+            return None;
+        }
+        let comp_len = u32::from_le_bytes(buf[..4].try_into().ok()?);
+        let raw_len = u32::from_le_bytes(buf[4..8].try_into().ok()?);
+        if (comp_len as usize) > MAX_FRAME
+            || (raw_len as usize) > 16 * 1024 * 1024
+            || 8 + (comp_len as usize) != buf.len()
+        {
+            return None;
+        }
+        Some((comp_len, raw_len))
+    };
+    let has_zstd_magic = |buf: &[u8]| -> bool {
+        buf.len() >= 12 && buf[8..12] == [0x28, 0xb5, 0x2f, 0xfd]
+    };
+    let non_streaming = check_compressed_stream(rem);
+    let streaming_short = rem
+        .first()
+        .copied()
+        .filter(|&sub| sub < 5)
+        .and_then(|sub| check_compressed_stream(&rem[1..]).map(|lens| (sub, None, lens)));
+    let streaming_ext = (rem.first() == Some(&5) && rem.len() >= 13).then(|| {
+        let extra = i32::from_le_bytes(rem[1..5].try_into().expect("4-byte cluster extra"));
+        check_compressed_stream(&rem[5..]).map(|lens| (5u8, Some(extra), lens))
+    }).flatten();
+
+    if let Some((comp_len, raw_len)) = non_streaming {
+        let prefer_streaming = (streaming_short.is_some() && !has_zstd_magic(rem) && has_zstd_magic(&rem[1..]))
+            || (streaming_ext.is_some() && !has_zstd_magic(rem) && has_zstd_magic(&rem[5..]));
+        if !prefer_streaming {
+            return Ok(DecodedClusterPacket {
+                terrain_guid,
+                streaming_sub_id: None,
+                streaming_extra: None,
+                compressed_len: comp_len,
+                uncompressed_len: raw_len,
+            });
+        }
+    }
+    if let Some((sub, extra, (comp_len, raw_len))) = streaming_short.or(streaming_ext) {
+        return Ok(DecodedClusterPacket {
+            terrain_guid,
+            streaming_sub_id: Some(sub),
+            streaming_extra: extra,
+            compressed_len: comp_len,
+            uncompressed_len: raw_len,
+        });
+    }
+    Err("invalid-cluster-bitstream-framing")
+}
+
+fn parse_u32_bounded_utf8(reader: &mut Reader<'_>) -> Result<Option<String>, &'static str> {
+    let len = reader.u32().map_err(|_| "truncated-kick-string-len")? as usize;
+    if len > 65_536 {
+        return Err("kick-string-too-large");
+    }
+    let bytes = reader.take(len).map_err(|_| "truncated-kick-string")?;
+    let text = std::str::from_utf8(bytes).map_err(|_| "invalid-kick-string-utf8")?;
+    if text.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(text.chars().take(512).collect()))
+    }
+}
+
+fn parse_bounded_disconnect_reason(rest: &[u8]) -> Result<Option<String>, &'static str> {
+    if rest.is_empty() {
+        return Ok(None);
+    }
+    if rest.len() > 65_536 {
+        return Err("disconnect-reason-too-large");
+    }
+    let cap_text = |bytes: &[u8]| -> Result<Option<String>, &'static str> {
+        let text = std::str::from_utf8(bytes).map_err(|_| "invalid-disconnect-reason-utf8")?;
+        if text.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(text.chars().take(512).collect()))
+        }
+    };
+    {
+        let mut r = Reader::new(rest);
+        if let Ok(len) = r.count(4096) {
+            if r.remaining() == len {
+                return cap_text(r.take(len).map_err(|_| "truncated-disconnect-reason")?);
+            }
+        }
+    }
+    if rest.len() >= 4 {
+        let len = u32::from_le_bytes(rest[..4].try_into().expect("4-byte len")) as usize;
+        if len <= 4096 && 4 + len == rest.len() {
+            return cap_text(&rest[4..4 + len]);
+        }
+    }
+    if rest.len() >= 2 {
+        let len = u16::from_le_bytes(rest[..2].try_into().expect("2-byte len")) as usize;
+        if len <= 4096 && 2 + len == rest.len() {
+            return cap_text(&rest[2..2 + len]);
+        }
+    }
+    {
+        let mut r = Reader::new(rest);
+        if let Ok(len) = r.count(4096) {
+            if len > 0 && len <= r.remaining() {
+                if let Ok(bytes) = r.take(len) {
+                    if let Ok(parsed) = cap_text(bytes) {
+                        return Ok(parsed);
+                    }
+                }
+            }
+        }
+    }
+    if rest.len() >= 4 {
+        let len = u32::from_le_bytes(rest[..4].try_into().expect("4-byte len")) as usize;
+        if (1..=4096).contains(&len) && 4 + len <= rest.len() {
+            if let Ok(parsed) = cap_text(&rest[4..4 + len]) {
+                return Ok(parsed);
+            }
+        }
+    }
+    if rest.iter().all(|&b| b == 0) {
+        return Ok(None);
+    }
+    Err("invalid-disconnect-reason-string")
+}
+
+pub(crate) fn decode_disconnect_packet(payload: &[u8]) -> Result<Value, &'static str> {
+    if payload.len() > MAX_FRAME {
+        return Err("disconnect-packet-too-large");
+    }
+    let kind = *payload.first().ok_or("empty-disconnect-packet")?;
+    match kind {
+        21 | 22 | 142 => {
+            let (kind_name, default_code) = match kind {
+                21 => ("disconnection_notification", None),
+                22 => ("connection_lost", None),
+                142 => ("protocol_mismatch", Some(259i32)),
+                _ => unreachable!(),
+            };
+            if payload.len() == 1 {
+                return Ok(json!({
+                    "packet_id": kind,
+                    "kind": kind_name,
+                    "reason_code": default_code,
+                    "reason": Value::Null,
+                }));
+            }
+            if payload.len() < 5 {
+                return Err("truncated-disconnect-reason-code");
+            }
+            let reason_code =
+                i32::from_le_bytes(payload[1..5].try_into().expect("4-byte reason code"));
+            let reason = parse_bounded_disconnect_reason(&payload[5..])?;
+            Ok(json!({
+                "packet_id": kind,
+                "kind": kind_name,
+                "reason_code": reason_code,
+                "reason": reason,
+            }))
+        }
+        152 | 250 => {
+            if payload.len() == 1 {
+                return Ok(json!({
+                    "packet_id": kind,
+                    "kind": "server_kick",
+                    "reason_code": 267,
+                    "reason": Value::Null,
+                    "extra": Value::Null,
+                }));
+            }
+            let mut r = Reader::new(&payload[1..]);
+            if let Ok(message) = parse_u32_bounded_utf8(&mut r) {
+                if r.remaining() == 0 {
+                    return Ok(json!({
+                        "packet_id": kind,
+                        "kind": "server_kick",
+                        "reason_code": 267,
+                        "reason": message,
+                        "extra": Value::Null,
+                    }));
+                }
+                if let Ok(extra) = parse_u32_bounded_utf8(&mut r) {
+                    if r.remaining() == 0 {
+                        return Ok(json!({
+                            "packet_id": kind,
+                            "kind": "server_kick",
+                            "reason_code": 267,
+                            "reason": message,
+                            "extra": extra,
+                        }));
+                    }
+                }
+            }
+            Err("invalid-server-kick-packet")
+        }
+        _ => Err("invalid-disconnect-packet-id"),
+    }
+}
+
+fn decode_protocol_sync_packet(payload: &[u8]) -> Result<Vec<(String, String)>, &'static str> {
+    if let Ok(entries) = crate::login::feature_configuration(payload) {
+        return Ok(entries);
+    }
+    if payload.len() < 4 || payload.len() > MAX_FRAME || payload[0] != 0x93 || payload[1] > 1 {
+        return Err("feature-configuration-rejected");
+    }
+    let count = u16::from_le_bytes([payload[2], payload[3]]) as usize;
+    let mut r = Reader::new(&payload[4..]);
+    let mut entries = Vec::with_capacity(count.min(payload.len() / 4));
+    for _ in 0..count {
+        let key_len = r.u16().map_err(|_| "feature-configuration-rejected")? as usize;
+        let key_bytes = r
+            .take(key_len)
+            .map_err(|_| "feature-configuration-rejected")?;
+        let key = std::str::from_utf8(key_bytes).map_err(|_| "feature-configuration-rejected")?;
+        let val_len = r.u16().map_err(|_| "feature-configuration-rejected")? as usize;
+        let val_bytes = r
+            .take(val_len)
+            .map_err(|_| "feature-configuration-rejected")?;
+        let val = std::str::from_utf8(val_bytes).map_err(|_| "feature-configuration-rejected")?;
+        entries.push((key.to_owned(), val.to_owned()));
+    }
+    r.finish().map_err(|_| "feature-configuration-rejected")?;
+    Ok(entries)
+}
+
+fn auxiliary_packet_name(kind: u8) -> Option<&'static str> {
+    match kind {
+        14 => Some("raknet_ping_probe_a"),
+        15 => Some("raknet_ping_probe_b"),
+        16 => Some("connection_request_accepted"),
+        130 => Some("legacy_0x82"),
+        135 => Some("chat_all"),
+        136 => Some("chat_team"),
+        137 => Some("legacy_0x89"),
+        139 => Some("chat_game"),
+        140 => Some("chat_whisper"),
+        144 => Some("submit_ticket"),
+        145 => Some("legacy_0x91"),
+        154 => Some("microprofiler_dump"),
+        155 => Some("challenge"),
+        162..=164 | 203..=205 => Some("channel_control"),
+        165 => Some("large_replicator"),
+        166 | 191 => Some("aurora_input"),
+        181 => Some("shuffled_data"),
+        207 => Some("challenge_shuffled"),
+        _ => None,
+    }
+}
 
 struct ReceivedWorld {
     stage_timings: BTreeMap<&'static str, StageTiming>,
@@ -273,6 +920,7 @@ struct ReceivedWorld {
     remote_server_errors_received: u64,
     remote_receive_error: Option<String>,
     prediction: LocalPrediction,
+    own_character_children: crate::character_children::CharacterChildren,
     owned_parts: crate::owned_part_poses::OwnedPartPoses,
     ready_owned_parts: Vec<(u64, Vec<u8>, u32)>,
     ready_physics_contacts: Vec<Vec<u8>>,
@@ -280,8 +928,39 @@ struct ReceivedWorld {
     prediction_started: Instant,
     physics_enabled: bool,
     physics_error: Option<&'static str>,
+    last_physics_warning: Option<&'static str>,
+    physics_warnings: u64,
     engine: Option<LiveRuntime>,
     engine_error: Option<String>,
+    server_feature_count: Option<usize>,
+    received_timestamped_packets: u64,
+    last_remote_physics_timestamp_ms: Option<u64>,
+    last_remote_timestamp_secondary: Option<u64>,
+    malformed_aux_packets: u64,
+    received_physics_packets: u64,
+    received_physics_roots: u64,
+    received_physics_complex_subtrees: u64,
+    received_physics_remote_world_roots: u64,
+    received_physics_own_root_ignored: u64,
+    remote_physics_poses: BTreeMap<String, RemotePhysicsPose>,
+    dirty_remote_physics_poses: BTreeMap<String, crate::live_runtime::RemotePhysicsPoseUpdate>,
+    remote_physics_poses_forwarded: u64,
+    received_touch_packets: u64,
+    received_touch_transitions: u64,
+    received_cluster_packets: u64,
+    received_cluster_bytes: u64,
+    received_cluster_uncompressed_bytes: u64,
+    placeid_verified: Option<bool>,
+    last_isr_timestamp_step: Option<u32>,
+    isr_timestamp_items_received: u64,
+    destroy_instance_batches_received: u64,
+    destroyed_instances_received: u64,
+    stream_pin_items_received: u64,
+    disconnect_notification: Option<Value>,
+    time_sync_frames_received: u64,
+    control_frames_received: u64,
+    handled_auxiliary_packets: BTreeMap<&'static str, u64>,
+    unhandled_game_packets: BTreeMap<u8, u64>,
 }
 impl ReceivedWorld {
     fn new(user_id: u64) -> Result<Self, &'static str> {
@@ -339,6 +1018,7 @@ impl ReceivedWorld {
             remote_server_errors_received: 0,
             remote_receive_error: None,
             prediction: LocalPrediction::default(),
+            own_character_children: crate::character_children::CharacterChildren::default(),
             owned_parts: crate::owned_part_poses::OwnedPartPoses::default(),
             ready_owned_parts: Vec::new(),
             ready_physics_contacts: Vec::new(),
@@ -346,20 +1026,403 @@ impl ReceivedWorld {
             prediction_started: Instant::now(),
             physics_enabled: false,
             physics_error: None,
+            last_physics_warning: None,
+            physics_warnings: 0,
             engine: None,
             engine_error: None,
+            server_feature_count: None,
+            received_timestamped_packets: 0,
+            last_remote_physics_timestamp_ms: None,
+            last_remote_timestamp_secondary: None,
+            malformed_aux_packets: 0,
+            received_physics_packets: 0,
+            received_physics_roots: 0,
+            received_physics_complex_subtrees: 0,
+            received_physics_remote_world_roots: 0,
+            received_physics_own_root_ignored: 0,
+            remote_physics_poses: BTreeMap::new(),
+            dirty_remote_physics_poses: BTreeMap::new(),
+            remote_physics_poses_forwarded: 0,
+            received_touch_packets: 0,
+            received_touch_transitions: 0,
+            received_cluster_packets: 0,
+            received_cluster_bytes: 0,
+            received_cluster_uncompressed_bytes: 0,
+            placeid_verified: None,
+            last_isr_timestamp_step: None,
+            isr_timestamp_items_received: 0,
+            destroy_instance_batches_received: 0,
+            destroyed_instances_received: 0,
+            stream_pin_items_received: 0,
+            disconnect_notification: None,
+            time_sync_frames_received: 0,
+            control_frames_received: 0,
+            handled_auxiliary_packets: BTreeMap::new(),
+            unhandled_game_packets: BTreeMap::new(),
         })
     }
+    #[allow(dead_code)]
     fn ingest(&mut self, payload: &[u8]) -> Result<Vec<Vec<u8>>, &'static str> {
         let now = self.simulation_clock.last_ms.unwrap_or(0);
         self.ingest_at(payload, now)
     }
+    #[allow(dead_code)]
     fn ingest_received(&mut self, message: &Incoming) -> Result<Vec<Vec<u8>>, &'static str> {
+        self.ingest_received_payload(&message.payload)
+    }
+    fn ingest_received_payload(&mut self, payload: &[u8]) -> Result<Vec<Vec<u8>>, &'static str> {
         // Receive timestamps describe separate network queues, not the order
         // in which this world owner processes them. Python samples its local
         // simulation clock for property ACKs; preserve receive time for pings.
         let local_clock_word = self.prediction_started.elapsed().as_millis() as u32;
-        self.ingest_at(&message.payload, local_clock_word)
+        self.ingest_at(payload, local_clock_word)
+    }
+    fn route_packet(
+        &mut self,
+        application: u8,
+        channel: u32,
+        payload: &[u8],
+    ) -> Result<Vec<Vec<u8>>, &'static str> {
+        let kind = *payload.first().ok_or("empty-game-packet")?;
+        match application {
+            0 => {
+                self.control_frames_received = self.control_frames_received.saturating_add(1);
+                *self.handled_auxiliary_packets.entry("app0_control").or_default() += 1;
+                Ok(vec![])
+            }
+            6 => {
+                self.time_sync_frames_received = self.time_sync_frames_received.saturating_add(1);
+                *self
+                    .handled_auxiliary_packets
+                    .entry("app6_time_sync")
+                    .or_default() += 1;
+                Ok(vec![])
+            }
+            4 => {
+                if kind == 0x1b {
+                    if payload.len() < 18 {
+                        self.malformed_aux_packets = self.malformed_aux_packets.saturating_add(1);
+                        return Ok(vec![]);
+                    }
+                    let remote_ts_ms =
+                        u64::from_le_bytes(payload[1..9].try_into().expect("8-byte timestamp"));
+                    let standard_inner = payload[17];
+                    let is_known_inner = |id: u8| {
+                        matches!(
+                            id,
+                            129 | 131 | 132 | 133 | 134 | 141 | 151 | 161 | 176 | 181 | 189 | 231
+                        )
+                    };
+                    if standard_inner == 0x1b {
+                        self.malformed_aux_packets = self.malformed_aux_packets.saturating_add(1);
+                        return Ok(vec![]);
+                    }
+                    if !is_known_inner(standard_inner)
+                        && matches!(payload[9], 133 | 231 | 134 | 189)
+                    {
+                        let secondary = u64::from_le_bytes(
+                            payload[10..18].try_into().expect("8-byte swapped secondary"),
+                        );
+                        let mut swapped_inner = Vec::with_capacity(1 + payload.len() - 18);
+                        swapped_inner.push(payload[9]);
+                        swapped_inner.extend_from_slice(&payload[18..]);
+                        self.received_timestamped_packets =
+                            self.received_timestamped_packets.saturating_add(1);
+                        self.last_remote_physics_timestamp_ms = Some(remote_ts_ms);
+                        self.last_remote_timestamp_secondary = Some(secondary);
+                        return self.route_app4_inner(channel, &swapped_inner, Some(remote_ts_ms));
+                    }
+                    let secondary =
+                        u64::from_le_bytes(payload[9..17].try_into().expect("8-byte secondary"));
+                    self.received_timestamped_packets =
+                        self.received_timestamped_packets.saturating_add(1);
+                    self.last_remote_physics_timestamp_ms = Some(remote_ts_ms);
+                    self.last_remote_timestamp_secondary = Some(secondary);
+                    return self.route_app4_inner(channel, &payload[17..], Some(remote_ts_ms));
+                }
+                self.route_app4_inner(channel, payload, None)
+            }
+            _ => {
+                *self.unhandled_game_packets.entry(kind).or_default() += 1;
+                Ok(vec![])
+            }
+        }
+    }
+    fn route_app4_inner(
+        &mut self,
+        channel: u32,
+        payload: &[u8],
+        remote_ts_ms: Option<u64>,
+    ) -> Result<Vec<Vec<u8>>, &'static str> {
+        let kind = *payload.first().ok_or("empty-game-packet")?;
+        match (channel, kind) {
+            (_, 147) => {
+                let config = decode_protocol_sync_packet(payload)?;
+                let legacy_pv = config
+                    .iter()
+                    .rev()
+                    .find(|(name, _)| name == "DebugAdaptivePVCompressor")
+                    .is_some_and(|(_, value)| {
+                        value.eq_ignore_ascii_case("false") || value == "0"
+                    });
+                self.core.set_instance_state_legacy_pv(legacy_pv);
+                self.server_feature_count = Some(config.len());
+                Ok(vec![])
+            }
+            (_, 132 | 176) => {
+                let normalized: Option<[u8; 5]> = (payload.len() == 5).then(|| {
+                    [132, payload[1], payload[2], payload[3], payload[4]]
+                });
+                if self.core.scope().is_some() {
+                    let Some(marker_payload) = normalized.as_ref() else {
+                        return Err("marker-rejected");
+                    };
+                    self.marker(marker_payload)
+                } else {
+                    if normalized
+                        .as_ref()
+                        .is_none_or(|buf| rove_client_core::replication_out::marker_reply(buf).is_err())
+                    {
+                        self.malformed_aux_packets = self.malformed_aux_packets.saturating_add(1);
+                    } else {
+                        *self
+                            .handled_auxiliary_packets
+                            .entry("marker_before_globals")
+                            .or_default() += 1;
+                    }
+                    Ok(vec![])
+                }
+            }
+            (3, 131) if self.core.scope().is_none() => {
+                let counts = PingCounts::from_packet(payload)?;
+                match decode_ping_packet(payload) {
+                    Ok(items) => self.validated_pings.extend(items),
+                    Err(crate::ping_responder::PingCodecError::InvalidFlags(_)) => {}
+                    Err(_) => return Err("ping-packet-rejected"),
+                }
+                self.pings.requests += counts.requests;
+                self.pings.responses += counts.responses;
+                self.pings.unsupported += counts.unsupported;
+                Ok(vec![])
+            }
+            (_, 129 | 151 | 131 | 161) => self.ingest_received_payload(payload),
+            (_, 133 | 231) => {
+                self.observe_physics_packet(payload, remote_ts_ms);
+                Ok(vec![])
+            }
+            (_, 134 | 189) => {
+                self.observe_touches_packet(payload);
+                Ok(vec![])
+            }
+            (_, 21 | 22 | 142 | 152 | 250) => {
+                self.observe_disconnect_packet(payload);
+                Ok(vec![])
+            }
+            (_, 146) => {
+                self.observe_placeid_verification_packet(payload);
+                Ok(vec![])
+            }
+            (_, 141) => {
+                self.observe_cluster_packet(payload);
+                Ok(vec![])
+            }
+            (_, kind) if auxiliary_packet_name(kind).is_some() => {
+                let name = auxiliary_packet_name(kind).expect("checked above");
+                let invalid_len = payload.len() > MAX_FRAME
+                    || (matches!(kind, 14 | 15) && payload.len() != 5)
+                    || (kind == 165 && payload.len() < 2);
+                if invalid_len {
+                    self.malformed_aux_packets = self.malformed_aux_packets.saturating_add(1);
+                } else {
+                    *self.handled_auxiliary_packets.entry(name).or_default() += 1;
+                }
+                Ok(vec![])
+            }
+            (_, kind) => {
+                *self.unhandled_game_packets.entry(kind).or_default() += 1;
+                Ok(vec![])
+            }
+        }
+    }
+    fn flush_remote_physics_poses(&mut self) {
+        if self.dirty_remote_physics_poses.is_empty() {
+            return;
+        }
+        let Some(engine) = self.engine.as_mut() else {
+            self.dirty_remote_physics_poses.clear();
+            return;
+        };
+        let batch: Vec<_> = std::mem::take(&mut self.dirty_remote_physics_poses)
+            .into_values()
+            .collect();
+        let count = batch.len() as u64;
+        if engine.queue_remote_physics_poses(batch).is_ok() {
+            self.remote_physics_poses_forwarded =
+                self.remote_physics_poses_forwarded.saturating_add(count);
+        }
+    }
+    fn observe_physics_packet(&mut self, payload: &[u8], remote_ts_ms: Option<u64>) {
+        let Ok(decoded) = decode_received_physics_packet(payload) else {
+            self.malformed_aux_packets = self.malformed_aux_packets.saturating_add(1);
+            return;
+        };
+        self.received_physics_packets = self.received_physics_packets.saturating_add(1);
+        self.received_physics_roots = self
+            .received_physics_roots
+            .saturating_add(decoded.roots.len() as u64);
+        if decoded.stopped_at_complex_subtree {
+            self.received_physics_complex_subtrees =
+                self.received_physics_complex_subtrees.saturating_add(1);
+        }
+        let Some(view) = self.core.world_view() else {
+            return;
+        };
+        let local_scope = self.core.scope();
+        let parents_ref = (!self.rpc_class_parents.is_empty()).then_some(&self.rpc_class_parents);
+        let (own_char, own_root) = self
+            .local_player()
+            .ok()
+            .flatten()
+            .and_then(|player_id| locate_character(&view, &player_id))
+            .map(|char_id| {
+                let kids = self.own_character_children.get(&view, &char_id);
+                let root_id = locate_character_root(&view, &char_id, kids, parents_ref);
+                (Some(char_id), root_id)
+            })
+            .unwrap_or((None, None));
+        for root in decoded.roots {
+            let node_id = format!("{}:{}", root.guid.0, root.guid.1);
+            if view.class_name(&node_id).is_none() {
+                continue;
+            }
+            let is_own_character_part = own_root.as_deref() == Some(node_id.as_str())
+                || own_char
+                    .as_deref()
+                    .is_some_and(|c| is_descendant_of_view(&view, &node_id, c));
+            let is_locally_owned = local_scope.is_some_and(|scope| {
+                view.get_property(&node_id, "NetworkOwnerV3")
+                    .and_then(|v| v.as_f64())
+                    == Some(scope as f64)
+            });
+            if is_own_character_part || is_locally_owned {
+                self.received_physics_own_root_ignored =
+                    self.received_physics_own_root_ignored.saturating_add(1);
+                continue;
+            }
+            self.received_physics_remote_world_roots =
+                self.received_physics_remote_world_roots.saturating_add(1);
+            let pose = RemotePhysicsPose {
+                position: root.position,
+                linear_velocity: root.linear_velocity,
+                angular_velocity: root.angular_velocity,
+                humanoid_state: root.humanoid_state,
+                isolated: root.isolated,
+                world_space: root.world_space,
+                remote_timestamp_ms: remote_ts_ms,
+            };
+            if let Some(existing) = self.remote_physics_poses.get_mut(&node_id) {
+                *existing = pose;
+            } else if self.remote_physics_poses.len() < MAX_TRACKED_REMOTE_PHYSICS_ROOTS {
+                self.remote_physics_poses.insert(node_id.clone(), pose);
+            }
+            if self.engine.is_some() {
+                let update = crate::live_runtime::RemotePhysicsPoseUpdate {
+                    id: node_id.clone(),
+                    position: root.position,
+                    rotation: root.rotation,
+                    linear_velocity: root.linear_velocity,
+                    angular_velocity: root.angular_velocity,
+                    reference_id: root
+                        .reference_guid
+                        .map(|(scope, index)| format!("{scope}:{index}")),
+                };
+                if let Some(existing) = self.dirty_remote_physics_poses.get_mut(&node_id) {
+                    *existing = update;
+                } else if self.dirty_remote_physics_poses.len() < MAX_DIRTY_REMOTE_PHYSICS_POSES {
+                    self.dirty_remote_physics_poses.insert(node_id, update);
+                }
+            }
+        }
+        drop(view);
+        self.flush_remote_physics_poses();
+    }
+    fn observe_touches_packet(&mut self, payload: &[u8]) {
+        match decode_received_touches_packet(payload) {
+            Ok(transitions) => {
+                self.received_touch_packets = self.received_touch_packets.saturating_add(1);
+                self.received_touch_transitions = self
+                    .received_touch_transitions
+                    .saturating_add(transitions.len() as u64);
+            }
+            Err(_) => {
+                self.malformed_aux_packets = self.malformed_aux_packets.saturating_add(1);
+            }
+        }
+    }
+    fn observe_cluster_packet(&mut self, payload: &[u8]) {
+        match decode_received_cluster_packet(payload) {
+            Ok(cluster) => {
+                self.received_cluster_packets = self.received_cluster_packets.saturating_add(1);
+                self.received_cluster_bytes =
+                    self.received_cluster_bytes.saturating_add(payload.len() as u64);
+                self.received_cluster_uncompressed_bytes = self
+                    .received_cluster_uncompressed_bytes
+                    .saturating_add(u64::from(cluster.uncompressed_len));
+                *self.handled_auxiliary_packets.entry("cluster").or_default() += 1;
+            }
+            Err(_) => {
+                self.malformed_aux_packets = self.malformed_aux_packets.saturating_add(1);
+            }
+        }
+    }
+    fn observe_placeid_verification_packet(&mut self, payload: &[u8]) {
+        if payload.len() != 2 || payload[0] != 146 || payload[1] > 1 {
+            self.malformed_aux_packets = self.malformed_aux_packets.saturating_add(1);
+            return;
+        }
+        let verified = payload[1] != 0;
+        self.placeid_verified = Some(verified);
+        *self
+            .handled_auxiliary_packets
+            .entry("placeid_verification")
+            .or_default() += 1;
+        if !verified {
+            self.disconnect_notification = Some(json!({
+                "packet_id": 146,
+                "kind": "placeid_verification_failed",
+                "reason_code": 263,
+                "reason": Value::Null,
+            }));
+        }
+    }
+    fn observe_disconnect_packet(&mut self, payload: &[u8]) {
+        let kind = payload.first().copied().unwrap_or(0);
+        let (name, default_code) = match kind {
+            21 => ("disconnection_notification", None),
+            22 => ("connection_lost", None),
+            142 => ("protocol_mismatch", Some(259i32)),
+            152 | 250 => ("server_kick", Some(267i32)),
+            _ => ("disconnect_reason", None),
+        };
+        *self.handled_auxiliary_packets.entry(name).or_default() += 1;
+        match decode_disconnect_packet(payload) {
+            Ok(notification) => {
+                self.disconnect_notification = Some(notification);
+            }
+            Err(_) => {
+                self.malformed_aux_packets = self.malformed_aux_packets.saturating_add(1);
+                let reason_code = default_code.or_else(|| {
+                    (payload.len() >= 5)
+                        .then(|| i32::from_le_bytes(payload[1..5].try_into().expect("4-byte code")))
+                });
+                self.disconnect_notification = Some(json!({
+                    "packet_id": kind,
+                    "kind": name,
+                    "reason_code": reason_code,
+                    "reason": Value::Null,
+                }));
+            }
+        }
     }
     fn ingest_at(
         &mut self,
@@ -378,7 +1441,7 @@ impl ReceivedWorld {
         let previous = self.engine.as_ref().and_then(|_| self.core.world_view());
         let accepted = if payload.first() == Some(&161) {
             let Some(accepted) = self.core.ingest_instance_state(payload)
-                .map_err(|e| {
+                .map_err(|_e| {
                     if let Ok(dir) = std::env::var("ROVE_DUMP_BAD_PACKETS") {
                         static ISR_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                         let n = ISR_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -480,6 +1543,7 @@ impl ReceivedWorld {
                 // already committed and acknowledgements stay valid.
                 self.engine_error = Some(error);
             }
+            self.flush_remote_physics_poses();
         }
         self.stage_timings.entry("vm_enqueue").or_default().observe(stage);
         let stage = Instant::now();
@@ -542,16 +1606,32 @@ impl ReceivedWorld {
     }
 
     fn advance_prediction(&mut self) -> Result<Option<PredictionFrame>, &'static str> {
+        // Session still handshaking (before schema, globals scope, or initial world):
+        // return cleanly without draining movement intents or bricking physics_error.
+        if self.core.scope().is_none()
+            || self.core.schema().is_none()
+            || self.core.world_view().is_none()
+        {
+            return Ok(None);
+        }
+        let player = match self.local_player() {
+            Ok(Some(player)) => player,
+            Ok(None) => return Ok(None),
+            Err(reason) => {
+                self.last_physics_warning = Some(reason);
+                self.physics_warnings = self.physics_warnings.saturating_add(1);
+                return Ok(None);
+            }
+        };
         let intents = match self.engine.as_mut() {
             Some(engine) => engine
                 .take_movement_intents()
                 .map_err(|_| "movement-state-unavailable")?,
             None => Vec::new(),
         };
-        let Some(player) = self.local_player()? else {
+        let Some(scope) = self.core.scope() else {
             return Ok(None);
         };
-        let scope = self.core.scope().ok_or("remote-session-scope-missing")?;
         if self.rpc_class_parents.is_empty() {
             let parents = crate::runtime_sources::load_class_parents(
                 Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap(),
@@ -560,55 +1640,85 @@ impl ReceivedWorld {
             self.rpc_class_parents =
                 serde_json::from_value(parents).map_err(|_| "remote-class-metadata-invalid")?;
         }
-        let view = self.core.world_view().ok_or("world-view-unavailable")?;
+        let Some(view) = self.core.world_view() else {
+            return Ok(None);
+        };
         // Character/ownership checks below use cached own bindings. Avoid a
         // whole-world Humanoid search on every physics tick.
         self.owned_parts.observe(&intents);
-        self.owned_part_clock.advance(self.prediction_started.elapsed().as_millis() as u32)?;
+        let now_ms = self.prediction_started.elapsed().as_millis() as u32;
+        if self.owned_part_clock.advance(now_ms).is_err() {
+            self.owned_part_clock.last_ms = Some(now_ms);
+        }
         self.ready_owned_parts.clear();
-        let schema = self.core.schema().ok_or("world-schema-unavailable")?;
+        let Some(schema) = self.core.schema() else {
+            return Ok(None);
+        };
         let stage = Instant::now();
-        let simulated = self.owned_parts.advance(&view, &self.rpc_class_parents, scope,
+        let simulated = self.owned_parts.advance(
+            &view,
+            &self.rpc_class_parents,
+            scope,
             self.core.instance_state_report()["legacy_pv_enabled"].as_bool() == Some(true),
-            self.prediction_started.elapsed().as_secs_f64());
-        self.stage_timings.entry("owned_prediction").or_default().observe(stage);
+            self.prediction_started.elapsed().as_secs_f64(),
+        );
+        self.stage_timings
+            .entry("owned_prediction")
+            .or_default()
+            .observe(stage);
         self.ready_physics_contacts = simulated.contacts;
         for part in simulated.parts {
             match crate::isr_sender::record(schema, &view, &part) {
-                Ok(record) => self.ready_owned_parts.push((part.id, record, self.owned_part_clock.step)),
+                Ok(record) => {
+                    self.ready_owned_parts
+                        .push((part.id, record, self.owned_part_clock.step));
+                }
                 Err(reason) => {
                     self.owned_parts.reject(reason);
-                    self.ready_owned_parts.clear();self.ready_physics_contacts.clear();
-                    return Err("owned-part-encoding-failed");
+                    continue;
                 }
             }
         }
         let region_received = locate_character(&view, &player)
-            .and_then(|id| view.get_property(&id, "PrimaryPart"))
-            .and_then(|v| v["$ref"].as_str().map(str::to_owned))
-            .and_then(|root| root_position(&view, &root).map(|position| {
-                // A received root pose is sufficient evidence to simulate
-                // locally; region coverage is advisory (servers often stream
-                // regions that do not contain the spawn cell yet).
-                let _ = position;
-                crate::received_world_ready::can_simulate(&view,&root,true,self.initial_tag)
-            }))
+            .and_then(|char_id| {
+                let kids = self.own_character_children.get(&view, &char_id);
+                locate_character_root(&view, &char_id, kids, Some(&self.rpc_class_parents))
+            })
+            .and_then(|root| {
+                root_position(&view, &root).map(|position| {
+                    // A received root pose is sufficient evidence to simulate
+                    // locally; region coverage is advisory (servers often stream
+                    // regions that do not contain the spawn cell yet).
+                    let _ = position;
+                    crate::received_world_ready::can_simulate(&view, &root, true, self.initial_tag)
+                })
+            })
             .unwrap_or(false);
         let stage = Instant::now();
-        let frame = self
-            .prediction
-            .advance(
-                &view,
-                &self.rpc_class_parents,
-                &player,
-                self.user_id,
-                scope,
-                region_received,
-                &intents,
-                self.prediction_started.elapsed().as_secs_f64(),
-            )
-            .map_err(|_| "local-prediction-failed")?;
-        self.stage_timings.entry("character_prediction").or_default().observe(stage);
+        let frame = match self.prediction.advance(
+            &view,
+            &self.rpc_class_parents,
+            &player,
+            self.user_id,
+            scope,
+            region_received,
+            &intents,
+            self.prediction_started.elapsed().as_secs_f64(),
+        ) {
+            Ok(frame) => frame,
+            Err(_) => {
+                // Reset transient invalid/stale simulator state instead of
+                // permanently disabling character physics for the session.
+                self.prediction = LocalPrediction::default();
+                self.last_physics_warning = Some("local-prediction-failed");
+                self.physics_warnings = self.physics_warnings.saturating_add(1);
+                return Err("local-prediction-failed");
+            }
+        };
+        self.stage_timings
+            .entry("character_prediction")
+            .or_default()
+            .observe(stage);
         if let (Some(engine), Some(feedback)) = (self.engine.as_mut(), self.prediction.feedback()) {
             engine
                 .queue_physics_feedback(view.sequence(), feedback)
@@ -699,14 +1809,71 @@ impl ReceivedWorld {
     }
 
     fn observe(&mut self, record: &SessionRecord) -> Result<(), &'static str> {
-        let pings = record
-            .pings
-            .iter()
-            .map(PingItem::from_record)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|_| "invalid-committed-ping")?;
-        if pings.len() > crate::ping_responder::MAX_PING_ITEMS {
+        if record.pings.len() > crate::ping_responder::MAX_PING_ITEMS {
             return Err("committed-ping-batch-limit");
+        }
+        let mut pings = Vec::with_capacity(record.pings.len());
+        for ping in &record.pings {
+            let kind = ping["kind"]
+                .as_u64()
+                .and_then(|v| u8::try_from(v).ok())
+                .filter(|k| matches!(*k, 5 | 6))
+                .ok_or("invalid-committed-ping")?;
+            let flags = ping["flags"]
+                .as_u64()
+                .and_then(|v| u8::try_from(v).ok())
+                .filter(|f| *f <= 0x1f)
+                .ok_or("invalid-committed-ping")?;
+            if flags & !5 == 0 {
+                pings.push(PingItem::from_record(ping).map_err(|_| "invalid-committed-ping")?);
+            } else {
+                let timestamp = ping["timestamp"].as_u64().ok_or("invalid-committed-ping")?;
+                let first_word = ping["first_word"]
+                    .as_u64()
+                    .and_then(|v| u32::try_from(v).ok())
+                    .ok_or("invalid-committed-ping")?;
+                let trailer = ping["trailer_words"]
+                    .as_array()
+                    .filter(|a| a.len() == 2)
+                    .ok_or("invalid-committed-ping")?;
+                let t0 = trailer[0]
+                    .as_u64()
+                    .and_then(|v| u32::try_from(v).ok())
+                    .ok_or("invalid-committed-ping")?;
+                let t1 = trailer[1]
+                    .as_u64()
+                    .and_then(|v| u32::try_from(v).ok())
+                    .ok_or("invalid-committed-ping")?;
+                let unreliable = ping["unreliable"]
+                    .as_bool()
+                    .ok_or("invalid-committed-ping")?;
+                let synthetic = if kind == 6 || flags & 1 != 0 {
+                    json!({
+                        "kind": 6,
+                        "flags": 0,
+                        "timestamp": timestamp,
+                        "first_word": first_word,
+                        "reply_words": [],
+                        "trailer_words": [t0, t1],
+                        "unreliable": unreliable,
+                        "extra_word": Value::Null,
+                    })
+                } else {
+                    json!({
+                        "kind": 5,
+                        "flags": 4,
+                        "timestamp": timestamp,
+                        "first_word": first_word,
+                        "reply_words": [],
+                        "trailer_words": [t0, t1],
+                        "unreliable": unreliable,
+                        "extra_word": 0u32,
+                    })
+                };
+                pings.push(
+                    PingItem::from_record(&synthetic).map_err(|_| "invalid-committed-ping")?,
+                );
+            }
         }
         self.initial_tag |= record.tags.contains(&13);
         for ping in &record.pings {
@@ -728,29 +1895,70 @@ impl ReceivedWorld {
                         }
                         Some("remove") => {
                             self.player_ids.remove(id);
+                            self.remote_physics_poses.remove(id);
+                            self.dirty_remote_physics_poses.remove(id);
                         }
                         _ => {}
                     }
                 }
             }
         }
-        if self.region_records.len() + record.regions.len() > 100_000 {
+        let mut pinned_regions: Vec<Value> = Vec::new();
+        for meta in &record.metadata {
+            match meta.get("kind").and_then(Value::as_str) {
+                Some("guid_batch") => {
+                    self.destroy_instance_batches_received =
+                        self.destroy_instance_batches_received.saturating_add(1);
+                    let destroyed = meta
+                        .get("keys")
+                        .and_then(Value::as_array)
+                        .map_or(0, Vec::len) as u64;
+                    self.destroyed_instances_received =
+                        self.destroyed_instances_received.saturating_add(destroyed);
+                }
+                Some("server_step") => {
+                    if let Some(step_i64) = meta.get("value").and_then(Value::as_i64) {
+                        let step = (step_i64 as i32) as u32;
+                        self.isr_timestamp_items_received =
+                            self.isr_timestamp_items_received.saturating_add(1);
+                        if self
+                            .last_isr_timestamp_step
+                            .is_none_or(|prev| (step.wrapping_sub(prev) as i32) > 0)
+                        {
+                            self.last_isr_timestamp_step = Some(step);
+                        }
+                    }
+                }
+                Some("stream_pin") => {
+                    self.stream_pin_items_received =
+                        self.stream_pin_items_received.saturating_add(1);
+                    if let Some(regions) = meta.get("regions").and_then(Value::as_array) {
+                        pinned_regions.extend(regions.iter().cloned());
+                    }
+                }
+                _ => {}
+            }
+        }
+        let new_region_count = record.regions.len().saturating_add(pinned_regions.len());
+        if self.region_records.len().saturating_add(new_region_count) > 100_000 {
             return Err("streaming-region-history-limit");
         }
         let had_regions = self.regions;
         self.region_records.extend(record.regions.clone());
+        self.region_records.extend(pinned_regions);
         self.events += record.events.len() as u64;
-        self.regions += record.regions.len() as u64;
+        self.regions += new_region_count as u64;
         self.property_changes += record.property_changes.len() as u64;
         self.metadata += record.metadata.len() as u64;
         // Without a focus the streamer has no idea what to send, so the
         // spawn region never materializes. Echo the latest region center
         // back with a generous radius until the character arrives.
-        if record.regions.len() != 0 || (had_regions == 0 && self.regions != 0) {
-            if let Some(center) = record
-                .regions
-                .last()
-                .and_then(|region| region["coordinate"].as_array())
+        if new_region_count != 0 || (had_regions == 0 && self.regions != 0) {
+            if let Some(center) = self
+                .region_records
+                .iter()
+                .rev()
+                .find_map(|region| region["coordinate"].as_array())
                 .filter(|values| values.len() == 3)
             {
                 // Region coordinates are 64-stud cell indices; focus centers
@@ -779,6 +1987,8 @@ impl ReceivedWorld {
             }
         }
         self.validated_pings.extend(pings);
+        self.own_character_children
+            .observe(record.world_sequence, record.world_delta.lifecycle_actions());
         self.prediction.observe_replication(record);
         self.owned_parts.observe_replication(record);
         Ok(())
@@ -812,6 +2022,7 @@ impl ReceivedWorld {
         ))
     }
 
+    #[allow(dead_code)]
     fn pending_sets_count(&self) -> usize {
         0
     }
@@ -834,7 +2045,9 @@ impl ReceivedWorld {
         if !region_known {
             return Ok(None);
         }
-        let player = evidence.player_id.ok_or("spawn-player-missing")?;
+        let Some(player) = evidence.player_id else {
+            return Ok(None);
+        };
         let property = evidence
             .pause_property_id
             .ok_or("gameplay-pause-property-unavailable")?;
@@ -920,12 +2133,48 @@ impl ReceivedWorld {
             "remote_rpc_pending":self.rpc.as_ref().map_or(0,RpcSession::pending_len),
             "unconsumed_receipts":{"remote_events":self.events,"streaming_regions":self.regions,
                 "property_acknowledgements":self.property_acks.report()["pending"],"metadata":self.metadata}});
+        report["last_physics_warning"] = json!(self.last_physics_warning);
+        report["physics_warnings"] = json!(self.physics_warnings);
         report["remote_client_callback_successes"] = json!(self.remote_client_callback_successes);
         report["remote_client_callback_errors"] = json!(self.remote_client_callback_errors);
         report["last_client_callback_error"] = json!(self.last_client_callback_error);
         report["remote_rpc_pending_details"] = self.rpc.as_ref().map(RpcSession::pending_report).unwrap_or(Value::Null);
         report["attribute_receipts"] = self.attribute_receipts.report();
         report["archivable_receipts"] = self.archivable_receipts.report();
+        report["server_feature_count"] = json!(self.server_feature_count);
+        report["received_timestamped_packets"] = json!(self.received_timestamped_packets);
+        report["last_remote_physics_timestamp_ms"] = json!(self.last_remote_physics_timestamp_ms);
+        report["malformed_aux_packets"] = json!(self.malformed_aux_packets);
+        report["received_physics_packets"] = json!(self.received_physics_packets);
+        report["received_physics_roots"] = json!(self.received_physics_roots);
+        report["received_physics"] = json!({
+            "packets": self.received_physics_packets,
+            "roots_decoded": self.received_physics_roots,
+            "complex_subtrees_skipped": self.received_physics_complex_subtrees,
+            "remote_world_roots_observed": self.received_physics_remote_world_roots,
+            "own_root_frames_ignored": self.received_physics_own_root_ignored,
+            "last_remote_timestamp_ms": self.last_remote_physics_timestamp_ms,
+            "last_remote_timestamp_secondary": self.last_remote_timestamp_secondary,
+            "tracked_remote_roots": self.remote_physics_poses.len(),
+            "remote_poses_forwarded_to_vm": self.remote_physics_poses_forwarded,
+            "latest_remote_roots": self.remote_physics_poses,
+        });
+        report["received_touch_packets"] = json!(self.received_touch_packets);
+        report["received_touch_transitions"] = json!(self.received_touch_transitions);
+        report["received_cluster_packets"] = json!(self.received_cluster_packets);
+        report["received_cluster_bytes"] = json!(self.received_cluster_bytes);
+        report["received_cluster_uncompressed_bytes"] =
+            json!(self.received_cluster_uncompressed_bytes);
+        report["placeid_verified"] = json!(self.placeid_verified);
+        report["isr_timestamp_items_received"] = json!(self.isr_timestamp_items_received);
+        report["last_isr_timestamp_step"] = json!(self.last_isr_timestamp_step);
+        report["destroy_instance_batches_received"] =
+            json!(self.destroy_instance_batches_received);
+        report["destroyed_instances_received"] = json!(self.destroyed_instances_received);
+        report["stream_pin_items_received"] = json!(self.stream_pin_items_received);
+        report["server_disconnect_notification"] = json!(self.disconnect_notification);
+        report["handled_auxiliary_packets"] = json!(self.handled_auxiliary_packets);
+        report["unhandled_game_packets"] = json!(self.unhandled_game_packets);
         report
     }
     fn local_player(&self) -> Result<Option<String>, &'static str> {
@@ -1158,6 +2407,120 @@ struct SpawnEvidence {
     pause_property_id: Option<u16>,
 }
 
+fn is_descendant_of_view(
+    view: &rove_client_core::world::WorldView,
+    node_id: &str,
+    ancestor_id: &str,
+) -> bool {
+    let mut current = view.parent(node_id);
+    for _ in 0..64 {
+        let Some(parent) = current else {
+            return false;
+        };
+        if parent == ancestor_id {
+            return true;
+        }
+        current = view.parent(parent);
+    }
+    false
+}
+
+fn is_character_basepart(
+    view: &rove_client_core::world::WorldView,
+    node_id: &str,
+    parents: Option<&HashMap<String, String>>,
+) -> bool {
+    if let Some(parents) = parents.filter(|p| !p.is_empty()) {
+        return view.class_name(node_id) != Some("Terrain")
+            && class_is_a(view, node_id, "BasePart", parents);
+    }
+    matches!(
+        view.class_name(node_id),
+        Some(
+            "Part"
+                | "MeshPart"
+                | "WedgePart"
+                | "CornerWedgePart"
+                | "TrussPart"
+                | "SpawnLocation"
+                | "UnionOperation"
+                | "PartOperation"
+                | "Seat"
+                | "VehicleSeat"
+                | "SkateboardPlatform"
+        )
+    )
+}
+
+/// Resolve a character's physical root part via:
+/// `Humanoid.RootPart` -> `Character.PrimaryPart` -> child `"HumanoidRootPart"` -> child `"Torso"` (or `"UpperTorso"`).
+fn locate_character_root(
+    view: &rove_client_core::world::WorldView,
+    character_id: &str,
+    cached_children: Option<&[String]>,
+    parents: Option<&HashMap<String, String>>,
+) -> Option<String> {
+    let valid_part = |candidate: &str| {
+        view.parent(candidate) == Some(character_id)
+            && is_character_basepart(view, candidate, parents)
+    };
+    let mut humanoid_id: Option<String> = None;
+    let mut child_hrp: Option<String> = None;
+    let mut child_torso: Option<String> = None;
+    let mut child_upper_torso: Option<String> = None;
+
+    let mut inspect_child = |id: &str| {
+        if humanoid_id.is_none() && view.class_name(id) == Some("Humanoid") {
+            humanoid_id = Some(id.to_owned());
+        } else if is_character_basepart(view, id, parents) {
+            if child_hrp.is_none() && crate::physics_properties::name_is(view, id, "HumanoidRootPart")
+            {
+                child_hrp = Some(id.to_owned());
+            } else if child_torso.is_none() && crate::physics_properties::name_is(view, id, "Torso")
+            {
+                child_torso = Some(id.to_owned());
+            } else if child_upper_torso.is_none()
+                && crate::physics_properties::name_is(view, id, "UpperTorso")
+            {
+                child_upper_torso = Some(id.to_owned());
+            }
+        }
+    };
+
+    if let Some(children) = cached_children {
+        for id in children {
+            inspect_child(id);
+        }
+    } else {
+        view.for_each_node(|node| {
+            if matches!(
+                node.parent(),
+                rove_client_core::world::ReadOnlyField::Value(parent) if parent == character_id
+            ) {
+                inspect_child(node.id());
+            }
+        });
+    }
+
+    if let Some(hum) = humanoid_id.as_deref() {
+        if let Some(root) = view
+            .get_property(hum, "RootPart")
+            .and_then(|v| v["$ref"].as_str().map(str::to_owned))
+            .filter(|id| valid_part(id))
+        {
+            return Some(root);
+        }
+    }
+    if let Some(primary) = view
+        .get_property(character_id, "PrimaryPart")
+        .and_then(|v| v["$ref"].as_str().map(str::to_owned))
+        .filter(|id| valid_part(id))
+    {
+        return Some(primary);
+    }
+    child_hrp.or(child_torso).or(child_upper_torso)
+}
+
 /// Resolve the local player's character, falling back to a Workspace model
 /// whose name matches the player when the reference has not arrived yet.
 fn locate_character(
@@ -1323,19 +2686,10 @@ fn evaluate_spawn_evidence(
     {
         return evidence;
     }
-    let Some(root_id) = view
-        .get_property(&character_id, "PrimaryPart")
-        .and_then(|value| value["$ref"].as_str().map(str::to_owned))
-    else {
+    let Some(root_id) = locate_character_root(view, &character_id, None, None) else {
         trace_gate("no-primary-part");
         return evidence;
     };
-    if !matches!(view.class_name(&root_id), Some("Part" | "MeshPart"))
-        || view.parent(&root_id).as_deref() != Some(character_id.as_str())
-        || !crate::physics_properties::name_is(view, &root_id, "HumanoidRootPart")
-    {
-        return evidence;
-    }
     let Some(position) = root_position(view, &root_id) else {
         trace_gate("no-root-position");
         return evidence;
@@ -1356,7 +2710,12 @@ fn root_position(view: &rove_client_core::world::WorldView, root: &str) -> Optio
         let Some(value) = view.get_property(root, key) else {
             continue;
         };
-        let Some(position) = value["position"].as_array() else {
+        let Some(position) = value
+            .get("$cframe")
+            .and_then(|frame| frame.get("position"))
+            .or_else(|| value.get("position"))
+            .and_then(Value::as_array)
+        else {
             continue;
         };
         if position.len() != 3 {
@@ -1445,8 +2804,6 @@ fn worker(
     world.engine = engine;
     world.physics_enabled = physics_enabled;
     let mut next_physics = Instant::now();
-    let mut unhandled = BTreeMap::<u8, u64>::new();
-    let mut feature_count = None;
     let mut program_requests = 0u64;
     let mut discarded = 0u64;
     let mut failure = None;
@@ -1457,8 +2814,10 @@ fn worker(
             let frame = if world.physics_error.is_none() {
                 match world.advance_prediction() {
                     Ok(frame) => frame.filter(|frame| frame.fixed_steps > 0),
-                    Err(error) => {
-                        world.physics_error = Some(error);
+                    Err(warning) => {
+                        world.last_physics_warning = Some(warning);
+                        world.physics_warnings = world.physics_warnings.saturating_add(1);
+                        world.prediction = LocalPrediction::default();
                         None
                     }
                 }
@@ -1470,12 +2829,23 @@ fn worker(
             // even when there are no authored records to send. An ACK must not
             // wait until the next scripted teleport to update the offset.
             if world.owned_part_clock.last_ms.is_some() {
+                let isr_pkt_step = world.core.instance_state_report()["last_packet_timestamp"]
+                    .as_u64()
+                    .map(|s| s as u32);
+                let remote_step = match (isr_pkt_step, world.last_isr_timestamp_step) {
+                    (Some(a), Some(b)) => {
+                        Some(if (b.wrapping_sub(a) as i32) > 0 { b } else { a })
+                    }
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                };
                 let result=(|| {
                     let permit=reply_budget.clone().try_acquire_owned().map_err(|_|"owned-physics-output-queue-full")?;
                     outgoing.send(Effect::OwnedParts {
                         records:world.ready_owned_parts.drain(..).map(|(_,record,_)|record).collect(),
                         step:world.owned_part_clock.step,
-                        remote_step:world.core.instance_state_report()["last_packet_timestamp"].as_u64().map(|s|s as u32),
+                        remote_step,
                         contacts:std::mem::take(&mut world.ready_physics_contacts),
                         prepared_at:Instant::now(),_budget:permit,
                     }).map_err(|_|"session-stopped-before-physics-send")
@@ -1523,15 +2893,6 @@ fn worker(
             let kind = payload.first().copied().ok_or("empty-game-packet")?;
             let mut program = false;
             let replies = match (message.application, message.channel, kind) {
-                (4, 1, 147) => {
-                    let config = crate::login::feature_configuration(payload)
-                        .map_err(|_| "feature-configuration-rejected")?;
-                    world.core.set_instance_state_legacy_pv(config.iter()
-                        .find(|(name, _)| name == "DebugAdaptivePVCompressor")
-                        .is_some_and(|(_, value)| value == "false"));
-                    feature_count = Some(config.len());
-                    vec![]
-                }
                 (4, 1, 155) => {
                     program_requests += 1;
                     program = true;
@@ -1539,23 +2900,7 @@ fn worker(
                         .handle(payload)
                         .map_err(|_| "signed-program-rejected")?]
                 }
-                (4, 1, 132) => world.marker(payload)?,
-                (4, 3, 131) if world.core.scope().is_none() => {
-                    let items = decode_ping_packet(payload).map_err(|_| "ping-packet-rejected")?;
-                    let counts = PingCounts::from_packet(payload)?;
-                    world.pings.requests += counts.requests;
-                    world.pings.responses += counts.responses;
-                    world.pings.unsupported += counts.unsupported;
-                    world.validated_pings.extend(items);
-                    vec![]
-                }
-                (4, 1, 129 | 151) | (4, 1 | 3, 131) | (4, 5, 161) => {
-                    world.ingest_received(&message)?
-                }
-                _ => {
-                    *unhandled.entry(kind).or_default() += 1;
-                    vec![]
-                }
+                _ => world.route_packet(message.application, message.channel, payload)?,
             };
             if !world.validated_pings.is_empty() {
                 let permit = reply_budget
@@ -1651,8 +2996,6 @@ fn worker(
         "registered_assets": crate::asset_crypto::encrypted_assets().len(),
         "decrypt_failures": crate::asset_crypto::failures().len(),
     });
-    report["server_feature_count"] = json!(feature_count);
-    report["unhandled_game_packets"] = json!(unhandled);
     report["packets_discarded_after_stop"] = json!(discarded);
     report
 }
@@ -1825,14 +3168,18 @@ pub fn run_with_runtime(
     run_with_options(issued, seconds, config, false)
 }
 
+/// Longest a session may run: 30 days. Clients that should stay until the
+/// user leaves use this, and auto-rejoin takes over if it is ever reached.
+pub const MAX_SESSION_SECONDS: u64 = 30 * 24 * 60 * 60;
+
 pub fn run_with_options(
     issued: &IssuedJoinAllocation,
     seconds: u64,
     config: Option<RuntimeConfig>,
     physics_enabled: bool,
 ) -> Result<Value, String> {
-    if !(1..=3600).contains(&seconds) {
-        return Err("session duration must be 1..3600 seconds".into());
+    if !(1..=MAX_SESSION_SECONDS).contains(&seconds) {
+        return Err(format!("session duration must be 1..{MAX_SESSION_SECONDS} seconds").into());
     }
     if std::env::var_os("ROVE_DUMP_JOIN").is_some() {
         let mut keys: Vec<&String> = issued
@@ -1921,6 +3268,7 @@ pub fn run_with_options(
         let owner=tokio::task::spawn_blocking(move || worker(auth,user_id,world_rx,effect_tx,worker_stop,engine,worker_property_acks,physics_enabled,worker_physics_output));
         let mut clock=SessionWireClock::new();
         let mut sync=TimeSyncProbe::default();
+        let mut time_sync_channel_frames=BTreeMap::<u32,u64>::new();
         let mut channels=BTreeMap::new();
         let mut close=None; let mut application_close=None;
         let mut received=0u64; let mut sent_programs=0u64; let mut sent_markers=0u64;
@@ -2047,7 +3395,7 @@ pub fn run_with_options(
                             sender.send(4,1,&payload).await.map_err(|_| "streaming-resume-send-failed")?;
                             streaming_ready_sent+=1;
                         }
-                        Effect::OwnedParts {mut records,step,remote_step,mut contacts,prepared_at,..} => {
+                        Effect::OwnedParts {records,step,remote_step,contacts,prepared_at,..} => {
                             for outcome in delivery.drain() {
                                 match outcome {
                                     rove_client_core::transport::delivery::Delivery::Acknowledged(step)=>isr_clock.acknowledged(step),
@@ -2111,6 +3459,9 @@ pub fn run_with_options(
                     message=network_rx.recv(), if pending_world.is_none() => {
                         let message=message.ok_or("network-receiver-stopped")?;
                         ping_telemetry.observe_packet(message.application,&message.payload);
+                        if message.application==4 && message.payload.first()==Some(&0x1b) && message.payload.len()>=18 {
+                            ping_telemetry.observe_packet(4,&message.payload[17..]);
+                        }
                         received+=1;last_received=Instant::now();
                         if message.channel==CONTROL_CHANNEL {
                             if message.payload.first()==Some(&2) {
@@ -2121,9 +3472,16 @@ pub fn run_with_options(
                             } else if let Some(reason)=parse_application_close(&message.payload,message.application) {
                                 application_close=Some(reason);return Ok(());
                             }
-                        } else if message.application==6 && message.channel==3 {
-                            if sync.receive(&message.payload,&clock,true).map_err(|_| "time-sync-receive-failed")? {
+                        } else if message.application==6 {
+                            *time_sync_channel_frames.entry(message.channel).or_default()+=1;
+                            if matches!(message.channel,1..=3)
+                                && sync.receive(&message.payload,&clock,true).map_err(|_| "time-sync-receive-failed")?
+                            {
                                 if let (Some(runtime),Some(rtt))=(&runtime_rtt,sync.latest_rtt_ms()) { runtime.observe(rtt); }
+                            }
+                        } else if message.application==0 {
+                            if let Some(reason)=parse_application_close(&message.payload,0) {
+                                application_close=Some(reason);return Ok(());
                             }
                         } else {
                             pending_world=Some(message);
@@ -2136,13 +3494,20 @@ pub fn run_with_options(
                         let Some(&(app,channel))=channels.get(&datagram.wire_id) else {unknown_datagrams+=1;continue;};
                         *unreliable_channels_received.entry(format!("{app}:{channel}")).or_default()+=1;
                         ping_telemetry.observe_packet(app,&datagram.payload);
+                        if app==4 && datagram.payload.first()==Some(&0x1b) && datagram.payload.len()>=18 {
+                            ping_telemetry.observe_packet(4,&datagram.payload[17..]);
+                        }
                         received+=1;last_received=Instant::now();
-                        if app==6 && channel==3 {
-                            if sync.receive(&datagram.payload,&clock,true).map_err(|_| "time-sync-receive-failed")? {
+                        if app==6 {
+                            *time_sync_channel_frames.entry(channel).or_default()+=1;
+                            if matches!(channel,1..=3)
+                                && sync.receive(&datagram.payload,&clock,true).map_err(|_| "time-sync-receive-failed")?
+                            {
                                 if let (Some(runtime),Some(rtt))=(&runtime_rtt,sync.latest_rtt_ms()) { runtime.observe(rtt); }
                             }
-                        }
-                        else {
+                        } else if app==0 {
+                            continue;
+                        } else {
                             pending_world=Some(Incoming {application:app,channel,payload:datagram.payload,
                                 received_clock_word,_budget:permit});
                         }
@@ -2209,6 +3574,8 @@ pub fn run_with_options(
         let mut physics=report["local_prediction"].clone();
         physics["enabled"]=json!(physics_enabled);
         physics["error"]=report["physics_error"].clone();
+        physics["last_warning"]=report["last_physics_warning"].clone();
+        physics["warnings"]=report["physics_warnings"].clone();
         physics["network_send_attempt_count"]=json!(physics_send_attempts);
         physics["client_send_return_count"]=json!(physics_send_returns);
         physics["stale_frames_dropped"]=json!(physics_stale_frames);
@@ -2230,7 +3597,7 @@ pub fn run_with_options(
         report["owned_part_physics"]["delivery"]=delivery.report();
         report["owned_part_physics"]["packets_sent"]=json!(owned_part_packets_sent);
         report["owned_part_physics"]["stale_records_dropped"]=json!(0);
-        if let Ok(output)=physics_output.lock() {
+        if physics_output.lock().is_ok() {
             report["owned_part_physics"]["queue_policy"]=json!("bounded_ordered_physical_batches");
         }
         report["stage"]=json!(if user_left {"user_left"} else if completed {"receive_duration_complete"} else {"receive_session_ended"});
@@ -2241,7 +3608,9 @@ pub fn run_with_options(
         report["last_application_message_age_seconds"]=json!(last_received.elapsed().as_secs_f64());
         report["close_kind"]=json!(close.map(|c|c.0));report["close_code"]=json!(close.and_then(|c|c.1));report["application_close"]=json!(application_close);
         report["receive_failure"]=observed_receive_failure.unwrap_or(Value::Null);
-        report["time_sync"]=sync.public_report(); report["negotiated_capabilities"]=json!(format!("{negotiated:016x}"));
+        let mut time_sync_report=sync.public_report();
+        time_sync_report["channel_frames_received"]=json!(time_sync_channel_frames);
+        report["time_sync"]=time_sync_report; report["negotiated_capabilities"]=json!(format!("{negotiated:016x}"));
         report["udp_datagrams_sent"]=json!(stats.datagrams_sent);report["udp_datagrams_received"]=json!(stats.datagrams_received);
         report["unreliable_packets_received"]=json!(unreliable_packets_received);
         report["quic_datagram_frames_received"]=json!(connection.quic_connection().stats().frame_rx.datagram);
@@ -2407,6 +3776,440 @@ mod tests {
         assert_eq!(Some(transport.backend), issued.backend);
         assert_eq!(Some(&transport.token), issued.token());
         assert_eq!(transport.certificate_sha256, issued.certificate_sha256);
+    }
+
+    #[test]
+    fn timestamped_physics_decodes_root_frames_isolated_parts_and_remote_world_poses() {
+        let cases: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/physics-root-frames.json"))
+                .unwrap();
+        for case in cases.as_array().unwrap() {
+            let hex = case["hex"].as_str().unwrap();
+            let raw: Vec<u8> = hex
+                .as_bytes()
+                .chunks_exact(2)
+                .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+                .collect();
+            let mut state = owned_world();
+            state.route_packet(4, 6, &raw).unwrap();
+            assert_eq!(state.received_timestamped_packets, 1);
+            assert_eq!(
+                state.last_remote_physics_timestamp_ms,
+                Some(case["timestamp_ms"].as_u64().unwrap())
+            );
+            assert_eq!(state.received_physics_packets, 1);
+            assert_eq!(state.received_physics_roots, 1);
+            let decoded = decode_received_physics_packet(&raw[17..]).unwrap();
+            assert!(!decoded.stopped_at_complex_subtree);
+            assert_eq!(decoded.roots.len(), 1);
+            let root = &decoded.roots[0];
+            let expected_root = case["root"].as_u64().unwrap();
+            assert_eq!(
+                root.guid,
+                ((expected_root >> 32) as u32, expected_root as u32)
+            );
+            for axis in 0..3 {
+                assert!(
+                    (root.position[axis] - case["position"][axis].as_f64().unwrap()).abs() < 0.05
+                );
+                assert!(
+                    (root.linear_velocity[axis] - case["velocity"][axis].as_f64().unwrap()).abs()
+                        < 0.05
+                );
+            }
+        }
+
+        // Rotated character root + multi-part isolated batch + complex multi-motor truncation.
+        let angle = std::f64::consts::FRAC_PI_3;
+        let rotation = [
+            angle.cos(),
+            0.0,
+            angle.sin(),
+            0.0,
+            1.0,
+            0.0,
+            -angle.sin(),
+            0.0,
+            angle.cos(),
+        ];
+        let rotated_wire = physics_sender::encode_root_frame_with_rotation(
+            (1u64 << 32) | 9,
+            777_000,
+            4,
+            [12.5, 64.0, -32.25],
+            rotation,
+            [4.0, 0.0, -8.0],
+            true,
+        )
+        .unwrap();
+        let rotated = decode_received_physics_packet(&rotated_wire[17..]).unwrap();
+        assert_eq!(rotated.roots.len(), 1);
+        assert_eq!(rotated.roots[0].humanoid_state, 8);
+        assert!(!rotated.roots[0].isolated);
+        for i in 0..9 {
+            assert!((rotated.roots[0].rotation[i] - rotation[i]).abs() < 0.002);
+        }
+
+        let batch = vec![
+            crate::owned_part_poses::PartFrame {
+                id: (1u64 << 32) | 7,
+                position: [10.0, 20.0, 30.0],
+                rotation,
+                linear: [1.0, -2.0, 0.5],
+                angular: [0.0, 3.0, 0.0],
+            },
+            crate::owned_part_poses::PartFrame {
+                id: (2u64 << 32) | 11,
+                position: [-256.0, 4.0, 512.0],
+                rotation: physics_sender::IDENTITY,
+                linear: [0.0, 0.0, 0.0],
+                angular: [0.0, 0.0, 0.0],
+            },
+        ];
+        let mut batch_wire = physics_sender::encode_owned_parts(888_123, 9, &batch).unwrap();
+        // Replace final 0 root-terminator with a multi-motor root followed by arbitrary motor bits:
+        batch_wire.pop();
+        batch_wire.extend_from_slice(&[1, 99, 0, 0, 0, 0, 1, 8, 5, 0xde, 0xad, 0xbe, 0xef]);
+
+        let mut world = owned_world();
+        world.ingest(&[129, 0, 0, 0, 0, 0, 0, 0, 1, 0]).unwrap();
+        let mut create = vec![131, 2, 1];
+        create.extend(7u32.to_le_bytes());
+        create.extend(0u16.to_le_bytes());
+        create.push(0);
+        create.extend(0.5f32.to_le_bytes());
+        create.extend([255, 255, 0, 0]);
+        world.ingest(&create).unwrap();
+
+        world.route_packet(4, 2, &batch_wire).unwrap();
+        world.route_packet(4, 2, &[0x1b, 1, 2, 3]).unwrap();
+        world.route_packet(4, 6, &[0x85, 1, 2]).unwrap();
+        let summary = world.summary();
+        assert_eq!(summary["received_timestamped_packets"], 1);
+        assert_eq!(summary["last_remote_physics_timestamp_ms"], 888_123);
+        assert_eq!(summary["received_physics_packets"], 1);
+        assert_eq!(summary["received_physics_roots"], 2);
+        assert_eq!(summary["received_physics"]["complex_subtrees_skipped"], 1);
+        assert_eq!(summary["received_physics"]["remote_world_roots_observed"], 1);
+        assert_eq!(summary["received_physics"]["tracked_remote_roots"], 1);
+        assert_eq!(
+            summary["received_physics"]["latest_remote_roots"]["1:7"]["remote_timestamp_ms"],
+            888_123
+        );
+        assert_eq!(summary["malformed_aux_packets"], 2);
+        assert_eq!(summary["unhandled_game_packets"], json!({}));
+    }
+
+    #[test]
+    fn touch_transition_batches_decode_bare_and_timestamp_wrapped_frames() {
+        let mut world = owned_world();
+        let bare = contact_batch(&[((1, 7), (1, 8), true), ((1, 9), (2, 3), false)]).unwrap();
+        let compound =
+            rove_client_core::replication_out::contact_step_batch(&[((1, 7), (1, 8), true), ((1, 7), (1, 8), false)])
+                .unwrap();
+        let mut wrapped = vec![0x1b];
+        wrapped.extend_from_slice(&45_678u64.to_le_bytes());
+        wrapped.extend_from_slice(&2u64.to_le_bytes());
+        wrapped.extend_from_slice(&compound);
+
+        world.route_packet(4, 7, &bare).unwrap();
+        world.route_packet(4, 7, &wrapped).unwrap();
+        // Malformed touch packets: duplicate participant and invalid state > 4.
+        world
+            .route_packet(4, 7, &[134, 1, 7, 0, 0, 0, 1, 7, 0, 0, 0, 0, 0])
+            .unwrap();
+        world
+            .route_packet(4, 7, &[134, 1, 7, 0, 0, 0, 1, 8, 0, 0, 0, 9, 0])
+            .unwrap();
+
+        let summary = world.summary();
+        assert_eq!(summary["received_touch_packets"], 2);
+        assert_eq!(summary["received_touch_transitions"], 3);
+        assert_eq!(summary["received_timestamped_packets"], 1);
+        assert_eq!(summary["last_remote_physics_timestamp_ms"], 45_678);
+        assert_eq!(summary["malformed_aux_packets"], 2);
+        assert_eq!(summary["unhandled_game_packets"], json!({}));
+    }
+
+    #[test]
+    fn disconnect_and_cluster_packets_record_structured_telemetry() {
+        let mut world = owned_world();
+        world.route_packet(4, 1, &[21]).unwrap();
+        assert_eq!(
+            world.summary()["server_disconnect_notification"],
+            json!({
+                "packet_id": 21,
+                "kind": "disconnection_notification",
+                "reason_code": null,
+                "reason": null,
+            })
+        );
+
+        world.route_packet(4, 1, &[22]).unwrap();
+        assert_eq!(
+            world.summary()["server_disconnect_notification"],
+            json!({
+                "packet_id": 22,
+                "kind": "connection_lost",
+                "reason_code": null,
+                "reason": null,
+            })
+        );
+
+        world.route_packet(4, 1, &[142]).unwrap();
+        assert_eq!(
+            world.summary()["server_disconnect_notification"],
+            json!({
+                "packet_id": 142,
+                "kind": "protocol_mismatch",
+                "reason_code": 259,
+                "reason": null,
+            })
+        );
+
+        world.route_packet(4, 1, &[146, 0]).unwrap();
+        assert_eq!(world.summary()["placeid_verified"], false);
+        assert_eq!(
+            world.summary()["server_disconnect_notification"],
+            json!({
+                "packet_id": 146,
+                "kind": "placeid_verification_failed",
+                "reason_code": 263,
+                "reason": null,
+            })
+        );
+
+        let mut kick = vec![152];
+        let msg = b"Kicked by moderator";
+        let extra = br#"{"moderator":"auto"}"#;
+        kick.extend_from_slice(&(msg.len() as u32).to_le_bytes());
+        kick.extend_from_slice(msg);
+        kick.extend_from_slice(&(extra.len() as u32).to_le_bytes());
+        kick.extend_from_slice(extra);
+        world.route_packet(4, 1, &kick).unwrap();
+
+        // ID_CLUSTER (141 / 0x8D): non-streaming and streaming (sub_id=5) Terrain voxel packets.
+        let zstd_stub = [0x28u8, 0xb5, 0x2f, 0xfd, 0x00, 0x00, 0x01, 0x00, 0x00];
+        let mut cluster_std = vec![141, 1];
+        cluster_std.extend_from_slice(&10u32.to_le_bytes());
+        cluster_std.extend_from_slice(&(zstd_stub.len() as u32).to_le_bytes());
+        cluster_std.extend_from_slice(&512u32.to_le_bytes());
+        cluster_std.extend_from_slice(&zstd_stub);
+
+        let mut cluster_stream = vec![141, 1];
+        cluster_stream.extend_from_slice(&10u32.to_le_bytes());
+        cluster_stream.push(5); // streaming sub_id == 5
+        cluster_stream.extend_from_slice(&(-7i32).to_le_bytes());
+        cluster_stream.extend_from_slice(&(zstd_stub.len() as u32).to_le_bytes());
+        cluster_stream.extend_from_slice(&1024u32.to_le_bytes());
+        cluster_stream.extend_from_slice(&zstd_stub);
+
+        world.route_packet(4, 1, &cluster_std).unwrap();
+        world.route_packet(4, 2, &cluster_stream).unwrap();
+
+        let summary = world.summary();
+        assert_eq!(
+            summary["server_disconnect_notification"],
+            json!({
+                "packet_id": 152,
+                "kind": "server_kick",
+                "reason_code": 267,
+                "reason": "Kicked by moderator",
+                "extra": r#"{"moderator":"auto"}"#,
+            })
+        );
+        assert_eq!(summary["received_cluster_packets"], 2);
+        assert_eq!(
+            summary["received_cluster_bytes"],
+            (cluster_std.len() + cluster_stream.len()) as u64
+        );
+        assert_eq!(summary["received_cluster_uncompressed_bytes"], 1536);
+        assert_eq!(summary["handled_auxiliary_packets"]["cluster"], 2);
+        assert_eq!(
+            summary["handled_auxiliary_packets"]["disconnection_notification"],
+            1
+        );
+        assert_eq!(summary["handled_auxiliary_packets"]["connection_lost"], 1);
+        assert_eq!(summary["handled_auxiliary_packets"]["protocol_mismatch"], 1);
+        assert_eq!(
+            summary["handled_auxiliary_packets"]["placeid_verification"],
+            1
+        );
+        assert_eq!(summary["handled_auxiliary_packets"]["server_kick"], 1);
+        assert_eq!(summary["unhandled_game_packets"], json!({}));
+    }
+
+    #[test]
+    fn destroy_instance_isr_timestamp_and_stream_pin_items_update_session_state() {
+        let mut world = owned_world();
+        world.ingest(&[129, 0, 0, 0, 0, 0, 0, 0, 1, 0]).unwrap();
+        for id in [7u32, 8u32] {
+            let mut create = vec![131, 2, 1];
+            create.extend_from_slice(&id.to_le_bytes());
+            create.extend_from_slice(&0u16.to_le_bytes());
+            create.extend_from_slice(&[255, 255, 0, 0]);
+            world.ingest(&create).unwrap();
+        }
+        assert_eq!(world.core.world_view().unwrap().node_count(), 2);
+
+        // Item 35 (ISRTimestampItem), Item 37 (StreamPinDataItem with count=0 + region + pin),
+        // and Item 27 (DestroyInstanceItem batch removing 1:7 and 1:8).
+        let mut pkt = vec![131];
+        pkt.push(35);
+        pkt.extend_from_slice(&4200i32.to_le_bytes());
+        pkt.push(37);
+        pkt.extend_from_slice(&0u32.to_le_bytes()); // 0 inline instances
+        pkt.extend_from_slice(&[0x00, 0x00, 2, 3, (-4i8) as u8]); // absolute i8 region (2, 3, -4)
+        pkt.push(1);
+        pkt.extend_from_slice(&7u32.to_le_bytes());
+        pkt.extend_from_slice(&99i32.to_le_bytes());
+        pkt.push(1); // pinned = true
+        pkt.push(27);
+        pkt.extend_from_slice(&2u32.to_le_bytes());
+        pkt.push(1);
+        pkt.extend_from_slice(&7u32.to_le_bytes());
+        pkt.push(1);
+        pkt.extend_from_slice(&8u32.to_le_bytes());
+        pkt.push(0); // End Item
+
+        world.ingest(&pkt).unwrap();
+        assert_eq!(world.core.world_view().unwrap().node_count(), 0);
+        let summary = world.summary();
+        assert_eq!(summary["isr_timestamp_items_received"], 1);
+        assert_eq!(summary["last_isr_timestamp_step"], 4200);
+        assert_eq!(summary["stream_pin_items_received"], 1);
+        assert_eq!(summary["unconsumed_receipts"]["streaming_regions"], 1);
+        assert_eq!(summary["destroy_instance_batches_received"], 1);
+        assert_eq!(summary["destroyed_instances_received"], 2);
+        assert!(world.pending_focus.is_some());
+    }
+
+    #[test]
+    fn worker_routes_all_known_game_and_clock_packets_without_unhandled_leaks() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let trust = PublicTrust::from_files(
+            &root.join("inputs/bytecode-signature-v1-public.bin"),
+            &root.join("inputs/bytecode-signature-v1-public.json"),
+        )
+        .unwrap();
+        let mut issued = crate::allocation::test_issued_allocation();
+        issued.game_id = Some("00000000-0000-0000-0000-000000000001".into());
+        let auth = ProgramAuth::for_allocation(&issued, trust).unwrap();
+        let (tx, rx) = mpsc::channel(64);
+        let (effect_tx, _effect_rx) = mpsc::unbounded_channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let budget = Arc::new(Semaphore::new(65_536));
+        let push = |application: u8, channel: u32, payload: Vec<u8>| {
+            let permit = budget.clone().try_acquire_owned().unwrap();
+            tx.try_send(Incoming {
+                application,
+                channel,
+                payload,
+                received_clock_word: 10,
+                _budget: permit,
+            })
+            .unwrap();
+        };
+
+        // Feature config (with case-insensitive DebugAdaptivePVCompressor="False"), pre-globals marker
+        // (both 132 and shuffled 176), extended IDA ping (flags=0x10), physics (133 & 231),
+        // touches (134 & 189), cluster (141), PlaceId verification (146), kick (152 & 250),
+        // every IDA-verified App 4 auxiliary ID, and App 6 (ch 1|2|3) + App 0 frames.
+        let mut feature_cfg = vec![0x93, 1, 1, 0];
+        let flag_name = b"DebugAdaptivePVCompressor";
+        feature_cfg.extend_from_slice(&(flag_name.len() as u16).to_le_bytes());
+        feature_cfg.extend_from_slice(flag_name);
+        feature_cfg.extend_from_slice(&5u16.to_le_bytes());
+        feature_cfg.extend_from_slice(b"False");
+        push(4, 1, feature_cfg);
+        push(4, 2, vec![132, 1, 2, 3, 4]);
+        push(4, 2, vec![176, 5, 6, 7, 8]);
+        let mut ping = vec![131, 5, 0x10];
+        ping.extend_from_slice(&[0; 21]);
+        ping.extend_from_slice(&1.5f32.to_le_bytes());
+        ping.push(0);
+        push(4, 3, ping);
+        push(
+            4,
+            6,
+            physics_sender::encode_root_frame((1u64 << 32) | 5, 500, 1, [0.0; 3], [0.0; 3], true)
+                .unwrap(),
+        );
+        push(4, 2, vec![133, 0]);
+        push(4, 2, vec![231, 0]);
+        push(4, 7, contact_batch(&[((1, 2), (1, 3), true)]).unwrap());
+        let mut alt_touch = contact_batch(&[((1, 4), (1, 5), false)]).unwrap();
+        alt_touch[0] = 189;
+        push(4, 7, alt_touch);
+        push(4, 1, vec![14, 1, 2, 3, 4]);
+        push(4, 1, vec![15, 5, 6, 7, 8]);
+        push(4, 1, vec![16]);
+        push(4, 1, vec![21]);
+        push(4, 1, vec![146, 1]);
+        let mut cluster = vec![141, 1];
+        cluster.extend_from_slice(&9u32.to_le_bytes());
+        cluster.extend_from_slice(&4u32.to_le_bytes());
+        cluster.extend_from_slice(&64u32.to_le_bytes());
+        cluster.extend_from_slice(&[0x28, 0xb5, 0x2f, 0xfd]);
+        push(4, 1, cluster.clone());
+        let mut kick = vec![250];
+        kick.extend_from_slice(&6u32.to_le_bytes());
+        kick.extend_from_slice(b"Closed");
+        kick.extend_from_slice(&0u32.to_le_bytes());
+        push(4, 1, kick);
+        for kind in [
+            130u8, 135, 136, 137, 139, 140, 144, 145, 154, 162, 163, 164, 165, 166, 181, 191, 203,
+            204, 205, 207,
+        ] {
+            push(4, 1, vec![kind, 0]);
+        }
+        push(6, 1, vec![3; 25]);
+        push(6, 2, vec![3; 25]);
+        push(6, 3, vec![3; 33]);
+        push(0, 0, vec![0, 0]);
+        drop(tx);
+
+        let report = worker(
+            auth,
+            issued.user_id,
+            rx,
+            effect_tx,
+            stop,
+            None,
+            PropertyAcknowledgments::new(),
+            false,
+            Arc::new(Mutex::new(PhysicsOutput::default())),
+        );
+        assert_eq!(report["ok"], true, "{report}");
+        assert_eq!(report["unhandled_game_packets"], json!({}), "{report}");
+        assert_eq!(report["malformed_aux_packets"], 0, "{report}");
+        assert_eq!(report["server_feature_count"], 1);
+        assert_eq!(
+            report["instance_state_replication"]["legacy_pv_enabled"],
+            true
+        );
+        assert_eq!(report["placeid_verified"], true);
+        assert_eq!(report["received_timestamped_packets"], 1);
+        assert_eq!(report["received_physics_packets"], 3);
+        assert_eq!(report["received_physics_roots"], 1);
+        assert_eq!(report["received_touch_packets"], 2);
+        assert_eq!(report["received_touch_transitions"], 2);
+        assert_eq!(report["received_cluster_packets"], 1);
+        assert_eq!(report["received_cluster_bytes"], cluster.len() as u64);
+        assert_eq!(
+            report["server_disconnect_notification"]["reason"],
+            "Closed"
+        );
+        assert_eq!(report["handled_auxiliary_packets"]["app6_time_sync"], 3);
+        assert_eq!(report["handled_auxiliary_packets"]["app0_control"], 1);
+
+        // Verify genuinely unknown App 4 packet IDs still surface in unhandled_game_packets.
+        let mut unknown_check = owned_world();
+        unknown_check.route_packet(4, 1, &[254, 1, 2]).unwrap();
+        assert_eq!(
+            unknown_check.summary()["unhandled_game_packets"],
+            json!({"254": 1})
+        );
     }
 }
 #[cfg(test)]
@@ -3296,5 +5099,260 @@ mod runtime_tests {
             assert_eq!(report["last_applied_sequence"], 4);
             assert_eq!(report["unapplied_queue_records"], 0);
         }
+    }
+
+    #[test]
+    fn locate_character_root_resolves_humanoid_rootpart_primarypart_hrp_child_and_r6_torso() {
+        let base = |char_props: Value, hum_props: Value, root_name: &str| {
+            rove_client_core::world::WorldStore::from_snapshot(&json!({
+                "version": 1,
+                "sequence": 1,
+                "nodes": [
+                    {"id": "1:1", "class_name": "Workspace", "parent": null, "properties": {}},
+                    {"id": "1:2", "class_name": "Model", "parent": "1:1", "properties": char_props},
+                    {"id": "1:3", "class_name": "Humanoid", "parent": "1:2", "properties": hum_props},
+                    {"id": "1:4", "class_name": "Part", "name": root_name, "parent": "1:2", "properties": {
+                        "CFrame": {"position": [10.0, 5.0, -2.0]}
+                    }}
+                ]
+            }))
+            .unwrap()
+        };
+
+        // 1. Humanoid.RootPart wins even when Character.PrimaryPart is unset and name is custom:
+        let s1 = base(json!({}), json!({"RootPart": {"$ref": "1:4"}}), "CustomRoot");
+        assert_eq!(
+            locate_character_root(&s1.view(), "1:2", None, None).as_deref(),
+            Some("1:4")
+        );
+
+        // 2. Character.PrimaryPart resolves when Humanoid.RootPart is unset:
+        let s2 = base(json!({"PrimaryPart": {"$ref": "1:4"}}), json!({}), "Root");
+        assert_eq!(
+            locate_character_root(&s2.view(), "1:2", None, None).as_deref(),
+            Some("1:4")
+        );
+
+        // 3. Streamed R15 child "HumanoidRootPart" resolves when both refs are unset:
+        let s3 = base(json!({}), json!({}), "HumanoidRootPart");
+        assert_eq!(
+            locate_character_root(&s3.view(), "1:2", None, None).as_deref(),
+            Some("1:4")
+        );
+
+        // 4. Classic R6 child "Torso" resolves when PrimaryPart and HRP are absent:
+        let s4 = base(json!({}), json!({}), "Torso");
+        assert_eq!(
+            locate_character_root(&s4.view(), "1:2", None, None).as_deref(),
+            Some("1:4")
+        );
+    }
+
+    #[test]
+    fn pre_ready_prediction_and_owned_part_isr_errors_do_not_brick_physics() {
+        // Uninitialized session (no schema, no globals, no world_view): returns Ok(None) cleanly.
+        let mut unready = ReceivedWorld::new(42).unwrap();
+        unready.physics_enabled = true;
+        assert_eq!(unready.advance_prediction().unwrap(), None);
+        assert_eq!(unready.physics_error, None);
+
+        // Session with globals + player, plus an unencodable OwnedPartCFrame intent
+        // (schema has Part without ISR ReplicationPV): owned part is rejected, character
+        // prediction continues, and physics_error stays None!
+        let mut world = engine_world();
+        world.physics_enabled = true;
+        world.ingest(&fixture_globals()).unwrap();
+        assert_eq!(world.advance_prediction().unwrap(), None);
+        world
+            .ingest(&fixture_create(3, 2, &42f64.to_le_bytes(), 2))
+            .unwrap();
+        assert_eq!(world.advance_prediction().unwrap(), None);
+        assert_eq!(world.physics_error, None);
+    }
+
+    #[cfg(feature = "rust-host")]
+    #[test]
+    fn live_physics_packet_forwards_remote_player_pose_into_luau_vm() {
+        use rove_client_core::schema::{ClassDesc, PropertyDesc, Schema};
+        let classes = [
+            ("Workspace", vec![]),
+            ("Players", vec![]),
+            ("Player", vec![0, 1]),
+            ("Model", vec![2]),
+            ("Part", vec![3, 4]),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(id, (name, properties))| ClassDesc {
+            id,
+            name: name.into(),
+            properties,
+            events: vec![],
+            isr_properties: vec![],
+            unknown_u16: 0,
+        })
+        .collect();
+        let properties = vec![
+            PropertyDesc {
+                id: 0,
+                class: 2,
+                name: "UserId".into(),
+                type_id: 12,
+                enum_id: None,
+                lr_type: None,
+            },
+            PropertyDesc {
+                id: 1,
+                class: 2,
+                name: "Character".into(),
+                type_id: 28,
+                enum_id: None,
+                lr_type: None,
+            },
+            PropertyDesc {
+                id: 2,
+                class: 3,
+                name: "PrimaryPart".into(),
+                type_id: 28,
+                enum_id: None,
+                lr_type: None,
+            },
+            PropertyDesc {
+                id: 3,
+                class: 4,
+                name: "Name".into(),
+                type_id: 2,
+                enum_id: None,
+                lr_type: None,
+            },
+            PropertyDesc {
+                id: 4,
+                class: 4,
+                name: "Anchored".into(),
+                type_id: 9,
+                enum_id: None,
+                lr_type: None,
+            },
+        ];
+        let schema = Schema {
+            version: 3,
+            flags: 0,
+            enums: vec![],
+            classes,
+            properties,
+            events: vec![],
+            strings: vec![],
+            names: vec![],
+            lr_types: vec![],
+            parent_property_id: 5,
+            decoded_bytes: 0,
+        };
+
+        let source = r#"
+            local Players = game:GetService("Players")
+            local targetRoot
+            for _ = 1, 80 do
+                for _, p in ipairs(Players:GetChildren()) do
+                    if p ~= Players.LocalPlayer and p.Character then
+                        local hrp = p.Character:FindFirstChild("HumanoidRootPart")
+                        if hrp and math.abs(hrp.Position.X - 64) < 1 then
+                            targetRoot = hrp
+                            break
+                        end
+                    end
+                end
+                if targetRoot then break end
+                task.wait(0.01)
+            end
+            assert(targetRoot ~= nil, "remote ID_PHYSICS pose never reached Luau VM")
+            return math.round(targetRoot.Position.X), math.round(targetRoot.Position.Z)
+        "#;
+
+        let mut world =
+            ReceivedWorld::with_core(SessionCore::with_schema(schema, 16, 131_072).unwrap(), 42)
+                .unwrap();
+        world.engine = Some(
+            LiveRuntime::new(RuntimeConfig::owned_fixture(source), "remote-pose-e2e".into())
+                .unwrap(),
+        );
+
+        // Globals: 1:1 Workspace, 1:2 Players
+        world.ingest(&fixture_globals()).unwrap();
+
+        // Create LocalPlayer (1:3, UserId=42)
+        let mut p_local = vec![131, 2, 1];
+        p_local.extend(3u32.to_le_bytes());
+        p_local.extend(2u16.to_le_bytes());
+        p_local.push(0);
+        p_local.extend(42f64.to_le_bytes());
+        p_local.push(1);
+        p_local.push(0); // Character = null
+        p_local.extend([255, 255, 1]);
+        p_local.extend(2u32.to_le_bytes());
+        p_local.push(0);
+        world.ingest(&p_local).unwrap();
+
+        // Create Remote Character Model (1:11, PrimaryPart = 1:12) and HRP (1:12) + Remote Player (1:10, UserId=99)
+        let mut hrp = vec![131, 2, 1];
+        hrp.extend(12u32.to_le_bytes());
+        hrp.extend(4u16.to_le_bytes());
+        hrp.push(0); // prop 0 of Part = Name ("HumanoidRootPart")
+        let hrp_name = b"HumanoidRootPart";
+        hrp.push(hrp_name.len() as u8);
+        hrp.extend_from_slice(hrp_name);
+        hrp.push(1); // prop 1 of Part = Anchored (false)
+        hrp.push(0);
+        hrp.extend([255, 255, 1]);
+        hrp.extend(11u32.to_le_bytes()); // parent = 1:11 (created next or create model first)
+        hrp.push(0);
+
+        let mut model = vec![131, 2, 1];
+        model.extend(11u32.to_le_bytes());
+        model.extend(3u16.to_le_bytes());
+        model.push(0); // PrimaryPart = 1:12
+        model.push(1);
+        model.extend(12u32.to_le_bytes());
+        model.extend([255, 255, 1]);
+        model.extend(1u32.to_le_bytes()); // parent = 1:1 Workspace
+        model.push(0);
+
+        let mut p_remote = vec![131, 2, 1];
+        p_remote.extend(10u32.to_le_bytes());
+        p_remote.extend(2u16.to_le_bytes());
+        p_remote.push(0);
+        p_remote.extend(99f64.to_le_bytes());
+        p_remote.push(1); // Character = 1:11
+        p_remote.push(1);
+        p_remote.extend(11u32.to_le_bytes());
+        p_remote.extend([255, 255, 1]);
+        p_remote.extend(2u32.to_le_bytes()); // parent = 1:2 Players
+        p_remote.push(0);
+
+        world.ingest(&model).unwrap();
+        world.ingest(&hrp).unwrap();
+        world.ingest(&p_remote).unwrap();
+        world.ingest(&[131, 16, 13, 0, 0, 0, 0]).unwrap();
+
+        // Route a real timestamp-wrapped ID_PHYSICS (0x1b + 133) frame for 1:12 at (64, 12, -32):
+        let wire = physics_sender::encode_root_frame(
+            (1u64 << 32) | 12,
+            500_000,
+            1,
+            [64.0, 12.0, -32.0],
+            [12.0, 0.0, -4.0],
+            true,
+        )
+        .unwrap();
+        for _ in 0..25 {
+            world.route_packet(4, 6, &wire).unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let summary = world.summary();
+        assert!(summary["received_physics"]["remote_poses_forwarded_to_vm"].as_u64().unwrap() >= 1);
+        let report = world.finish_engine().unwrap();
+        assert_eq!(report["ok"], true, "{report}");
+        assert_eq!(report["source_completed_successfully"], true, "{report}");
+        assert_eq!(report["script_result"]["values"], json!([64.0, -32.0]));
     }
 }

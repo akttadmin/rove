@@ -1,42 +1,71 @@
 //! Received Tags bytes and fresh-complete constructor defaults, matching the
 //! Python received_tags adapter. Shared strings are resolved by replication.
-use serde_json::{json, Map, Value};
-use std::collections::BTreeSet;
+use serde_json::{Map, Value};
+use std::{borrow::Cow, collections::BTreeSet};
 
-fn decode(value: &Value) -> Option<Vec<String>> {
-    let bytes = if let Some(text) = value.as_str() {
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode(value: &Value) -> Option<Vec<Value>> {
+    let bytes: Cow<'_, [u8]> = if let Some(text) = value.as_str() {
         if text.len() > 1024 * 1024 { return None; }
-        text.as_bytes().to_vec()
+        Cow::Borrowed(text.as_bytes())
     } else {
         let hex = value.get("$bytes_hex")?.as_str()?;
         if hex.len() > 2 * 1024 * 1024 || hex.len() % 2 != 0 { return None; }
-        hex.as_bytes().chunks_exact(2).map(|pair| {
-            let a=(pair[0] as char).to_digit(16)?;
-            let b=(pair[1] as char).to_digit(16)?;
-            Some((a*16+b) as u8)
-        }).collect::<Option<Vec<_>>>()?
+        let mut decoded = Vec::with_capacity(hex.len() / 2);
+        for pair in hex.as_bytes().chunks_exact(2) {
+            let a = hex_nibble(pair[0])?;
+            let b = hex_nibble(pair[1])?;
+            decoded.push((a << 4) | b);
+        }
+        Cow::Owned(decoded)
     };
-    let mut tags=BTreeSet::new();
-    for raw in bytes.split(|byte| *byte==0).filter(|raw| !raw.is_empty()) {
-        if raw.len()>65_536 { return None; }
-        tags.insert(std::str::from_utf8(raw).ok()?.to_owned());
-        if tags.len()>256 { return None; }
+    if bytes.is_empty() { return Some(Vec::new()); }
+    let mut tags = BTreeSet::new();
+    for raw in bytes.split(|byte| *byte == 0).filter(|raw| !raw.is_empty()) {
+        if raw.len() > 65_536 { return None; }
+        let tag = std::str::from_utf8(raw).ok()?;
+        if !tags.contains(tag) {
+            if tags.len() >= 256 { return None; }
+            tags.insert(tag.to_owned());
+        }
     }
-    Some(tags.into_iter().collect())
+    Some(tags.into_iter().map(Value::String).collect())
 }
 
 pub(crate) fn snapshot(blob: &Value) -> Map<String, Value> {
+    let mut map = Map::with_capacity(2);
     match decode(blob) {
-        Some(tags) => json!({"collection_tags":tags,"collection_tags_known":true}),
-        None => json!({"collection_tags":[],"collection_tags_known":false}),
-    }.as_object().unwrap().clone()
+        Some(tags) => {
+            map.insert("collection_tags".to_owned(), Value::Array(tags));
+            map.insert("collection_tags_known".to_owned(), Value::Bool(true));
+        }
+        None => {
+            map.insert("collection_tags".to_owned(), Value::Array(Vec::new()));
+            map.insert("collection_tags_known".to_owned(), Value::Bool(false));
+        }
+    }
+    map
 }
 
 pub(crate) fn creation(blob: Option<&Value>, fresh_complete: bool) -> Map<String, Value> {
-    if let Some(blob)=blob { return snapshot(blob); }
+    if let Some(blob) = blob { return snapshot(blob); }
     if fresh_complete {
-        return json!({"collection_tags":[],"collection_tags_known":true,
-            "collection_tags_origin":"constructor_default"}).as_object().unwrap().clone();
+        let mut map = Map::with_capacity(3);
+        map.insert("collection_tags".to_owned(), Value::Array(Vec::new()));
+        map.insert("collection_tags_known".to_owned(), Value::Bool(true));
+        map.insert(
+            "collection_tags_origin".to_owned(),
+            Value::String("constructor_default".to_owned()),
+        );
+        return map;
     }
     Map::new()
 }
@@ -45,6 +74,7 @@ pub(crate) fn creation(blob: Option<&Value>, fresh_complete: bool) -> Map<String
 mod tests {
     use super::*;
     use crate::world::WorldStore;
+    use serde_json::json;
 
     #[test]
     fn tag_payloads_match_python_and_invalid_values_stay_unknown() {
@@ -54,11 +84,20 @@ mod tests {
             json!({"$bytes_hex":"0"}),json!({"$bytes_hex":"zz"}),json!("x".repeat(65_537))] {
             assert_eq!(snapshot(&value)["collection_tags_known"],false);
         }
+        let exact_max=(0..256).chain(0..10).map(|i|i.to_string()).collect::<Vec<_>>().join("\0");
+        assert_eq!(snapshot(&json!(exact_max))["collection_tags"].as_array().unwrap().len(),256);
         let too_many=(0..257).map(|i|i.to_string()).collect::<Vec<_>>().join("\0");
         assert_eq!(snapshot(&json!(too_many))["collection_tags_known"],false);
         assert!(creation(None,false).is_empty());
-        assert_eq!(creation(None,true)["collection_tags_known"],true);
+        assert_eq!(
+            Value::Object(creation(None,true)),
+            json!({"collection_tags":[],"collection_tags_known":true,"collection_tags_origin":"constructor_default"})
+        );
         assert_eq!(creation(Some(&Value::Null),true)["collection_tags_known"],false);
+        assert_eq!(
+            Value::Object(snapshot(&json!({"$bytes_hex":"410042"}))),
+            json!({"collection_tags":["A","B"],"collection_tags_known":true})
+        );
     }
 
     #[test]

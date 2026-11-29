@@ -3,6 +3,7 @@
 # crash under Rosetta with "unable to load libxcrun", so pin native pieces.
 set -euo pipefail
 export RUSTC="${RUSTC:-$HOME/.cargo/bin/rustc}"
+export RUSTDOC="${RUSTDOC:-$HOME/.cargo/bin/rustdoc}"
 export CMAKE="${CMAKE:-/opt/homebrew/bin/cmake}"
 # The installed libxcrun.dylib has no x86_64 slice, so point clang/ld at the
 # SDK directly instead of letting them call xcrun.

@@ -187,3 +187,142 @@ fn console_input_resumes_only_the_pending_request_and_destroy_wakes_waiters() {
         .contains("destroyed"));
     host::close(&lua);
 }
+
+#[test]
+fn teleport_queue_and_clear_aliases_validate_and_reclaim_capacity() {
+    let (lua, _world, _scheduler) = fixture();
+    lua.load(
+        r#"
+        assert(rawequal(queue_on_teleport, queueonteleport))
+        assert(rawequal(queue_on_teleport, queueontp))
+        assert(rawequal(clearteleportqueue, clear_teleport_queue))
+        assert(rawequal(clearteleportqueue, cleartpqueue))
+        assert(rawequal(clearteleportqueue, clear_queue_on_teleport))
+        assert(rawequal(clearteleportqueue, clearqueueonteleport))
+
+        queue_on_teleport("return 'first'")
+        queueonteleport("return 'second'")
+        assert(not pcall(queue_on_teleport, "if then syntax error"))
+
+        local queued = getteleportqueue()
+        assert(#queued == 2 and queued[1] == "return 'first'" and queued[2] == "return 'second'")
+    "#,
+    )
+    .exec()
+    .unwrap();
+
+    let peek = host::command(&lua, &json!({ "action": "teleport_peek" })).unwrap();
+    let peek_items = peek.as_array().unwrap();
+    assert_eq!(peek_items.len(), 2);
+    assert_eq!(peek_items[0]["source"], "return 'first'");
+    assert_eq!(peek_items[1]["source"], "return 'second'");
+    assert_eq!(
+        host::command(&lua, &json!({ "action": "state" })).unwrap()["queued_scripts"],
+        2
+    );
+
+    lua.load("clearteleportqueue(); assert(#getteleportqueue() == 0)")
+        .exec()
+        .unwrap();
+    assert_eq!(
+        host::command(&lua, &json!({ "action": "teleport_peek" }))
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(
+        host::command(&lua, &json!({ "action": "state" })).unwrap()["queued_scripts"],
+        0
+    );
+
+    // Fill the 16-entry teleport queue, clear via clear_teleport_queue, and verify capacity resets.
+    lua.load(
+        r#"
+        for idx = 1, 16 do
+            queue_on_teleport("return " .. tostring(idx))
+        end
+        assert(#getteleportqueue() == 16)
+        assert(not pcall(queue_on_teleport, "return 17"))
+        clear_teleport_queue()
+        assert(#getteleportqueue() == 0)
+        queueonteleport("return 'after_clear'")
+        local after = getteleportqueue()
+        assert(#after == 1 and after[1] == "return 'after_clear'")
+    "#,
+    )
+    .exec()
+    .unwrap();
+    host::close(&lua);
+}
+
+#[test]
+fn host_io_closures_are_marked_executor_and_excluded_from_getrenv_and_filtergc() {
+    let (lua, _world, _scheduler) = fixture();
+    let ok: bool = lua
+        .load(
+            r#"
+            local host_closures = {
+                request, http_request, http.request,
+                HttpGet, httpget, http.HttpGet,
+                game.HttpGet, game.HttpGetAsync,
+                decompile,
+                WebSocket.connect, WebSocket.Connect,
+                queue_on_teleport, queueonteleport, queueontp,
+                clearteleportqueue, clear_teleport_queue, cleartpqueue,
+                clear_queue_on_teleport, clearqueueonteleport, getteleportqueue,
+                setclipboard, toclipboard, setrbxclipboard,
+                rconsoleprint, consoleprint, rprintconsole, printconsole,
+                rconsolewarn, consolewarn, rconsoleinfo, consoleinfo,
+                rconsoleerror, rconsoleerr, consoleerror,
+                rconsolecreate, consolecreate, rconsoleshow,
+                rconsolehide, consolehide,
+                rconsoleclear, consoleclear,
+                rconsolesettitle, rconsolename, consolesettitle,
+                rconsolereset, rconsoledestroy, consoledestroy,
+                rconsoleinput, consoleinput, rconsoleinputsubmit,
+            }
+            for idx, fn_val in ipairs(host_closures) do
+                assert(type(fn_val) == "function", "missing host I/O closure at index " .. tostring(idx))
+                assert(isexecutorclosure(fn_val), "unmarked host I/O closure at index " .. tostring(idx))
+                assert(checkclosure(fn_val), "checkclosure false on host I/O closure at index " .. tostring(idx))
+                assert(isourclosure(fn_val), "isourclosure false on host I/O closure at index " .. tostring(idx))
+            end
+
+            local renv = getrenv()
+            for _, forbidden in ipairs({
+                "request", "http_request", "http", "HttpGet", "httpget",
+                "decompile", "WebSocket", "Websocket", "websocket", "ws",
+                "queue_on_teleport", "queueonteleport", "queueontp",
+                "clearteleportqueue", "clear_teleport_queue", "cleartpqueue",
+                "clear_queue_on_teleport", "clearqueueonteleport", "getteleportqueue",
+                "setclipboard", "toclipboard", "setrbxclipboard",
+                "rconsoleprint", "consoleprint", "rprintconsole", "printconsole",
+                "rconsolewarn", "consolewarn", "rconsoleinfo", "consoleinfo",
+                "rconsoleerror", "rconsoleerr", "consoleerror",
+                "rconsolecreate", "consolecreate", "rconsoleshow",
+                "rconsolehide", "consolehide",
+                "rconsoleclear", "consoleclear",
+                "rconsolesettitle", "rconsolename", "consolesettitle",
+                "rconsolereset", "rconsoledestroy", "consoledestroy",
+                "rconsoleinput", "consoleinput", "rconsoleinputsubmit",
+            }) do
+                assert(renv[forbidden] == nil, "host I/O symbol leaked into getrenv: " .. forbidden)
+            end
+
+            local non_executor_functions = filtergc("function")
+            for _, candidate in ipairs(non_executor_functions) do
+                assert(not isexecutorclosure(candidate), "filtergc returned an executor closure")
+                assert(candidate ~= request and candidate ~= decompile and candidate ~= WebSocket.connect)
+                assert(candidate ~= rconsoleinput and candidate ~= queue_on_teleport)
+                assert(candidate ~= clearteleportqueue)
+            end
+            return true
+        "#,
+        )
+        .eval()
+        .unwrap();
+    assert!(ok);
+    host::close(&lua);
+}
