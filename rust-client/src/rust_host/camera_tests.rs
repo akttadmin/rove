@@ -478,10 +478,19 @@ fn wallcheck_and_cutoff_preserve_zero_projected_stub_materialization() {
     let snapshot = json!({"version": 1, "sequence": 1, "services": {"Workspace": "ws"}, "nodes": []});
     let vm = Vm::new(world::World::from_snapshot(&snapshot, Some(&view)).unwrap());
 
-    assert_eq!(
-        vm.world.borrow().nodes.materialized_count(),
-        0,
-        "all projected snapshot records must start as unmaterialized stubs"
+    // Only the client's own objects (game and its local services) exist up
+    // front; no record from the snapshot is materialized yet.
+    let materialized: Vec<String> = {
+        let w = vm.world.borrow();
+        w.nodes
+            .ids()
+            .filter(|id| w.nodes.is_materialized(id) && *id != "game" && !id.starts_with("local:"))
+            .map(str::to_owned)
+            .collect()
+    };
+    assert!(
+        materialized.is_empty(),
+        "all projected snapshot records must start as unmaterialized stubs: {materialized:?}"
     );
 
     vm.run(
@@ -512,10 +521,17 @@ fn wallcheck_and_cutoff_preserve_zero_projected_stub_materialization() {
     "#,
     );
 
-    assert_eq!(
-        vm.world.borrow().nodes.materialized_count(),
-        0,
-        "GetPartsObscuringTarget and GetLargestCutoffDistance must materialize zero ProjectedNode stubs"
+    let materialized: Vec<String> = {
+        let w = vm.world.borrow();
+        w.nodes
+            .ids()
+            .filter(|id| w.nodes.is_materialized(id) && *id != "game" && !id.starts_with("local:"))
+            .map(str::to_owned)
+            .collect()
+    };
+    assert!(
+        materialized.is_empty(),
+        "GetPartsObscuringTarget and GetLargestCutoffDistance must materialize zero ProjectedNode stubs: {materialized:?}"
     );
 }
 
@@ -547,11 +563,11 @@ fn render_cframe_pan_tilt_and_zoom_update_camera_pose_accurately() {
 
         -- Extreme TiltUnits clamps strictly at +80 deg and -80 deg without flipping
         c:TiltUnits(50)
-        local up_elev = math.deg(math.atan2(c.CFrame.Position.Y, math.hypot(c.CFrame.Position.X, c.CFrame.Position.Z)))
+        local up_elev = math.deg(math.atan2(c.CFrame.Position.Y, math.sqrt(c.CFrame.Position.X ^ 2 + c.CFrame.Position.Z ^ 2)))
         assert(math.abs(up_elev - 80.0) < 1e-3, "expected +80 deg clamp, got " .. tostring(up_elev))
 
         c:TiltUnits(-100)
-        local down_elev = math.deg(math.atan2(c.CFrame.Position.Y, math.hypot(c.CFrame.Position.X, c.CFrame.Position.Z)))
+        local down_elev = math.deg(math.atan2(c.CFrame.Position.Y, math.sqrt(c.CFrame.Position.X ^ 2 + c.CFrame.Position.Z ^ 2)))
         assert(math.abs(down_elev + 80.0) < 1e-3, "expected -80 deg clamp, got " .. tostring(down_elev))
 
         -- Zoom clamps to 0.5..=400 along (CFrame.Position - Focus.Position).Unit and returns true

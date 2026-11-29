@@ -5,7 +5,7 @@
 //! when several scripts ask the same thing. The calling script waits (one
 //! frame at a time, like Roblox's yielding *Async calls) while a request is in
 //! flight.
-use super::{self as world, WorldRef};
+use super::world::{self, WorldRef};
 use mlua::{Function, Lua, MultiValue, Value};
 use serde_json::Value as Json;
 use std::cell::RefCell;
@@ -35,6 +35,15 @@ impl Request {
         match self {
             Request::Get(url) | Request::PostJson(url, _) => url,
         }
+    }
+}
+
+/// Used by tests unless they install canned replies.
+struct Offline;
+
+impl Fetch for Offline {
+    fn fetch(&self, _: &Request) -> Result<Json, String> {
+        Err("offline".into())
     }
 }
 
@@ -97,7 +106,7 @@ fn state(lua: &Lua) -> StateRef {
         .user_agent("Rove")
         .build();
     let state = Rc::new(RefCell::new(State {
-        fetch: Arc::new(Https(agent)),
+        fetch: if cfg!(test) { Arc::new(Offline) } else { Arc::new(Https(agent)) },
         cache: HashMap::new(),
         in_flight: HashMap::new(),
         waiting: HashMap::new(),
@@ -126,7 +135,7 @@ fn err(message: impl Into<String>) -> mlua::Error {
 
 /// Begin: answer from the cache if possible, otherwise start (or join) the
 /// request and hand back a token to poll.
-fn begin(lua: &Lua, start: Start) -> mlua::Result<MultiValue> {
+fn begin(lua: &Lua, start: Start, can_wait: bool) -> mlua::Result<MultiValue> {
     let (request, finish) = match start {
         Start::Ready(values) => {
             let mut out = vec![Value::Boolean(true)];
@@ -140,6 +149,13 @@ fn begin(lua: &Lua, start: Start) -> mlua::Result<MultiValue> {
     if let Some(result) = cached {
         let mut out = vec![Value::Boolean(true)];
         out.extend(finish_result(lua, &finish, result)?);
+        return Ok(MultiValue::from_vec(out));
+    }
+    if !can_wait {
+        // Outside a yieldable thread: answer as if Roblox had nothing on
+        // record (not in the group, rank 0, "Guest"), like Rove did before.
+        let mut out = vec![Value::Boolean(true)];
+        out.extend(finish(lua, &Json::Null)?);
         return Ok(MultiValue::from_vec(out));
     }
     let mut s = state.borrow_mut();
@@ -221,7 +237,7 @@ fn poll(lua: &Lua, token: u64) -> mlua::Result<MultiValue> {
 const DRIVER: &str = r#"
     return function(name, start, poll)
         return function(...)
-            local results = table.pack(start(...))
+            local results = table.pack(start(coroutine.isyieldable() and task ~= nil, ...))
             if results[1] then return table.unpack(results, 2, results.n) end
             local token = results[2]
             while true do
@@ -244,7 +260,7 @@ fn driver(lua: &Lua, ctx: &WorldRef, class: &'static str, name: &'static str, st
         return Ok(function.clone());
     }
     let weak: Weak<RefCell<world::World>> = Rc::downgrade(ctx);
-    let start = lua.create_function(move |lua, mut args: MultiValue| {
+    let start = lua.create_function(move |lua, (can_wait, mut args): (bool, MultiValue)| {
         let ctx = weak.upgrade().ok_or_else(|| err("world was released"))?;
         let receiver = args.pop_front().unwrap_or(Value::Nil);
         let id = world::instance_id(&receiver)
@@ -252,7 +268,7 @@ fn driver(lua: &Lua, ctx: &WorldRef, class: &'static str, name: &'static str, st
             .filter(|id| world::is_a(&ctx, id, class))
             .ok_or_else(|| err(format!("Expected ':' not '.' calling member function {name}")))?;
         let start = starter(lua, &ctx, &id, args)?;
-        begin(lua, start)
+        begin(lua, start, can_wait)
     })?;
     let poll_fn = lua.create_function(|lua, token: f64| poll(lua, token as u64))?;
     let factory: Function = lua.load(DRIVER).eval()?;
@@ -276,40 +292,11 @@ fn integer(args: &MultiValue, index: usize, method: &str, what: &str) -> mlua::R
     }
 }
 
-fn player_user_id(ctx: &WorldRef, args: &MultiValue, index: usize, method: &str) -> mlua::Result<i64> {
-    let value = args.get(index).cloned().unwrap_or(Value::Nil);
-    let id = world::instance_id(&value)
-        .filter(|id| world::is_a(ctx, id, "Player"))
-        .ok_or_else(|| err(format!("{method}: expected a Player")))?;
-    user_id_of(ctx, &id)
-}
 
 fn user_id_of(ctx: &WorldRef, player: &str) -> mlua::Result<i64> {
     Ok(world::get_property(ctx, player, "UserId").ok().and_then(|v| v.as_i64()).unwrap_or(0))
 }
 
-fn json_to_lua(lua: &Lua, json: &Json) -> mlua::Result<Value> {
-    Ok(match json {
-        Json::Null => Value::Nil,
-        Json::Bool(b) => Value::Boolean(*b),
-        Json::Number(n) => n.as_i64().map(Value::Integer).unwrap_or_else(|| Value::Number(n.as_f64().unwrap_or(0.0))),
-        Json::String(s) => Value::String(lua.create_string(s)?),
-        Json::Array(items) => {
-            let table = lua.create_table()?;
-            for item in items {
-                table.push(json_to_lua(lua, item)?)?;
-            }
-            Value::Table(table)
-        }
-        Json::Object(map) => {
-            let table = lua.create_table()?;
-            for (key, value) in map {
-                table.set(key.as_str(), json_to_lua(lua, value)?)?;
-            }
-            Value::Table(table)
-        }
-    })
-}
 
 fn values(items: Vec<Value>) -> MultiValue {
     MultiValue::from_vec(items)
@@ -379,75 +366,11 @@ fn role_in_group(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua:
     group_starter(lua, ctx, id, args, "GetRoleInGroup", |lua, m| Ok(Value::String(lua.create_string(&m.2)?)))
 }
 
-/// GroupService:GetGroupsAsync(userId): the user's groups, Roblox-shaped.
-fn groups_async(_: &Lua, _: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<Start> {
-    let user = integer(&args, 0, "GetGroupsAsync", "userId")?;
-    Ok(Start::Fetch(
-        group_roles_request(user),
-        Rc::new(|lua, json| {
-            let list = lua.create_table()?;
-            for item in json.get("data").and_then(Json::as_array).into_iter().flatten() {
-                let group = lua.create_table()?;
-                group.set("Id", item.pointer("/group/id").and_then(Json::as_i64).unwrap_or(0))?;
-                group.set("Name", item.pointer("/group/name").and_then(Json::as_str).unwrap_or(""))?;
-                group.set("Description", item.pointer("/group/description").and_then(Json::as_str).unwrap_or(""))?;
-                group.set("EmblemUrl", "")?;
-                group.set("Rank", item.pointer("/role/rank").and_then(Json::as_i64).unwrap_or(0))?;
-                group.set("Role", item.pointer("/role/name").and_then(Json::as_str).unwrap_or(""))?;
-                group.set("IsPrimary", item.get("isPrimaryGroup").and_then(Json::as_bool).unwrap_or(false))?;
-                group.set("IsInClan", false)?;
-                list.push(group)?;
-            }
-            Ok(values(vec![Value::Table(list)]))
-        }),
-    ))
-}
 
-// ---------- ownership and products ----------
 
-fn owns_request(user: i64, kind: &str, item: i64) -> Request {
-    Request::Get(format!("https://inventory.roblox.com/v1/users/{user}/items/{kind}/{item}"))
-}
 
-fn owns(json: &Json) -> bool {
-    json.get("data").and_then(Json::as_array).is_some_and(|items| !items.is_empty())
-}
 
-fn user_owns_game_pass(_: &Lua, _: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<Start> {
-    let user = integer(&args, 0, "UserOwnsGamePassAsync", "userId")?;
-    let pass = integer(&args, 1, "UserOwnsGamePassAsync", "gamePassId")?;
-    if user <= 0 {
-        return Ok(Start::Ready(values(vec![Value::Boolean(false)])));
-    }
-    Ok(Start::Fetch(owns_request(user, "GamePass", pass), Rc::new(|_, json| Ok(values(vec![Value::Boolean(owns(json))])))))
-}
 
-fn player_owns_asset(_: &Lua, ctx: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<Start> {
-    let user = player_user_id(ctx, &args, 0, "PlayerOwnsAsset")?;
-    let asset = integer(&args, 1, "PlayerOwnsAsset", "assetId")?;
-    if user <= 0 {
-        return Ok(Start::Ready(values(vec![Value::Boolean(false)])));
-    }
-    Ok(Start::Fetch(owns_request(user, "Asset", asset), Rc::new(|_, json| Ok(values(vec![Value::Boolean(owns(json))])))))
-}
-
-/// MarketplaceService:GetProductInfo(id, infoType): Roblox's product
-/// endpoints already answer with the PascalCase table scripts expect.
-fn product_info(lua: &Lua, _: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<Start> {
-    let id = integer(&args, 0, "GetProductInfo", "assetId")?;
-    let kind: String = match args.get(1) {
-        None | Some(Value::Nil) => "Asset".into(),
-        Some(value) => lua
-            .load("local t = ... return typeof(t) == 'EnumItem' and t.Name or tostring(t)")
-            .call(value.clone())?,
-    };
-    let request = match kind.as_str() {
-        "Asset" => Request::Get(format!("https://economy.roblox.com/v2/assets/{id}/details")),
-        "GamePass" => Request::Get(format!("https://apis.roblox.com/game-passes/v1/game-passes/{id}/product-info")),
-        other => return Err(err(format!("GetProductInfo: InfoType {other} is not supported by Rove yet"))),
-    };
-    Ok(Start::Fetch(request, Rc::new(|lua, json| Ok(values(vec![json_to_lua(lua, json)?])))))
-}
 
 // ---------- users ----------
 
@@ -483,34 +406,7 @@ fn user_id_from_name(_: &Lua, _: &WorldRef, _: &str, args: MultiValue) -> mlua::
     ))
 }
 
-// ---------- badges ----------
 
-fn user_has_badge(_: &Lua, _: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<Start> {
-    let user = integer(&args, 0, "UserHasBadgeAsync", "userId")?;
-    let badge = integer(&args, 1, "UserHasBadgeAsync", "badgeId")?;
-    if user <= 0 {
-        return Ok(Start::Ready(values(vec![Value::Boolean(false)])));
-    }
-    Ok(Start::Fetch(
-        Request::Get(format!("https://badges.roblox.com/v1/users/{user}/badges/awarded-dates?badgeIds={badge}")),
-        Rc::new(|_, json| Ok(values(vec![Value::Boolean(owns(json))]))),
-    ))
-}
-
-fn badge_info(_: &Lua, _: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<Start> {
-    let badge = integer(&args, 0, "GetBadgeInfoAsync", "badgeId")?;
-    Ok(Start::Fetch(
-        Request::Get(format!("https://badges.roblox.com/v1/badges/{badge}")),
-        Rc::new(|lua, json| {
-            let info = lua.create_table()?;
-            info.set("Name", json.get("displayName").or(json.get("name")).and_then(Json::as_str).unwrap_or(""))?;
-            info.set("Description", json.get("displayDescription").or(json.get("description")).and_then(Json::as_str).unwrap_or(""))?;
-            info.set("IconImageId", json.get("displayIconImageId").or(json.get("iconImageId")).and_then(Json::as_i64).unwrap_or(0))?;
-            info.set("IsEnabled", json.get("enabled").and_then(Json::as_bool).unwrap_or(false))?;
-            Ok(values(vec![Value::Table(info)]))
-        }),
-    ))
-}
 
 // ---------- wiring ----------
 
@@ -518,16 +414,8 @@ const METHODS: &[(&str, &str, Starter)] = &[
     ("Player", "IsInGroup", is_in_group),
     ("Player", "GetRankInGroup", rank_in_group),
     ("Player", "GetRoleInGroup", role_in_group),
-    ("GroupService", "GetGroupsAsync", groups_async),
-    ("MarketplaceService", "UserOwnsGamePassAsync", user_owns_game_pass),
-    ("MarketplaceService", "PlayerOwnsAsset", player_owns_asset),
-    ("MarketplaceService", "PlayerOwnsAssetAsync", player_owns_asset),
-    ("MarketplaceService", "GetProductInfo", product_info),
-    ("MarketplaceService", "GetProductInfoAsync", product_info),
     ("Players", "GetNameFromUserIdAsync", name_from_user_id),
     ("Players", "GetUserIdFromNameAsync", user_id_from_name),
-    ("BadgeService", "UserHasBadgeAsync", user_has_badge),
-    ("BadgeService", "GetBadgeInfoAsync", badge_info),
 ];
 
 macro_rules! getter {
@@ -546,14 +434,6 @@ getter!(get_1, 1);
 getter!(get_2, 2);
 getter!(get_3, 3);
 getter!(get_4, 4);
-getter!(get_5, 5);
-getter!(get_6, 6);
-getter!(get_7, 7);
-getter!(get_8, 8);
-getter!(get_9, 9);
-getter!(get_10, 10);
-getter!(get_11, 11);
-getter!(get_12, 12);
 
 /// True for methods answered here; plain method registrations for these are
 /// skipped so the yielding version is the one scripts get.
@@ -562,7 +442,7 @@ pub(super) fn handles(class: &str, name: &str) -> bool {
 }
 
 pub(super) fn install(ctx: &WorldRef) {
-    let getters: [world::Getter; 13] = [get_0, get_1, get_2, get_3, get_4, get_5, get_6, get_7, get_8, get_9, get_10, get_11, get_12];
+    let getters: [world::Getter; 5] = [get_0, get_1, get_2, get_3, get_4];
     for ((_, name, _), getter) in METHODS.iter().zip(getters) {
         world::register_getter(ctx, name, getter);
     }

@@ -1254,6 +1254,21 @@ fn sync_tool_equip_parent(lua: &Lua, ctx: &WorldRef, id: &str) -> mlua::Result<(
     if old_char == new_char {
         return Ok(());
     }
+    // Tool.Equipped / Unequipped follow the tool into and out of a
+    // character; Equipped carries the local player's Mouse, nil for an NPC.
+    if old_char.is_some() {
+        super::signals::fire(lua, ctx, id, "Unequipped", MultiValue::new())?;
+    }
+    if let Some(new_c) = &new_char {
+        let mouse = if is_local_player_character(ctx, new_c) {
+            lua.load("local p = game:GetService('Players').LocalPlayer return p and p:GetMouse()")
+                .eval::<Value>()
+                .unwrap_or(Value::Nil)
+        } else {
+            Value::Nil
+        };
+        super::signals::fire(lua, ctx, id, "Equipped", MultiValue::from_vec(vec![mouse]))?;
+    }
     if let Some(old_c) = old_char {
         if is_local_player_character(ctx, &old_c) {
             if let Some(cas_id) = find_context_action_service(ctx) {

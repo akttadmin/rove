@@ -212,6 +212,9 @@ pub(crate) struct Edge {
     pub b: Option<String>,
     pub rigid: bool,
     pub active: bool,
+    /// Connected in the world (both ends and the joint itself), even when a
+    /// rigid loop makes it redundant and so not Active.
+    pub connected: bool,
     pub error: Option<String>,
 }
 #[derive(Default)]
@@ -377,6 +380,7 @@ impl Graph {
                 a: None,
                 b: None,
                 active: false,
+                connected: false,
                 error: None,
             };
             let mut inactive = false;
@@ -457,6 +461,7 @@ impl Graph {
             if !inactive && edge.error.is_none() && edge.a.is_some() && (edge.b.is_some() || single)
             {
                 edge.active = true;
+                edge.connected = true;
                 if edge.rigid {
                     let a = edge.a.as_deref().unwrap();
                     let b = edge.b.as_deref().unwrap();
@@ -538,7 +543,12 @@ impl Graph {
         let mut result = Vec::new();
         for index in self.incident.get(id).into_iter().flatten() {
             let edge = &self.edges[*index];
-            if self.active(&edge.id)? {
+            if let Some(error) = &edge.error {
+                return Err(err(format!("joint state unavailable: {error}")));
+            }
+            // GetJoints lists every joint attached to the part, redundant
+            // welds in a rigid loop included.
+            if edge.connected {
                 result.push(edge.id.clone());
             }
         }

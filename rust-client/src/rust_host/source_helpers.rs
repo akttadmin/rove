@@ -2266,6 +2266,14 @@ mod rbx_xml {
 
         for idx in ordered_indices {
             let (prop_name, prop_val) = &item.properties[idx];
+            // A file with both a legacy alias ("size") and the real name
+            // ("Size") keeps the real one.
+            let canon = canonicalize_loaded_prop(&actual_class, prop_name);
+            if canon != prop_name.as_str()
+                && item.properties.iter().any(|(other, _)| other.as_str() == canon)
+            {
+                continue;
+            }
             if let XmlPropValue::Ref(target_opt) = prop_val {
                 if let Some(target_ref) = target_opt {
                     let canon = canonicalize_loaded_prop(&actual_class, prop_name);

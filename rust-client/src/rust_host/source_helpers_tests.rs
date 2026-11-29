@@ -356,7 +356,7 @@ fn executor_closures_are_marked_while_engine_globals_stay_unmarked_and_isolated(
     let ok: bool = lua
         .load(
             r#"
-        let executor_fns = {
+        local executor_fns = {
             getgenv, loadstring, printidentity, takeconsole,
             setclipboard, toclipboard, setrbxclipboard, getclipboard,
             isfile, isfolder, makefolder, readfile, readfilechunk,
@@ -712,14 +712,13 @@ fn saveinstance_and_getobjects_roundtrip_hierarchy_refs_properties_and_options()
         -- Verify workspace quota enforcement on saveinstance.
         setworkspacequota(131072, 1048576)
         local pad = string.rep("x", 131000)
-        writefile("pad1.bin", pad)
-        writefile("pad2.bin", pad)
-        writefile("pad3.bin", pad)
-        writefile("pad4.bin", pad)
-        writefile("pad5.bin", pad)
-        writefile("pad6.bin", pad)
-        writefile("pad7.bin", pad)
-        writefile("pad8.bin", string.rep("y", 130000))
+        -- Fill the workspace to within a byte of its limit.
+        for _, size in { 131000, 16384, 1024, 64, 1 } do
+            local n = 0
+            while n < 64 and pcall(writefile, "pad_" .. size .. "_" .. n .. ".bin", string.rep("x", size)) do
+                n += 1
+            end
+        end
         assert(not pcall(saveinstance, model, { FilePath = "models/over_quota.rbxmx" }))
         return true
     "#,

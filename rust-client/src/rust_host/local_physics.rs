@@ -1019,10 +1019,106 @@ impl Aabb3 {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct SurfaceProps {
+    density: f64,
+    friction: f64,
+    elasticity: f64,
+    friction_weight: f64,
+    elasticity_weight: f64,
+    customized: bool,
+}
+
+impl Default for SurfaceProps {
+    fn default() -> Self {
+        Self {
+            density: 0.7,
+            friction: 0.3,
+            elasticity: 0.0,
+            friction_weight: 1.0,
+            elasticity_weight: 1.0,
+            customized: false,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct StaticCollider {
+    id: Option<String>,
     character_ancestor: Option<String>,
     bounds: Aabb3,
+    surface: SurfaceProps,
+    can_touch: bool,
+}
+
+#[derive(Clone)]
+enum ConstraintEndpoint {
+    Static {
+        world_pos: [f64; 3],
+        world_rot: [f64; 9],
+    },
+    Assembly {
+        asm_idx: usize,
+        local_pos: [f64; 3],
+        local_rot: [f64; 9],
+    },
+}
+
+#[derive(Clone)]
+enum ConstraintKind {
+    Spring {
+        stiffness: f64,
+        damping: f64,
+        free_length: f64,
+        max_force: f64,
+        limits_enabled: bool,
+        min_length: f64,
+        max_length: f64,
+    },
+    Rope {
+        length: f64,
+        restitution: f64,
+    },
+    Rod {
+        length: f64,
+    },
+    Hinge {
+        actuator_type: i64,
+        angular_velocity: f64,
+        angular_speed: f64,
+        motor_max_torque: f64,
+        motor_max_accel: f64,
+        servo_max_torque: f64,
+        target_angle_rad: f64,
+        limits_enabled: bool,
+        lower_angle_rad: f64,
+        upper_angle_rad: f64,
+        restitution: f64,
+    },
+    Prismatic {
+        actuator_type: i64,
+        velocity: f64,
+        speed: f64,
+        motor_max_force: f64,
+        motor_max_accel: f64,
+        servo_max_force: f64,
+        target_position: f64,
+        limits_enabled: bool,
+        lower_limit: f64,
+        upper_limit: f64,
+        restitution: f64,
+    },
+}
+
+#[derive(Clone)]
+struct MechanicalConstraintSpec {
+    id: String,
+    class: String,
+    att0_id: String,
+    att1_id: String,
+    ep0: ConstraintEndpoint,
+    ep1: ConstraintEndpoint,
+    kind: ConstraintKind,
 }
 
 #[derive(Clone)]
@@ -1125,7 +1221,9 @@ struct SimulatedAssembly {
     half_size: [f64; 3],
     foot_clearance: f64,
     mass: f64,
+    surface: SurfaceProps,
     can_collide: bool,
+    can_touch: bool,
     grounded: bool,
     was_grounded: bool,
     humanoid_flying: bool,
@@ -1192,17 +1290,55 @@ fn run_simulation(
         }
     }
 
-    // Index active movers by target BasePart.
+    // Index active movers, mechanical constraints, and NoCollisionConstraints.
     let mut movers_by_part: HashMap<String, Vec<MoverSpec>> = HashMap::new();
+    let mut constraint_node_ids = Vec::<(String, String)>::new();
+    let mut no_collide: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut mech_woken_parts = HashSet::<String>::new();
+
     for id in &root_descendants {
         let Some(cls) = ctx.borrow().nodes.class_name(id).map(str::to_owned) else {
             continue;
         };
-        if !MOVER_CLASSES.contains(&cls.as_str()) {
-            continue;
-        }
-        if let Some((target_part, spec)) = build_mover_spec(ctx, id, &cls, &root_set) {
-            movers_by_part.entry(target_part).or_default().push(spec);
+        if MOVER_CLASSES.contains(&cls.as_str()) {
+            let (server_owned, local_rev) = {
+                let w = ctx.borrow();
+                (
+                    w.nodes.server_owned(id) == Some(true),
+                    w.nodes.local_revision(id).unwrap_or(0),
+                )
+            };
+            if !(server_owned && local_rev == 0) {
+                if let Some((target_part, spec)) = build_mover_spec(ctx, id, &cls, &root_set) {
+                    movers_by_part.entry(target_part).or_default().push(spec);
+                }
+            }
+        } else if cls == "NoCollisionConstraint" {
+            if read_bool(ctx, id, "Enabled") != Some(false) {
+                if let (Some(p0), Some(p1)) = (read_ref(ctx, id, "Part0"), read_ref(ctx, id, "Part1"))
+                {
+                    if p0 != p1 {
+                        no_collide.entry(p0.clone()).or_default().insert(p1.clone());
+                        no_collide.entry(p1).or_default().insert(p0);
+                    }
+                }
+            }
+        } else if MECHANICAL_CONSTRAINT_CLASSES.contains(&cls.as_str()) {
+            let (server_owned, local_rev) = {
+                let w = ctx.borrow();
+                (
+                    w.nodes.server_owned(id) == Some(true),
+                    w.nodes.local_revision(id).unwrap_or(0),
+                )
+            };
+            if !(server_owned && local_rev == 0) && read_bool(ctx, id, "Enabled") != Some(false) {
+                if let Some(parts) = active_mechanical_constraint_parts(ctx, id, world_root_id) {
+                    for p in parts.into_iter().flatten() {
+                        mech_woken_parts.insert(p);
+                    }
+                }
+                constraint_node_ids.push((id.clone(), cls));
+            }
         }
     }
 
@@ -1219,8 +1355,11 @@ fn run_simulation(
             if colliders.len() < MAX_COLLIDERS && read_bool(ctx, id, "CanCollide") != Some(false) {
                 if let Some(bounds) = read_terrain_bounds(ctx, id) {
                     colliders.push(StaticCollider {
+                        id: None,
                         character_ancestor: None,
                         bounds,
+                        surface: SurfaceProps::default(),
+                        can_touch: false,
                     });
                 }
             }
@@ -1241,13 +1380,17 @@ fn run_simulation(
             };
             let half = [size[0] * 0.5, size[1] * 0.5, size[2] * 0.5];
             let bounds = Aabb3::from_center_extents(pos, world_extents(&rot, half));
+            let can_touch = read_bool(ctx, id, "CanTouch") != Some(false);
             if colliders.len() < MAX_COLLIDERS && read_bool(ctx, id, "CanCollide") == Some(true) {
                 colliders.push(StaticCollider {
+                    id: Some(id.clone()),
                     character_ancestor: model_ancestor(ctx, id, world_root_id),
                     bounds,
+                    surface: read_surface_props(ctx, id),
+                    can_touch,
                 });
             }
-            if read_bool(ctx, id, "CanTouch") != Some(false) {
+            if can_touch {
                 touch_candidates.push(TouchCandidate {
                     id: id.clone(),
                     assembly_idx: None,
@@ -1266,6 +1409,7 @@ fn run_simulation(
             let wants_step = full_gravity
                 || state_rc.borrow().active_roots.contains(id)
                 || movers_by_part.contains_key(id)
+                || mech_woken_parts.contains(id)
                 || humanoid_by_root.contains_key(id)
                 || part_has_active_local_velocity(ctx, id);
             if wants_step {
@@ -1478,6 +1622,9 @@ fn run_simulation(
             );
         }
 
+        let root_surface = read_surface_props(ctx, &root_part);
+        let root_can_touch = members.iter().any(|m| m.can_touch);
+
         assemblies.push(SimulatedAssembly {
             root_id: root_part,
             character_id,
@@ -1489,7 +1636,9 @@ fn run_simulation(
             half_size: root_half,
             foot_clearance,
             mass,
+            surface: root_surface,
             can_collide: any_can_collide,
+            can_touch: root_can_touch,
             grounded: was_grounded,
             was_grounded,
             humanoid_flying,
@@ -1504,15 +1653,52 @@ fn run_simulation(
         return Ok(());
     }
 
-    // Sub-step kinematics, forces, constraints, and collisions.
-    let substeps = ((dt / MAX_SUBSTEP_DT).ceil() as usize).clamp(1, max_substeps);
-    let h = dt / (substeps as f64);
-
-    for _ in 0..substeps {
-        for asm in &mut assemblies {
-            step_assembly_substep(ctx, asm, &colliders, gravity, h);
+    // Build mechanical constraint specs bound to simulated assemblies / static endpoints.
+    let mut member_lookup: HashMap<String, (usize, [f64; 3], [f64; 9])> = HashMap::new();
+    for (asm_idx, asm) in assemblies.iter().enumerate() {
+        for m in &asm.members {
+            member_lookup.insert(m.id.clone(), (asm_idx, m.rel_pos, m.rel_rot));
         }
     }
+    let mut mech_constraints = Vec::<MechanicalConstraintSpec>::new();
+    for (cid, cls) in &constraint_node_ids {
+        if let Some(spec) =
+            build_mechanical_constraint_spec(ctx, cid, cls, &root_set, &member_lookup)
+        {
+            mech_constraints.push(spec);
+        }
+    }
+
+    // Sub-step kinematics, forces, constraints, and static + dynamic collisions.
+    let substeps = ((dt / MAX_SUBSTEP_DT).ceil() as usize).clamp(1, max_substeps);
+    let h = dt / (substeps as f64);
+    let mut substep_contacts = BTreeSet::<(String, String)>::new();
+
+    for _ in 0..substeps {
+        for mc in &mech_constraints {
+            apply_constraint_actuators(mc, &mut assemblies, h);
+        }
+        for asm in &mut assemblies {
+            step_assembly_substep(
+                ctx,
+                asm,
+                &colliders,
+                &no_collide,
+                gravity,
+                h,
+                &mut substep_contacts,
+            );
+        }
+        if assemblies.len() > 1 {
+            solve_dynamic_collisions(&mut assemblies, &no_collide, &mut substep_contacts);
+        }
+        for mc in &mech_constraints {
+            project_mechanical_constraint(mc, &mut assemblies);
+        }
+    }
+
+    let destroy_height = read_fallen_parts_destroy_height(ctx, world_root_id);
+    let mut fallen_to_destroy = Vec::<String>::new();
 
     // Commit updated poses and velocities to the world (and sync live Actor VMs if any).
     let mut actor_sync_rows = Vec::<(String, [(&'static str, Json); 4], Json, Json)>::new();
@@ -1523,6 +1709,12 @@ fn run_simulation(
         let ang_json = json!({"$vector3": asm.ang_vel});
         for member in &asm.members {
             let (m_pos, m_rot) = compose_frame(asm.pos, asm.rot, member.rel_pos, member.rel_rot);
+            if destroy_height.is_some_and(|dh| m_pos[1] <= dh)
+                && ctx.borrow().nodes.server_owned(&member.id) != Some(true)
+            {
+                fallen_to_destroy.push(member.id.clone());
+                continue;
+            }
             let fields = encode_part_pose(m_pos, m_rot);
             for (k, v) in &fields {
                 world::set_engine_property(ctx, &member.id, k, v.clone(), None)?;
@@ -1562,6 +1754,24 @@ fn run_simulation(
         }
     }
 
+    for mc in &mech_constraints {
+        update_constraint_telemetry(ctx, mc, &assemblies);
+    }
+
+    for fallen_id in &fallen_to_destroy {
+        if ctx.borrow().nodes.is_live(fallen_id) {
+            world::destroy_instance(lua, ctx, fallen_id)?;
+        }
+        let mut st = state_rc.borrow_mut();
+        st.active_roots.remove(fallen_id);
+        st.active_touches
+            .retain(|(a, b)| a != fallen_id && b != fallen_id);
+    }
+    if !fallen_to_destroy.is_empty() {
+        substep_contacts
+            .retain(|(a, b)| !fallen_to_destroy.contains(a) && !fallen_to_destroy.contains(b));
+    }
+
     world::refresh_derived_properties(lua)?;
     if has_actors && !actor_sync_rows.is_empty() {
         actors::for_each_actor(lua, |_, actor_lua, actor_world, _| {
@@ -1591,8 +1801,32 @@ fn run_simulation(
         })?;
     }
 
+    let mut constraint_awake_asm = HashSet::<usize>::new();
+    for mc in &mech_constraints {
+        if ctx.borrow().nodes.is_live(&mc.id)
+            && mechanical_constraint_wants_wake(ctx, &mc.id, &mc.class, &mc.att0_id, &mc.att1_id)
+        {
+            if let ConstraintEndpoint::Assembly { asm_idx, .. } = mc.ep0 {
+                constraint_awake_asm.insert(asm_idx);
+            }
+            if let ConstraintEndpoint::Assembly { asm_idx, .. } = mc.ep1 {
+                constraint_awake_asm.insert(asm_idx);
+            }
+        }
+    }
+
     // Update Humanoid states, MoveTo arrival post-step, Running speed, and active sleep sets.
-    for asm in &assemblies {
+    for (asm_idx, asm) in assemblies.iter().enumerate() {
+        if !ctx.borrow().nodes.is_live(&asm.root_id) {
+            let mut st = state_rc.borrow_mut();
+            for m in &asm.members {
+                st.active_roots.remove(&m.id);
+            }
+            if let Some(ref hid) = asm.humanoid_id {
+                st.active_humanoids.remove(hid);
+            }
+            continue;
+        }
         let speed_sq = asm.lin_vel[0] * asm.lin_vel[0]
             + asm.lin_vel[1] * asm.lin_vel[1]
             + asm.lin_vel[2] * asm.lin_vel[2];
@@ -1600,6 +1834,7 @@ fn run_simulation(
             + asm.ang_vel[1] * asm.ang_vel[1]
             + asm.ang_vel[2] * asm.ang_vel[2];
         let awake = !asm.movers.is_empty()
+            || constraint_awake_asm.contains(&asm_idx)
             || !asm.grounded
             || speed_sq > 1.0e-4
             || ang_sq > 1.0e-4;
@@ -1608,26 +1843,37 @@ fn run_simulation(
             finalize_humanoid_step(lua, ctx, state_rc, asm, hid)?;
         } else {
             let mut st = state_rc.borrow_mut();
+            for m in &asm.members {
+                st.active_roots.remove(&m.id);
+            }
             if awake {
                 st.active_roots.insert(asm.root_id.clone());
-            } else {
-                st.active_roots.remove(&asm.root_id);
             }
         }
     }
 
     // Evaluate `.Touched` and `.TouchEnded` signals for active assemblies & tracked overlaps.
-    process_touch_events(lua, ctx, state_rc, &touch_candidates, &root_set)?;
+    process_touch_events(
+        lua,
+        ctx,
+        state_rc,
+        &touch_candidates,
+        &substep_contacts,
+        &root_set,
+    )?;
 
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn step_assembly_substep(
     ctx: &world::WorldRef,
     asm: &mut SimulatedAssembly,
     colliders: &[StaticCollider],
+    no_collide: &HashMap<String, HashSet<String>>,
     gravity: f64,
     h: f64,
+    substep_contacts: &mut BTreeSet<(String, String)>,
 ) {
     let mut suppress_gravity_y = asm.humanoid_flying;
     let mut has_horiz_mover = false;
@@ -1985,7 +2231,7 @@ fn step_assembly_substep(
         }
     }
 
-    // 5. Integrate Linear Position with Swept/Resolved Static AABB Collisions (Restitution 0 + Sliding).
+    // 5. Integrate Linear Position with Swept/Resolved Static AABB Collisions (Restitution + Friction).
     let ext = world_extents(&asm.rot, asm.half_size);
     let down_ext = ext[1] + asm.foot_clearance;
     let up_ext = ext[1];
@@ -2003,12 +2249,17 @@ fn step_assembly_substep(
 
     // 5a. Vertical (Y) sweep & floor/ceiling resolution.
     let old_y = asm.pos[1];
-    let mut next_y = old_y + asm.lin_vel[1] * h;
-    let mut landed_this_step = false;
+    let pre_vy = asm.lin_vel[1];
+    let mut next_y = old_y + pre_vy * h;
+    let mut hit_floor_surface: Option<SurfaceProps> = None;
+    let mut hit_ceil_surface: Option<SurfaceProps> = None;
     let xz_inset = 1.0e-4;
 
     for col in colliders {
         if exclude_char.is_some() && col.character_ancestor.as_deref() == exclude_char {
+            continue;
+        }
+        if assembly_ignores_part(asm, col.id.as_deref(), no_collide) {
             continue;
         }
         let b = &col.bounds;
@@ -2021,32 +2272,73 @@ fn step_assembly_substep(
         }
         let old_foot = old_y - down_ext;
         let next_foot = next_y - down_ext;
-        if asm.lin_vel[1] <= 0.0 && old_foot >= b.max[1] - 0.35 && next_foot <= b.max[1] + 1.0e-4 {
+        if pre_vy <= 0.0 && old_foot >= b.max[1] - 0.35 && next_foot <= b.max[1] + 1.0e-4 {
             let candidate_y = b.max[1] + down_ext;
             if candidate_y >= next_y - 1.0e-6 {
                 next_y = next_y.max(candidate_y);
-                asm.lin_vel[1] = 0.0;
-                landed_this_step = true;
+                hit_floor_surface = Some(col.surface);
+                if asm.can_touch && col.can_touch {
+                    if let Some(ref cid) = col.id {
+                        insert_ordered_pair(substep_contacts, &asm.root_id, cid);
+                    }
+                }
             }
-        } else if asm.lin_vel[1] > 0.0 {
+        } else if pre_vy > 0.0 {
             let old_top = old_y + up_ext;
             let next_top = next_y + up_ext;
             if old_top <= b.min[1] + 0.25 && next_top >= b.min[1] - 1.0e-4 {
                 next_y = next_y.min(b.min[1] - up_ext);
-                asm.lin_vel[1] = 0.0;
+                hit_ceil_surface = Some(col.surface);
+                if asm.can_touch && col.can_touch {
+                    if let Some(ref cid) = col.id {
+                        insert_ordered_pair(substep_contacts, &asm.root_id, cid);
+                    }
+                }
             }
         }
     }
     asm.pos[1] = next_y;
+
+    let mut landed_this_step = false;
+    if let Some(floor_surf) = hit_floor_surface {
+        let (f_fric, f_elast) = combine_surface_props(asm.surface, floor_surf);
+        if asm.humanoid_id.is_none() && f_elast > 0.0 && (-pre_vy) > BOUNCE_VELOCITY_THRESHOLD {
+            asm.lin_vel[1] = -pre_vy * f_elast;
+            if f_fric > 0.0 && !has_horiz_mover {
+                let horiz = asm.lin_vel[0].hypot(asm.lin_vel[2]);
+                if horiz > 1.0e-6 {
+                    let drop_v = f_fric * (1.0 + f_elast) * (-pre_vy);
+                    let keep = ((horiz - drop_v) / horiz).max(0.0);
+                    asm.lin_vel[0] *= keep;
+                    asm.lin_vel[2] *= keep;
+                }
+            }
+        } else {
+            asm.lin_vel[1] = 0.0;
+            landed_this_step = true;
+        }
+    } else if let Some(ceil_surf) = hit_ceil_surface {
+        let (_, c_elast) = combine_surface_props(asm.surface, ceil_surf);
+        if asm.humanoid_id.is_none() && c_elast > 0.0 && pre_vy > BOUNCE_VELOCITY_THRESHOLD {
+            asm.lin_vel[1] = -pre_vy * c_elast;
+        } else {
+            asm.lin_vel[1] = 0.0;
+        }
+    }
     asm.grounded = landed_this_step;
 
-    // 5b. Horizontal (X) sweep & wall sliding.
-    let dx = asm.lin_vel[0] * h;
+    // 5b. Horizontal (X) sweep & wall sliding / bounce.
+    let pre_vx = asm.lin_vel[0];
+    let dx = pre_vx * h;
     if dx.abs() > 0.0 {
         let old_x = asm.pos[0];
         let mut next_x = old_x + dx;
+        let mut hit_x_surface: Option<SurfaceProps> = None;
         for col in colliders {
             if exclude_char.is_some() && col.character_ancestor.as_deref() == exclude_char {
+                continue;
+            }
+            if assembly_ignores_part(asm, col.id.as_deref(), no_collide) {
                 continue;
             }
             let b = &col.bounds;
@@ -2068,22 +2360,54 @@ fn step_assembly_substep(
             }
             if dx > 0.0 && old_x + ext[0] <= b.min[0] + 0.15 && next_x + ext[0] > b.min[0] {
                 next_x = next_x.min(b.min[0] - ext[0]);
-                asm.lin_vel[0] = 0.0;
+                hit_x_surface = Some(col.surface);
+                if asm.can_touch && col.can_touch {
+                    if let Some(ref cid) = col.id {
+                        insert_ordered_pair(substep_contacts, &asm.root_id, cid);
+                    }
+                }
             } else if dx < 0.0 && old_x - ext[0] >= b.max[0] - 0.15 && next_x - ext[0] < b.max[0] {
                 next_x = next_x.max(b.max[0] + ext[0]);
-                asm.lin_vel[0] = 0.0;
+                hit_x_surface = Some(col.surface);
+                if asm.can_touch && col.can_touch {
+                    if let Some(ref cid) = col.id {
+                        insert_ordered_pair(substep_contacts, &asm.root_id, cid);
+                    }
+                }
             }
         }
         asm.pos[0] = next_x;
+        if let Some(wsurf) = hit_x_surface {
+            let (wf, we) = combine_surface_props(asm.surface, wsurf);
+            if asm.humanoid_id.is_none() && we > 0.0 && pre_vx.abs() > BOUNCE_VELOCITY_THRESHOLD {
+                asm.lin_vel[0] = -pre_vx * we;
+            } else {
+                asm.lin_vel[0] = 0.0;
+            }
+            if asm.humanoid_id.is_none() && wf > 0.0 && !has_horiz_mover {
+                let tang = asm.lin_vel[1].hypot(asm.lin_vel[2]);
+                if tang > 1.0e-6 {
+                    let drop_v = wf * (1.0 + we) * pre_vx.abs();
+                    let keep = ((tang - drop_v) / tang).max(0.0);
+                    asm.lin_vel[1] *= keep;
+                    asm.lin_vel[2] *= keep;
+                }
+            }
+        }
     }
 
-    // 5c. Horizontal (Z) sweep & wall sliding.
-    let dz = asm.lin_vel[2] * h;
+    // 5c. Horizontal (Z) sweep & wall sliding / bounce.
+    let pre_vz = asm.lin_vel[2];
+    let dz = pre_vz * h;
     if dz.abs() > 0.0 {
         let old_z = asm.pos[2];
         let mut next_z = old_z + dz;
+        let mut hit_z_surface: Option<SurfaceProps> = None;
         for col in colliders {
             if exclude_char.is_some() && col.character_ancestor.as_deref() == exclude_char {
+                continue;
+            }
+            if assembly_ignores_part(asm, col.id.as_deref(), no_collide) {
                 continue;
             }
             let b = &col.bounds;
@@ -2105,20 +2429,49 @@ fn step_assembly_substep(
             }
             if dz > 0.0 && old_z + ext[2] <= b.min[2] + 0.15 && next_z + ext[2] > b.min[2] {
                 next_z = next_z.min(b.min[2] - ext[2]);
-                asm.lin_vel[2] = 0.0;
+                hit_z_surface = Some(col.surface);
+                if asm.can_touch && col.can_touch {
+                    if let Some(ref cid) = col.id {
+                        insert_ordered_pair(substep_contacts, &asm.root_id, cid);
+                    }
+                }
             } else if dz < 0.0 && old_z - ext[2] >= b.max[2] - 0.15 && next_z - ext[2] < b.max[2] {
                 next_z = next_z.max(b.max[2] + ext[2]);
-                asm.lin_vel[2] = 0.0;
+                hit_z_surface = Some(col.surface);
+                if asm.can_touch && col.can_touch {
+                    if let Some(ref cid) = col.id {
+                        insert_ordered_pair(substep_contacts, &asm.root_id, cid);
+                    }
+                }
             }
         }
         asm.pos[2] = next_z;
+        if let Some(wsurf) = hit_z_surface {
+            let (wf, we) = combine_surface_props(asm.surface, wsurf);
+            if asm.humanoid_id.is_none() && we > 0.0 && pre_vz.abs() > BOUNCE_VELOCITY_THRESHOLD {
+                asm.lin_vel[2] = -pre_vz * we;
+            } else {
+                asm.lin_vel[2] = 0.0;
+            }
+            if asm.humanoid_id.is_none() && wf > 0.0 && !has_horiz_mover {
+                let tang = asm.lin_vel[0].hypot(asm.lin_vel[1]);
+                if tang > 1.0e-6 {
+                    let drop_v = wf * (1.0 + we) * pre_vz.abs();
+                    let keep = ((tang - drop_v) / tang).max(0.0);
+                    asm.lin_vel[0] *= keep;
+                    asm.lin_vel[1] *= keep;
+                }
+            }
+        }
     }
 
     // 5d. Ground friction for ordinary non-driven parts resting on a floor.
     if asm.grounded && asm.humanoid_id.is_none() && !has_horiz_mover {
         let horiz_speed = asm.lin_vel[0].hypot(asm.lin_vel[2]);
         if horiz_speed > 0.0 {
-            let drop_v = 0.3 * gravity * h;
+            let (eff_friction, _) =
+                combine_surface_props(asm.surface, hit_floor_surface.unwrap_or_default());
+            let drop_v = eff_friction * gravity * h;
             if drop_v >= horiz_speed {
                 asm.lin_vel[0] = 0.0;
                 asm.lin_vel[2] = 0.0;
@@ -2129,6 +2482,1018 @@ fn step_assembly_substep(
             }
         }
     }
+}
+
+#[inline]
+fn insert_ordered_pair(set: &mut BTreeSet<(String, String)>, a: &str, b: &str) {
+    if set.len() >= MAX_ACTIVE_TOUCHES || a == b {
+        return;
+    }
+    let pair = if a < b {
+        (a.to_owned(), b.to_owned())
+    } else {
+        (b.to_owned(), a.to_owned())
+    };
+    set.insert(pair);
+}
+
+fn assembly_ignores_part(
+    asm: &SimulatedAssembly,
+    other_id: Option<&str>,
+    no_collide: &HashMap<String, HashSet<String>>,
+) -> bool {
+    if no_collide.is_empty() {
+        return false;
+    }
+    let Some(oid) = other_id else {
+        return false;
+    };
+    asm.members
+        .iter()
+        .any(|m| no_collide.get(&m.id).is_some_and(|s| s.contains(oid)))
+}
+
+fn assemblies_ignore_collision(
+    a: &SimulatedAssembly,
+    b: &SimulatedAssembly,
+    no_collide: &HashMap<String, HashSet<String>>,
+) -> bool {
+    if no_collide.is_empty() {
+        return false;
+    }
+    a.members.iter().any(|ma| {
+        no_collide
+            .get(&ma.id)
+            .is_some_and(|set| b.members.iter().any(|mb| set.contains(&mb.id)))
+    })
+}
+
+fn solve_dynamic_collisions(
+    assemblies: &mut [SimulatedAssembly],
+    no_collide: &HashMap<String, HashSet<String>>,
+    substep_contacts: &mut BTreeSet<(String, String)>,
+) {
+    let n = assemblies.len();
+    for i in 0..n {
+        if !assemblies[i].can_collide {
+            continue;
+        }
+        for j in (i + 1)..n {
+            if !assemblies[j].can_collide {
+                continue;
+            }
+            if assemblies_ignore_collision(&assemblies[i], &assemblies[j], no_collide) {
+                continue;
+            }
+            let (left, right) = assemblies.split_at_mut(j);
+            let a = &mut left[i];
+            let b = &mut right[0];
+
+            let ext_a = world_extents(&a.rot, a.half_size);
+            let ext_b = world_extents(&b.rot, b.half_size);
+            let min_a = [
+                a.pos[0] - ext_a[0],
+                a.pos[1] - ext_a[1] - a.foot_clearance,
+                a.pos[2] - ext_a[2],
+            ];
+            let max_a = [a.pos[0] + ext_a[0], a.pos[1] + ext_a[1], a.pos[2] + ext_a[2]];
+            let min_b = [
+                b.pos[0] - ext_b[0],
+                b.pos[1] - ext_b[1] - b.foot_clearance,
+                b.pos[2] - ext_b[2],
+            ];
+            let max_b = [b.pos[0] + ext_b[0], b.pos[1] + ext_b[1], b.pos[2] + ext_b[2]];
+
+            let ox = max_a[0].min(max_b[0]) - min_a[0].max(min_b[0]);
+            if ox <= 0.0 {
+                continue;
+            }
+            let oy = max_a[1].min(max_b[1]) - min_a[1].max(min_b[1]);
+            if oy <= 0.0 {
+                continue;
+            }
+            let oz = max_a[2].min(max_b[2]) - min_a[2].max(min_b[2]);
+            if oz <= 0.0 {
+                continue;
+            }
+
+            if a.can_touch && b.can_touch {
+                insert_ordered_pair(substep_contacts, &a.root_id, &b.root_id);
+            }
+
+            let overlaps = [ox, oy, oz];
+            let mut axis = 0usize;
+            if overlaps[1] < overlaps[axis] {
+                axis = 1;
+            }
+            if overlaps[2] < overlaps[axis] {
+                axis = 2;
+            }
+            let pen = overlaps[axis];
+            let ca = 0.5 * (min_a[axis] + max_a[axis]);
+            let cb = 0.5 * (min_b[axis] + max_b[axis]);
+            let sign = if cb >= ca { 1.0 } else { -1.0 };
+
+            let inv_ma = 1.0 / a.mass;
+            let inv_mb = 1.0 / b.mass;
+            let inv_sum = inv_ma + inv_mb;
+
+            if axis == 1 && sign > 0.0 && a.grounded {
+                b.pos[1] += pen;
+                b.grounded = true;
+            } else if axis == 1 && sign < 0.0 && b.grounded {
+                a.pos[1] += pen;
+                a.grounded = true;
+            } else {
+                a.pos[axis] -= sign * pen * (inv_ma / inv_sum);
+                b.pos[axis] += sign * pen * (inv_mb / inv_sum);
+            }
+
+            let mut normal = [0.0; 3];
+            normal[axis] = sign;
+            let rv = sub3(b.lin_vel, a.lin_vel);
+            let vn = dot3(rv, normal);
+            if vn < 0.0 {
+                let (fric, mut elast) = combine_surface_props(a.surface, b.surface);
+                if a.humanoid_id.is_some()
+                    || b.humanoid_id.is_some()
+                    || (-vn) <= BOUNCE_VELOCITY_THRESHOLD
+                {
+                    elast = 0.0;
+                }
+                let j_n = -(1.0 + elast) * vn / inv_sum;
+                a.lin_vel[axis] -= sign * j_n * inv_ma;
+                b.lin_vel[axis] += sign * j_n * inv_mb;
+
+                if fric > 0.0 {
+                    let rv_post = sub3(b.lin_vel, a.lin_vel);
+                    let vt = sub3(rv_post, scale3(normal, dot3(rv_post, normal)));
+                    let vt_len = len3(vt);
+                    if vt_len > 1.0e-6 {
+                        let t_dir = scale3(vt, 1.0 / vt_len);
+                        let j_t = (vt_len / inv_sum).min(fric * j_n);
+                        a.lin_vel = add3(a.lin_vel, scale3(t_dir, j_t * inv_ma));
+                        b.lin_vel = sub3(b.lin_vel, scale3(t_dir, j_t * inv_mb));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn build_mechanical_constraint_spec(
+    ctx: &world::WorldRef,
+    id: &str,
+    cls: &str,
+    root_set: &HashSet<&str>,
+    member_lookup: &HashMap<String, (usize, [f64; 3], [f64; 9])>,
+) -> Option<MechanicalConstraintSpec> {
+    let att0_id = read_ref(ctx, id, "Attachment0")?;
+    let att1_id = read_ref(ctx, id, "Attachment1")?;
+    let part0_id = resolve_attachment_part(ctx, &att0_id)?;
+    let part1_id = resolve_attachment_part(ctx, &att1_id)?;
+    if part0_id == part1_id
+        || !root_set.contains(part0_id.as_str())
+        || !root_set.contains(part1_id.as_str())
+    {
+        return None;
+    }
+
+    let ep0 = resolve_constraint_endpoint(ctx, &att0_id, &part0_id, member_lookup)?;
+    let ep1 = resolve_constraint_endpoint(ctx, &att1_id, &part1_id, member_lookup)?;
+    match (&ep0, &ep1) {
+        (ConstraintEndpoint::Static { .. }, ConstraintEndpoint::Static { .. }) => return None,
+        (
+            ConstraintEndpoint::Assembly { asm_idx: a, .. },
+            ConstraintEndpoint::Assembly { asm_idx: b, .. },
+        ) if a == b => return None,
+        _ => {}
+    }
+
+    let kind = match cls {
+        "SpringConstraint" => {
+            let stiffness = read_number(ctx, id, "Stiffness").unwrap_or(0.0).max(0.0);
+            let damping = read_number(ctx, id, "Damping").unwrap_or(0.0).max(0.0);
+            let free_length = read_number(ctx, id, "FreeLength").unwrap_or(1.0).max(0.0);
+            let max_force = read_number_allow_inf(ctx, id, "MaxForce")
+                .unwrap_or(f64::INFINITY)
+                .max(0.0);
+            let limits_enabled = read_bool(ctx, id, "LimitsEnabled").unwrap_or(false);
+            let min_length = read_number(ctx, id, "MinLength").unwrap_or(0.0).max(0.0);
+            let max_length = read_number(ctx, id, "MaxLength")
+                .unwrap_or(5.0)
+                .max(min_length);
+            ConstraintKind::Spring {
+                stiffness,
+                damping,
+                free_length,
+                max_force,
+                limits_enabled,
+                min_length,
+                max_length,
+            }
+        }
+        "RopeConstraint" => {
+            let length = read_number(ctx, id, "Length").unwrap_or(5.0).max(0.0);
+            let restitution = read_number(ctx, id, "Restitution")
+                .unwrap_or(0.0)
+                .clamp(0.0, 1.0);
+            ConstraintKind::Rope {
+                length,
+                restitution,
+            }
+        }
+        "RodConstraint" => {
+            let length = read_number(ctx, id, "Length").unwrap_or(5.0).max(0.0);
+            ConstraintKind::Rod { length }
+        }
+        "HingeConstraint" => {
+            let actuator_type = read_enum_val(ctx, id, "ActuatorType").unwrap_or(0);
+            let angular_velocity = read_number(ctx, id, "AngularVelocity").unwrap_or(0.0);
+            let angular_speed = read_number_allow_inf(ctx, id, "AngularSpeed")
+                .unwrap_or(0.0)
+                .max(0.0);
+            let motor_max_torque = read_number_allow_inf(ctx, id, "MotorMaxTorque")
+                .unwrap_or(0.0)
+                .max(0.0);
+            let motor_max_accel = read_number_allow_inf(ctx, id, "MotorMaxAcceleration")
+                .or_else(|| read_number_allow_inf(ctx, id, "MotorMaxAngularAcceleration"))
+                .unwrap_or(500_000.0)
+                .max(0.0);
+            let servo_max_torque = read_number_allow_inf(ctx, id, "ServoMaxTorque")
+                .unwrap_or(0.0)
+                .max(0.0);
+            let target_angle_rad = read_number(ctx, id, "TargetAngle")
+                .unwrap_or(0.0)
+                .to_radians();
+            let limits_enabled = read_bool(ctx, id, "LimitsEnabled").unwrap_or(false);
+            let lower_angle_rad = read_number(ctx, id, "LowerAngle")
+                .unwrap_or(-45.0)
+                .to_radians();
+            let upper_angle_rad = read_number(ctx, id, "UpperAngle")
+                .unwrap_or(45.0)
+                .to_radians();
+            let restitution = read_number(ctx, id, "Restitution")
+                .unwrap_or(0.0)
+                .clamp(0.0, 1.0);
+            ConstraintKind::Hinge {
+                actuator_type,
+                angular_velocity,
+                angular_speed,
+                motor_max_torque,
+                motor_max_accel,
+                servo_max_torque,
+                target_angle_rad,
+                limits_enabled,
+                lower_angle_rad,
+                upper_angle_rad,
+                restitution,
+            }
+        }
+        "PrismaticConstraint" => {
+            let actuator_type = read_enum_val(ctx, id, "ActuatorType").unwrap_or(0);
+            let velocity = read_number(ctx, id, "Velocity").unwrap_or(0.0);
+            let speed = read_number_allow_inf(ctx, id, "Speed")
+                .unwrap_or(0.0)
+                .max(0.0);
+            let motor_max_force = read_number_allow_inf(ctx, id, "MotorMaxForce")
+                .unwrap_or(0.0)
+                .max(0.0);
+            let motor_max_accel = read_number_allow_inf(ctx, id, "MotorMaxAcceleration")
+                .unwrap_or(f64::INFINITY)
+                .max(0.0);
+            let servo_max_force = read_number_allow_inf(ctx, id, "ServoMaxForce")
+                .unwrap_or(0.0)
+                .max(0.0);
+            let target_position = read_number(ctx, id, "TargetPosition").unwrap_or(0.0);
+            let limits_enabled = read_bool(ctx, id, "LimitsEnabled").unwrap_or(false);
+            let lower_limit = read_number(ctx, id, "LowerLimit").unwrap_or(0.0);
+            let upper_limit = read_number(ctx, id, "UpperLimit").unwrap_or(5.0);
+            let restitution = read_number(ctx, id, "Restitution")
+                .unwrap_or(0.0)
+                .clamp(0.0, 1.0);
+            ConstraintKind::Prismatic {
+                actuator_type,
+                velocity,
+                speed,
+                motor_max_force,
+                motor_max_accel,
+                servo_max_force,
+                target_position,
+                limits_enabled,
+                lower_limit,
+                upper_limit,
+                restitution,
+            }
+        }
+        _ => return None,
+    };
+
+    Some(MechanicalConstraintSpec {
+        id: id.to_owned(),
+        class: cls.to_owned(),
+        att0_id,
+        att1_id,
+        ep0,
+        ep1,
+        kind,
+    })
+}
+
+fn resolve_constraint_endpoint(
+    ctx: &world::WorldRef,
+    att_id: &str,
+    part_id: &str,
+    member_lookup: &HashMap<String, (usize, [f64; 3], [f64; 9])>,
+) -> Option<ConstraintEndpoint> {
+    let (att_lp, att_lr) = read_attachment_local_frame(ctx, att_id);
+    if let Some(&(asm_idx, mem_rp, mem_rr)) = member_lookup.get(part_id) {
+        let (local_pos, local_rot) = compose_frame(mem_rp, mem_rr, att_lp, att_lr);
+        return Some(ConstraintEndpoint::Assembly {
+            asm_idx,
+            local_pos,
+            local_rot,
+        });
+    }
+    let (pp, pr) = read_part_frame(ctx, part_id)?;
+    let (world_pos, world_rot) = compose_frame(pp, pr, att_lp, att_lr);
+    Some(ConstraintEndpoint::Static {
+        world_pos,
+        world_rot,
+    })
+}
+
+fn eval_endpoint(
+    ep: &ConstraintEndpoint,
+    assemblies: &[SimulatedAssembly],
+) -> ([f64; 3], [f64; 9], [f64; 3], [f64; 3], f64, f64) {
+    match *ep {
+        ConstraintEndpoint::Static {
+            world_pos,
+            world_rot,
+        } => (world_pos, world_rot, [0.0; 3], [0.0; 3], 0.0, 0.0),
+        ConstraintEndpoint::Assembly {
+            asm_idx,
+            local_pos,
+            local_rot,
+        } => {
+            let asm = &assemblies[asm_idx];
+            let (wp, wr) = compose_frame(asm.pos, asm.rot, local_pos, local_rot);
+            let r_arm = sub3(wp, asm.pos);
+            let wv = add3(asm.lin_vel, cross3(asm.ang_vel, r_arm));
+            let inertia = (asm.mass
+                * (asm.half_size[0] * asm.half_size[0]
+                    + asm.half_size[1] * asm.half_size[1]
+                    + asm.half_size[2] * asm.half_size[2])
+                / 3.0)
+                .max(0.1);
+            (wp, wr, wv, asm.ang_vel, 1.0 / asm.mass, 1.0 / inertia)
+        }
+    }
+}
+
+fn apply_constraint_actuators(
+    mc: &MechanicalConstraintSpec,
+    assemblies: &mut [SimulatedAssembly],
+    h: f64,
+) {
+    let (p0, r0, v0, w0, inv_m0, inv_i0) = eval_endpoint(&mc.ep0, assemblies);
+    let (p1, r1, v1, w1, inv_m1, inv_i1) = eval_endpoint(&mc.ep1, assemblies);
+
+    match mc.kind {
+        ConstraintKind::Spring {
+            stiffness,
+            damping,
+            free_length,
+            max_force,
+            ..
+        } => {
+            if (stiffness <= 0.0 && damping <= 0.0) || max_force <= 0.0 {
+                return;
+            }
+            let delta = sub3(p1, p0);
+            let dist = len3(delta);
+            let dir = if dist > 1.0e-6 {
+                scale3(delta, 1.0 / dist)
+            } else {
+                [0.0, 1.0, 0.0]
+            };
+            let rel_v = dot3(sub3(v1, v0), dir);
+            let raw_f = -stiffness * (dist - free_length) - damping * rel_v;
+            let f = if max_force.is_finite() {
+                raw_f.clamp(-max_force, max_force)
+            } else {
+                raw_f
+            };
+            let impulse = scale3(dir, f * h);
+            if let ConstraintEndpoint::Assembly { asm_idx, .. } = mc.ep0 {
+                assemblies[asm_idx].lin_vel =
+                    sub3(assemblies[asm_idx].lin_vel, scale3(impulse, inv_m0));
+            }
+            if let ConstraintEndpoint::Assembly { asm_idx, .. } = mc.ep1 {
+                assemblies[asm_idx].lin_vel =
+                    add3(assemblies[asm_idx].lin_vel, scale3(impulse, inv_m1));
+            }
+        }
+        ConstraintKind::Hinge {
+            actuator_type,
+            angular_velocity,
+            angular_speed,
+            motor_max_torque,
+            motor_max_accel,
+            servo_max_torque,
+            target_angle_rad,
+            ..
+        } => {
+            let inv_i_sum = inv_i0 + inv_i1;
+            if inv_i_sum <= 0.0 || !matches!(actuator_type, 1 | 2) {
+                return;
+            }
+            let mut axis = normalize3(col0(&r0));
+            if axis == [0.0; 3] {
+                axis = [1.0, 0.0, 0.0];
+            }
+            let rel_w = dot3(sub3(w1, w0), axis);
+            let (desired_w, limit_dw) = if actuator_type == 1 {
+                if motor_max_torque <= 0.0 {
+                    return;
+                }
+                let dw_t = if motor_max_torque.is_finite() {
+                    motor_max_torque * inv_i_sum * h
+                } else {
+                    f64::INFINITY
+                };
+                let dw_a = if motor_max_accel.is_finite() && motor_max_accel > 0.0 {
+                    motor_max_accel * h
+                } else {
+                    f64::INFINITY
+                };
+                (angular_velocity, dw_t.min(dw_a))
+            } else {
+                if servo_max_torque <= 0.0 {
+                    return;
+                }
+                let cur_rad = hinge_angle_rad(&r0, &r1);
+                let err_rad = wrap_pi(target_angle_rad - cur_rad);
+                let mut dw = err_rad * 15.0;
+                if angular_speed > 0.0 && angular_speed.is_finite() {
+                    dw = dw.clamp(-angular_speed, angular_speed);
+                }
+                let max_dw = if servo_max_torque.is_finite() {
+                    servo_max_torque * inv_i_sum * h
+                } else {
+                    f64::INFINITY
+                };
+                (dw, max_dw)
+            };
+            let diff_w = desired_w - rel_w;
+            let applied_dw = if limit_dw >= diff_w.abs() {
+                diff_w
+            } else {
+                diff_w.signum() * limit_dw
+            };
+            if let ConstraintEndpoint::Assembly { asm_idx, .. } = mc.ep0 {
+                assemblies[asm_idx].ang_vel = sub3(
+                    assemblies[asm_idx].ang_vel,
+                    scale3(axis, applied_dw * (inv_i0 / inv_i_sum)),
+                );
+            }
+            if let ConstraintEndpoint::Assembly { asm_idx, .. } = mc.ep1 {
+                assemblies[asm_idx].ang_vel = add3(
+                    assemblies[asm_idx].ang_vel,
+                    scale3(axis, applied_dw * (inv_i1 / inv_i_sum)),
+                );
+            }
+        }
+        ConstraintKind::Prismatic {
+            actuator_type,
+            velocity,
+            speed,
+            motor_max_force,
+            motor_max_accel,
+            servo_max_force,
+            target_position,
+            ..
+        } => {
+            let inv_sum = inv_m0 + inv_m1;
+            if inv_sum <= 0.0 || !matches!(actuator_type, 1 | 2) {
+                return;
+            }
+            let mut axis = normalize3(col0(&r0));
+            if axis == [0.0; 3] {
+                axis = [1.0, 0.0, 0.0];
+            }
+            let s = dot3(sub3(p1, p0), axis);
+            let vs = dot3(sub3(v1, v0), axis);
+            let (desired_v, limit_dv) = if actuator_type == 1 {
+                if motor_max_force <= 0.0 {
+                    return;
+                }
+                let dv_f = if motor_max_force.is_finite() {
+                    motor_max_force * inv_sum * h
+                } else {
+                    f64::INFINITY
+                };
+                let dv_a = if motor_max_accel.is_finite() && motor_max_accel > 0.0 {
+                    motor_max_accel * h
+                } else {
+                    f64::INFINITY
+                };
+                (velocity, dv_f.min(dv_a))
+            } else {
+                if servo_max_force <= 0.0 {
+                    return;
+                }
+                let mut dv = (target_position - s) * 18.0;
+                if speed > 0.0 && speed.is_finite() {
+                    dv = dv.clamp(-speed, speed);
+                }
+                let max_dv = if servo_max_force.is_finite() {
+                    servo_max_force * inv_sum * h
+                } else {
+                    f64::INFINITY
+                };
+                (dv, max_dv)
+            };
+            let diff_v = desired_v - vs;
+            let applied_dv = if limit_dv >= diff_v.abs() {
+                diff_v
+            } else {
+                diff_v.signum() * limit_dv
+            };
+            if let ConstraintEndpoint::Assembly { asm_idx, .. } = mc.ep0 {
+                assemblies[asm_idx].lin_vel = sub3(
+                    assemblies[asm_idx].lin_vel,
+                    scale3(axis, applied_dv * (inv_m0 / inv_sum)),
+                );
+            }
+            if let ConstraintEndpoint::Assembly { asm_idx, .. } = mc.ep1 {
+                assemblies[asm_idx].lin_vel = add3(
+                    assemblies[asm_idx].lin_vel,
+                    scale3(axis, applied_dv * (inv_m1 / inv_sum)),
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+fn project_distance_constraint(
+    ep0: &ConstraintEndpoint,
+    ep1: &ConstraintEndpoint,
+    assemblies: &mut [SimulatedAssembly],
+    target_len: f64,
+    restitution: f64,
+    only_when_greater: bool,
+    only_when_less: bool,
+) {
+    let (p0, _, v0, _, inv_m0, _) = eval_endpoint(ep0, assemblies);
+    let (p1, _, v1, _, inv_m1, _) = eval_endpoint(ep1, assemblies);
+    let inv_sum = inv_m0 + inv_m1;
+    if inv_sum <= 0.0 {
+        return;
+    }
+    let delta = sub3(p1, p0);
+    let dist = len3(delta);
+    if only_when_greater && dist <= target_len {
+        return;
+    }
+    if only_when_less && dist >= target_len {
+        return;
+    }
+    let dir = if dist > 1.0e-6 {
+        scale3(delta, 1.0 / dist)
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    let err = dist - target_len;
+    if let ConstraintEndpoint::Assembly { asm_idx, .. } = *ep0 {
+        let corr = scale3(dir, err * (inv_m0 / inv_sum));
+        assemblies[asm_idx].pos = add3(assemblies[asm_idx].pos, corr);
+        if corr[1] > 1.0e-4 {
+            assemblies[asm_idx].grounded = false;
+        }
+    }
+    if let ConstraintEndpoint::Assembly { asm_idx, .. } = *ep1 {
+        let corr = scale3(dir, err * (inv_m1 / inv_sum));
+        assemblies[asm_idx].pos = sub3(assemblies[asm_idx].pos, corr);
+        if -corr[1] > 1.0e-4 {
+            assemblies[asm_idx].grounded = false;
+        }
+    }
+
+    let vn = dot3(sub3(v1, v0), dir);
+    let violates_vel = if only_when_greater {
+        vn > 0.0
+    } else if only_when_less {
+        vn < 0.0
+    } else {
+        true
+    };
+    if violates_vel {
+        let e = if vn.abs() > BOUNCE_VELOCITY_THRESHOLD {
+            restitution
+        } else {
+            0.0
+        };
+        let j = -(1.0 + e) * vn / inv_sum;
+        if let ConstraintEndpoint::Assembly { asm_idx, .. } = *ep0 {
+            assemblies[asm_idx].lin_vel =
+                sub3(assemblies[asm_idx].lin_vel, scale3(dir, j * inv_m0));
+        }
+        if let ConstraintEndpoint::Assembly { asm_idx, .. } = *ep1 {
+            assemblies[asm_idx].lin_vel =
+                add3(assemblies[asm_idx].lin_vel, scale3(dir, j * inv_m1));
+        }
+    }
+}
+
+fn project_mechanical_constraint(
+    mc: &MechanicalConstraintSpec,
+    assemblies: &mut [SimulatedAssembly],
+) {
+    match mc.kind {
+        ConstraintKind::Spring {
+            limits_enabled,
+            min_length,
+            max_length,
+            ..
+        } => {
+            if limits_enabled {
+                project_distance_constraint(
+                    &mc.ep0,
+                    &mc.ep1,
+                    assemblies,
+                    min_length,
+                    0.0,
+                    false,
+                    true,
+                );
+                project_distance_constraint(
+                    &mc.ep0,
+                    &mc.ep1,
+                    assemblies,
+                    max_length,
+                    0.0,
+                    true,
+                    false,
+                );
+            }
+        }
+        ConstraintKind::Rope {
+            length,
+            restitution,
+        } => {
+            project_distance_constraint(
+                &mc.ep0,
+                &mc.ep1,
+                assemblies,
+                length,
+                restitution,
+                true,
+                false,
+            );
+        }
+        ConstraintKind::Rod { length } => {
+            project_distance_constraint(&mc.ep0, &mc.ep1, assemblies, length, 0.0, false, false);
+        }
+        ConstraintKind::Hinge {
+            limits_enabled,
+            lower_angle_rad,
+            upper_angle_rad,
+            restitution,
+            ..
+        } => {
+            let (_, r0, _, w0, _, inv_i0) = eval_endpoint(&mc.ep0, assemblies);
+            let (_, r1, _, w1, _, inv_i1) = eval_endpoint(&mc.ep1, assemblies);
+            let inv_i_sum = inv_i0 + inv_i1;
+            if inv_i_sum > 0.0 {
+                let mut axis0 = normalize3(col0(&r0));
+                if axis0 == [0.0; 3] {
+                    axis0 = [1.0, 0.0, 0.0];
+                }
+                let axis1 = normalize3(col0(&r1));
+                let align_cross = cross3(axis1, axis0);
+                let sin_err = len3(align_cross);
+                if sin_err > 1.0e-5 {
+                    let tilt_axis = scale3(align_cross, 1.0 / sin_err);
+                    let tilt_ang = sin_err.clamp(-1.0, 1.0).asin();
+                    if let ConstraintEndpoint::Assembly { asm_idx, .. } = mc.ep0 {
+                        let d = axis_angle_matrix(tilt_axis, -tilt_ang * (inv_i0 / inv_i_sum));
+                        assemblies[asm_idx].rot = orthonormalize(mul_mat(&d, &assemblies[asm_idx].rot));
+                    }
+                    if let ConstraintEndpoint::Assembly { asm_idx, .. } = mc.ep1 {
+                        let d = axis_angle_matrix(tilt_axis, tilt_ang * (inv_i1 / inv_i_sum));
+                        assemblies[asm_idx].rot = orthonormalize(mul_mat(&d, &assemblies[asm_idx].rot));
+                    }
+                }
+                let rel_w = sub3(w1, w0);
+                let off_w = sub3(rel_w, scale3(axis0, dot3(rel_w, axis0)));
+                if let ConstraintEndpoint::Assembly { asm_idx, .. } = mc.ep0 {
+                    assemblies[asm_idx].ang_vel = add3(
+                        assemblies[asm_idx].ang_vel,
+                        scale3(off_w, inv_i0 / inv_i_sum),
+                    );
+                }
+                if let ConstraintEndpoint::Assembly { asm_idx, .. } = mc.ep1 {
+                    assemblies[asm_idx].ang_vel = sub3(
+                        assemblies[asm_idx].ang_vel,
+                        scale3(off_w, inv_i1 / inv_i_sum),
+                    );
+                }
+
+                if limits_enabled && lower_angle_rad <= upper_angle_rad {
+                    let (_, r0_now, _, w0_now, _, _) = eval_endpoint(&mc.ep0, assemblies);
+                    let (_, r1_now, _, w1_now, _, _) = eval_endpoint(&mc.ep1, assemblies);
+                    let cur = hinge_angle_rad(&r0_now, &r1_now);
+                    let ang_err = if cur < lower_angle_rad {
+                        Some((lower_angle_rad - cur, true))
+                    } else if cur > upper_angle_rad {
+                        Some((upper_angle_rad - cur, false))
+                    } else {
+                        None
+                    };
+                    if let Some((corr, is_lower)) = ang_err {
+                        if let ConstraintEndpoint::Assembly { asm_idx, .. } = mc.ep0 {
+                            let d = axis_angle_matrix(axis0, -corr * (inv_i0 / inv_i_sum));
+                            assemblies[asm_idx].rot =
+                                orthonormalize(mul_mat(&d, &assemblies[asm_idx].rot));
+                        }
+                        if let ConstraintEndpoint::Assembly { asm_idx, .. } = mc.ep1 {
+                            let d = axis_angle_matrix(axis0, corr * (inv_i1 / inv_i_sum));
+                            assemblies[asm_idx].rot =
+                                orthonormalize(mul_mat(&d, &assemblies[asm_idx].rot));
+                        }
+                        let rw = dot3(sub3(w1_now, w0_now), axis0);
+                        if (is_lower && rw < 0.0) || (!is_lower && rw > 0.0) {
+                            let dw = -(1.0 + restitution) * rw;
+                            if let ConstraintEndpoint::Assembly { asm_idx, .. } = mc.ep0 {
+                                assemblies[asm_idx].ang_vel = sub3(
+                                    assemblies[asm_idx].ang_vel,
+                                    scale3(axis0, dw * (inv_i0 / inv_i_sum)),
+                                );
+                            }
+                            if let ConstraintEndpoint::Assembly { asm_idx, .. } = mc.ep1 {
+                                assemblies[asm_idx].ang_vel = add3(
+                                    assemblies[asm_idx].ang_vel,
+                                    scale3(axis0, dw * (inv_i1 / inv_i_sum)),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Pin Attachment0 and Attachment1 world positions & point velocities together.
+            let (p0, _, _, _, inv_m0, _) = eval_endpoint(&mc.ep0, assemblies);
+            let (p1, _, _, _, inv_m1, _) = eval_endpoint(&mc.ep1, assemblies);
+            let inv_sum = inv_m0 + inv_m1;
+            if inv_sum > 0.0 {
+                let pin_err = sub3(p1, p0);
+                if let ConstraintEndpoint::Assembly { asm_idx, .. } = mc.ep0 {
+                    assemblies[asm_idx].pos = add3(
+                        assemblies[asm_idx].pos,
+                        scale3(pin_err, inv_m0 / inv_sum),
+                    );
+                }
+                if let ConstraintEndpoint::Assembly { asm_idx, .. } = mc.ep1 {
+                    assemblies[asm_idx].pos = sub3(
+                        assemblies[asm_idx].pos,
+                        scale3(pin_err, inv_m1 / inv_sum),
+                    );
+                }
+                let (_, _, v0_pin, _, _, _) = eval_endpoint(&mc.ep0, assemblies);
+                let (_, _, v1_pin, _, _, _) = eval_endpoint(&mc.ep1, assemblies);
+                let dv = sub3(v1_pin, v0_pin);
+                if let ConstraintEndpoint::Assembly { asm_idx, .. } = mc.ep0 {
+                    assemblies[asm_idx].lin_vel = add3(
+                        assemblies[asm_idx].lin_vel,
+                        scale3(dv, inv_m0 / inv_sum),
+                    );
+                }
+                if let ConstraintEndpoint::Assembly { asm_idx, .. } = mc.ep1 {
+                    assemblies[asm_idx].lin_vel = sub3(
+                        assemblies[asm_idx].lin_vel,
+                        scale3(dv, inv_m1 / inv_sum),
+                    );
+                }
+            }
+        }
+        ConstraintKind::Prismatic {
+            limits_enabled,
+            lower_limit,
+            upper_limit,
+            restitution,
+            ..
+        } => {
+            // 1. Lock relative orientation of slider Attachment1 to rail Attachment0.
+            let (_, r0_init, _, _, inv_m0, inv_i0) = eval_endpoint(&mc.ep0, assemblies);
+            let (_, _, _, _, inv_m1, inv_i1) = eval_endpoint(&mc.ep1, assemblies);
+            if inv_i1 > 0.0 && inv_i0 == 0.0 {
+                if let ConstraintEndpoint::Assembly {
+                    asm_idx,
+                    local_rot,
+                    ..
+                } = mc.ep1
+                {
+                    assemblies[asm_idx].rot =
+                        orthonormalize(mul_mat(&r0_init, &transpose_mat(&local_rot)));
+                    assemblies[asm_idx].ang_vel = [0.0; 3];
+                }
+            } else if inv_i0 > 0.0 && inv_i1 == 0.0 {
+                let (_, r1_init, _, _, _, _) = eval_endpoint(&mc.ep1, assemblies);
+                if let ConstraintEndpoint::Assembly {
+                    asm_idx,
+                    local_rot,
+                    ..
+                } = mc.ep0
+                {
+                    assemblies[asm_idx].rot =
+                        orthonormalize(mul_mat(&r1_init, &transpose_mat(&local_rot)));
+                    assemblies[asm_idx].ang_vel = [0.0; 3];
+                }
+            }
+
+            // 2. Project perpendicular position & velocity onto Attachment0 X-axis, plus linear limits.
+            let (p0, r0, v0, _, _, _) = eval_endpoint(&mc.ep0, assemblies);
+            let (p1, _, v1, _, _, _) = eval_endpoint(&mc.ep1, assemblies);
+            let inv_sum = inv_m0 + inv_m1;
+            if inv_sum <= 0.0 {
+                return;
+            }
+            let mut axis = normalize3(col0(&r0));
+            if axis == [0.0; 3] {
+                axis = [1.0, 0.0, 0.0];
+            }
+            let delta = sub3(p1, p0);
+            let s = dot3(delta, axis);
+            let perp = sub3(delta, scale3(axis, s));
+            let mut total_pos_err = perp;
+
+            let (lo, hi) = (lower_limit.min(upper_limit), lower_limit.max(upper_limit));
+            let mut limit_hit: Option<bool> = None;
+            if limits_enabled {
+                if s < lo {
+                    total_pos_err = add3(total_pos_err, scale3(axis, s - lo));
+                    limit_hit = Some(true);
+                } else if s > hi {
+                    total_pos_err = add3(total_pos_err, scale3(axis, s - hi));
+                    limit_hit = Some(false);
+                }
+            }
+
+            if let ConstraintEndpoint::Assembly { asm_idx, .. } = mc.ep0 {
+                assemblies[asm_idx].pos = add3(
+                    assemblies[asm_idx].pos,
+                    scale3(total_pos_err, inv_m0 / inv_sum),
+                );
+            }
+            if let ConstraintEndpoint::Assembly { asm_idx, .. } = mc.ep1 {
+                assemblies[asm_idx].pos = sub3(
+                    assemblies[asm_idx].pos,
+                    scale3(total_pos_err, inv_m1 / inv_sum),
+                );
+            }
+
+            let dv = sub3(v1, v0);
+            let vs = dot3(dv, axis);
+            let mut vel_corr = sub3(dv, scale3(axis, vs));
+            if let Some(is_lower) = limit_hit {
+                if (is_lower && vs < 0.0) || (!is_lower && vs > 0.0) {
+                    let e = if vs.abs() > BOUNCE_VELOCITY_THRESHOLD {
+                        restitution
+                    } else {
+                        0.0
+                    };
+                    vel_corr = add3(vel_corr, scale3(axis, (1.0 + e) * vs));
+                }
+            }
+            if let ConstraintEndpoint::Assembly { asm_idx, .. } = mc.ep0 {
+                assemblies[asm_idx].lin_vel = add3(
+                    assemblies[asm_idx].lin_vel,
+                    scale3(vel_corr, inv_m0 / inv_sum),
+                );
+            }
+            if let ConstraintEndpoint::Assembly { asm_idx, .. } = mc.ep1 {
+                assemblies[asm_idx].lin_vel = sub3(
+                    assemblies[asm_idx].lin_vel,
+                    scale3(vel_corr, inv_m1 / inv_sum),
+                );
+            }
+        }
+    }
+}
+
+fn update_constraint_telemetry(
+    ctx: &world::WorldRef,
+    mc: &MechanicalConstraintSpec,
+    assemblies: &[SimulatedAssembly],
+) {
+    if !ctx.borrow().nodes.is_live(&mc.id) {
+        return;
+    }
+    let (p0, r0, _, _, _, _) = eval_endpoint(&mc.ep0, assemblies);
+    let (p1, r1, _, _, _, _) = eval_endpoint(&mc.ep1, assemblies);
+    let delta = sub3(p1, p0);
+    match mc.kind {
+        ConstraintKind::Spring { .. } => {
+            let _ = world::set_engine_property(ctx, &mc.id, "CurrentLength", json!(len3(delta)), None);
+        }
+        ConstraintKind::Rope { .. } | ConstraintKind::Rod { .. } => {
+            let _ =
+                world::set_engine_property(ctx, &mc.id, "CurrentDistance", json!(len3(delta)), None);
+        }
+        ConstraintKind::Hinge { .. } => {
+            let deg = hinge_angle_rad(&r0, &r1).to_degrees();
+            let _ = world::set_engine_property(ctx, &mc.id, "CurrentAngle", json!(deg), None);
+        }
+        ConstraintKind::Prismatic { .. } => {
+            let axis = normalize3(col0(&r0));
+            let s = dot3(delta, axis);
+            let _ = world::set_engine_property(ctx, &mc.id, "CurrentPosition", json!(s), None);
+        }
+    }
+}
+
+fn read_fallen_parts_destroy_height(ctx: &world::WorldRef, world_root_id: &str) -> Option<f64> {
+    if let Ok(v) = world::get_property(ctx, world_root_id, "FallenPartsDestroyHeight") {
+        return parse_number_json(&v).filter(|n| !n.is_nan());
+    }
+    let ws = ctx.borrow().services.get("Workspace").cloned();
+    if let Some(ws_id) = ws {
+        if let Ok(v) = world::get_property(ctx, &ws_id, "FallenPartsDestroyHeight") {
+            return parse_number_json(&v).filter(|n| !n.is_nan());
+        }
+    }
+    Some(DEFAULT_FALLEN_PARTS_DESTROY_HEIGHT)
+}
+
+fn read_surface_props(ctx: &world::WorldRef, id: &str) -> SurfaceProps {
+    let raw = world::get_property(ctx, id, "CustomPhysicalProperties")
+        .ok()
+        .filter(|v| !v.is_null());
+    if let Some(val) = raw {
+        if let Some(arr) = val
+            .get("$physical_properties")
+            .unwrap_or(&val)
+            .as_array()
+            .filter(|a| a.len() >= 3)
+        {
+            let d = arr[0].as_f64().unwrap_or(0.7).clamp(0.0001, 100.0);
+            let f = arr[1].as_f64().unwrap_or(0.3).clamp(0.0, 2.0);
+            let e = arr[2].as_f64().unwrap_or(0.0).clamp(0.0, 1.0);
+            let fw = arr
+                .get(3)
+                .and_then(Json::as_f64)
+                .unwrap_or(1.0)
+                .clamp(0.0, 100.0);
+            let ew = arr
+                .get(4)
+                .and_then(Json::as_f64)
+                .unwrap_or(1.0)
+                .clamp(0.0, 100.0);
+            return SurfaceProps {
+                density: d,
+                friction: f,
+                elasticity: e,
+                friction_weight: fw,
+                elasticity_weight: ew,
+                customized: true,
+            };
+        }
+    }
+    SurfaceProps::default()
+}
+
+#[inline]
+fn combine_surface_props(a: SurfaceProps, b: SurfaceProps) -> (f64, f64) {
+    let friction = match (a.customized, b.customized) {
+        (true, true) => {
+            let w = a.friction_weight + b.friction_weight;
+            if w > 1.0e-6 {
+                (a.friction * a.friction_weight + b.friction * b.friction_weight) / w
+            } else {
+                0.5 * (a.friction + b.friction)
+            }
+        }
+        (true, false) => a.friction,
+        (false, true) => b.friction,
+        (false, false) => 0.3,
+    };
+    let elasticity = match (a.customized, b.customized) {
+        (true, true) => {
+            let w = a.elasticity_weight + b.elasticity_weight;
+            if w > 1.0e-6 {
+                (a.elasticity * a.elasticity_weight + b.elasticity * b.elasticity_weight) / w
+            } else {
+                0.5 * (a.elasticity + b.elasticity)
+            }
+        }
+        (true, false) => a.elasticity,
+        (false, true) => b.elasticity,
+        (false, false) => 0.0,
+    };
+    (friction.clamp(0.0, 2.0), elasticity.clamp(0.0, 1.0))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2367,6 +3732,7 @@ fn process_touch_events(
     ctx: &world::WorldRef,
     state_rc: &Rc<RefCell<LocalPhysicsState>>,
     candidates: &[TouchCandidate],
+    substep_contacts: &BTreeSet<(String, String)>,
     root_set: &HashSet<&str>,
 ) -> mlua::Result<()> {
     let mut new_overlaps = BTreeSet::<(String, String)>::new();
@@ -2425,15 +3791,21 @@ fn process_touch_events(
 
     let (began, ended) = {
         let mut st = state_rc.borrow_mut();
-        let began: Vec<(String, String)> = new_overlaps
+        let mut began: Vec<(String, String)> = new_overlaps
             .difference(&st.active_touches)
             .cloned()
             .collect();
-        let ended: Vec<(String, String)> = st
+        let mut ended: Vec<(String, String)> = st
             .active_touches
             .difference(&new_overlaps)
             .cloned()
             .collect();
+        for pair in substep_contacts {
+            if !st.active_touches.contains(pair) && !new_overlaps.contains(pair) {
+                began.push(pair.clone());
+                ended.push(pair.clone());
+            }
+        }
         st.active_touches = new_overlaps;
         (began, ended)
     };
@@ -2847,7 +4219,8 @@ fn estimate_part_mass(ctx: &world::WorldRef, id: &str, size: [f64; 3]) -> f64 {
     if let Some(m) = read_number(ctx, id, "Mass").filter(|m| *m > 0.0) {
         return m;
     }
-    (size[0] * size[1] * size[2] * 0.7).max(0.1)
+    let density = read_surface_props(ctx, id).density;
+    (size[0] * size[1] * size[2] * density).max(0.1)
 }
 
 fn compute_humanoid_foot_clearance(ctx: &world::WorldRef, hid: &str, char_id: &str) -> f64 {
@@ -3206,8 +4579,66 @@ fn non_zero_vec3(v: [f64; 3]) -> bool {
 }
 
 #[inline]
+fn add3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+#[inline]
+fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+#[inline]
+fn scale3(v: [f64; 3], s: f64) -> [f64; 3] {
+    [v[0] * s, v[1] * s, v[2] * s]
+}
+
+#[inline]
+fn len3(v: [f64; 3]) -> f64 {
+    (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
+}
+
+#[inline]
 fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[inline]
+fn col0(r: &[f64; 9]) -> [f64; 3] {
+    [r[0], r[3], r[6]]
+}
+
+#[inline]
+fn col1(r: &[f64; 9]) -> [f64; 3] {
+    [r[1], r[4], r[7]]
+}
+
+#[inline]
+fn hinge_angle_rad(r0: &[f64; 9], r1: &[f64; 9]) -> f64 {
+    let x0 = normalize3(col0(r0));
+    let y0 = normalize3(col1(r0));
+    let z0 = cross3(x0, y0);
+    let y1 = col1(r1);
+    let s = dot3(y1, z0);
+    let c = dot3(y1, y0);
+    if s.abs() < 1.0e-12 && c.abs() < 1.0e-12 {
+        0.0
+    } else {
+        s.atan2(c)
+    }
+}
+
+#[inline]
+fn wrap_pi(angle: f64) -> f64 {
+    if !angle.is_finite() {
+        return 0.0;
+    }
+    let two_pi = std::f64::consts::TAU;
+    let mut a = (angle + std::f64::consts::PI).rem_euclid(two_pi) - std::f64::consts::PI;
+    if a <= -std::f64::consts::PI {
+        a += two_pi;
+    }
+    a
 }
 
 #[inline]
@@ -3927,5 +5358,336 @@ mod tests {
             "expected < 5 µs idle step_auto, got {:.3} µs",
             per_call * 1.0e6
         );
+    }
+
+    #[test]
+    fn spring_rope_and_rod_constraints_enforce_forces_limits_and_lengths() {
+        let (lua, ctx, sched) = setup_world(vec![]);
+        lua.load(
+            r#"
+            workspace.Gravity = 0
+
+            -- 1. SpringConstraint pulls stretched part to FreeLength with damping + LimitsEnabled
+            local s_anchor = Instance.new("Part", workspace)
+            s_anchor.Name = "SpringAnchor"
+            s_anchor.Anchored = true
+            s_anchor.CanCollide = false
+            s_anchor.CFrame = CFrame.new(0, 20, 0)
+            local sa0 = Instance.new("Attachment", s_anchor)
+
+            local s_bob = Instance.new("Part", workspace)
+            s_bob.Name = "SpringBob"
+            s_bob.Anchored = false
+            s_bob.CanCollide = false
+            s_bob.Size = Vector3.new(2, 2, 2)
+            s_bob.CFrame = CFrame.new(12, 20, 0)
+            local sa1 = Instance.new("Attachment", s_bob)
+
+            local spring = Instance.new("SpringConstraint", s_bob)
+            spring.Attachment0 = sa0
+            spring.Attachment1 = sa1
+            spring.FreeLength = 4
+            spring.Stiffness = 400
+            spring.Damping = 45
+            spring.MaxForce = 1e6
+            spring.LimitsEnabled = true
+            spring.MinLength = 2
+            spring.MaxLength = 9
+
+            -- 2. RopeConstraint allows slack < Length, clamps > Length with Restitution bounce
+            local rope_anchor = Instance.new("Part", workspace)
+            rope_anchor.Anchored = true
+            rope_anchor.CanCollide = false
+            rope_anchor.CFrame = CFrame.new(0, 40, 20)
+            local ra0 = Instance.new("Attachment", rope_anchor)
+
+            local rope_bob = Instance.new("Part", workspace)
+            rope_bob.Name = "RopeBob"
+            rope_bob.Anchored = false
+            rope_bob.CanCollide = false
+            rope_bob.Size = Vector3.new(2, 2, 2)
+            rope_bob.CFrame = CFrame.new(0, 32, 20) -- dist = 8 > Length 5
+            rope_bob.AssemblyLinearVelocity = Vector3.new(0, -20, 0)
+            local ra1 = Instance.new("Attachment", rope_bob)
+
+            local rope = Instance.new("RopeConstraint", rope_bob)
+            rope.Attachment0 = ra0
+            rope.Attachment1 = ra1
+            rope.Length = 5
+            rope.Restitution = 0.5
+
+            -- 3. RodConstraint enforces exact Length whether stretched or compressed
+            local rod_a = Instance.new("Part", workspace)
+            rod_a.Name = "RodA"
+            rod_a.Anchored = false
+            rod_a.CanCollide = false
+            rod_a.Size = Vector3.new(2, 2, 2)
+            rod_a.CFrame = CFrame.new(0, 20, -20)
+            local rda0 = Instance.new("Attachment", rod_a)
+
+            local rod_b = Instance.new("Part", workspace)
+            rod_b.Name = "RodB"
+            rod_b.Anchored = false
+            rod_b.CanCollide = false
+            rod_b.Size = Vector3.new(2, 2, 2)
+            rod_b.CFrame = CFrame.new(2, 20, -20) -- compressed to 2 < Length 6
+            local rda1 = Instance.new("Attachment", rod_b)
+
+            local rod = Instance.new("RodConstraint", rod_a)
+            rod.Attachment0 = rda0
+            rod.Attachment1 = rda1
+            rod.Length = 6
+        "#,
+        )
+        .exec()
+        .unwrap();
+
+        // First frame immediately clamps Spring MaxLength (9), Rope Length (5) with bounce (+10 Y), and Rod Length (6)!
+        pump_frames(&lua, &ctx, &sched, 1, 1.0 / 60.0);
+        lua.load(
+            r#"
+            assert(workspace.SpringBob.Position.X <= 9.01, tostring(workspace.SpringBob.Position))
+            local rope_dist = (workspace.RopeBob.Position - Vector3.new(0, 40, 20)).Magnitude
+            assert(math.abs(rope_dist - 5.0) < 1e-3, tostring(rope_dist))
+            assert(workspace.RopeBob.AssemblyLinearVelocity.Y > 8.0, tostring(workspace.RopeBob.AssemblyLinearVelocity))
+            local rod_dist = (workspace.RodB.Position - workspace.RodA.Position).Magnitude
+            assert(math.abs(rod_dist - 6.0) < 1e-3, tostring(rod_dist))
+        "#,
+        )
+        .exec()
+        .unwrap();
+
+        // Pump 90 more frames: damped Spring settles cleanly at FreeLength = 4.0!
+        pump_frames(&lua, &ctx, &sched, 90, 1.0 / 60.0);
+        lua.load(
+            r#"
+            assert(math.abs(workspace.SpringBob.Position.X - 4.0) < 0.05, tostring(workspace.SpringBob.Position))
+            assert(math.abs(workspace.SpringBob.SpringConstraint.CurrentLength - 4.0) < 0.05)
+            local rod_dist = (workspace.RodB.Position - workspace.RodA.Position).Magnitude
+            assert(math.abs(rod_dist - 6.0) < 1e-3)
+        "#,
+        )
+        .exec()
+        .unwrap();
+    }
+
+    #[test]
+    fn hinge_and_prismatic_constraints_drive_motors_servos_and_limits() {
+        let (lua, ctx, sched) = setup_world(vec![]);
+        lua.load(
+            r#"
+            -- 1. HingeConstraint Motor + Servo + Limits
+            local post = Instance.new("Part", workspace)
+            post.Anchored = true
+            post.CanCollide = false
+            post.CFrame = CFrame.new(0, 25, 0)
+            local ha0 = Instance.new("Attachment", post)
+
+            local wheel = Instance.new("Part", workspace)
+            wheel.Name = "Wheel"
+            wheel.Anchored = false
+            wheel.CanCollide = false
+            wheel.Size = Vector3.new(2, 4, 4)
+            wheel.CFrame = CFrame.new(0, 25, 0)
+            local ha1 = Instance.new("Attachment", wheel)
+
+            local hinge = Instance.new("HingeConstraint", post)
+            hinge.Attachment0 = ha0
+            hinge.Attachment1 = ha1
+            hinge.ActuatorType = Enum.ActuatorType.Motor
+            hinge.MotorMaxTorque = 1e6
+            hinge.AngularVelocity = 4.0
+
+            -- 2. PrismaticConstraint Servo + Limits along +X
+            local rail = Instance.new("Part", workspace)
+            rail.Anchored = true
+            rail.CanCollide = false
+            rail.CFrame = CFrame.new(0, 15, 25)
+            local pa0 = Instance.new("Attachment", rail)
+
+            local carriage = Instance.new("Part", workspace)
+            carriage.Name = "Carriage"
+            carriage.Anchored = false
+            carriage.CanCollide = false
+            carriage.Size = Vector3.new(2, 2, 2)
+            carriage.CFrame = CFrame.new(0, 15, 25)
+            local pa1 = Instance.new("Attachment", carriage)
+
+            local prism = Instance.new("PrismaticConstraint", rail)
+            prism.Name = "Slider"
+            prism.Attachment0 = pa0
+            prism.Attachment1 = pa1
+            prism.ActuatorType = Enum.ActuatorType.Servo
+            prism.ServoMaxForce = 1e6
+            prism.Speed = 25
+            prism.TargetPosition = 8
+            prism.LimitsEnabled = true
+            prism.LowerLimit = -2
+            prism.UpperLimit = 6
+        "#,
+        )
+        .exec()
+        .unwrap();
+
+        pump_frames(&lua, &ctx, &sched, 35, 1.0 / 60.0);
+        lua.load(
+            r#"
+            -- Wheel stayed pinned at (0, 25, 0) against gravity and spun around X!
+            assert((workspace.Wheel.Position - Vector3.new(0, 25, 0)).Magnitude < 1e-3)
+            assert(math.abs(workspace.Wheel.AssemblyAngularVelocity.X - 4.0) < 0.05)
+
+            -- Carriage slid along +X without sagging in Y/Z and stopped at UpperLimit = 6!
+            assert(math.abs(workspace.Carriage.Position.X - 6.0) < 0.05, tostring(workspace.Carriage.Position))
+            assert(math.abs(workspace.Carriage.Position.Y - 15.0) < 1e-3)
+            assert(math.abs(workspace.Carriage.Position.Z - 25.0) < 1e-3)
+
+            -- Switch Hinge to Servo with TargetAngle = 60 clamped by UpperAngle = 45, and Prismatic to Motor (-10)
+            local hinge = workspace:FindFirstChildWhichIsA("HingeConstraint", true)
+            hinge.ActuatorType = Enum.ActuatorType.Servo
+            hinge.ServoMaxTorque = 1e6
+            hinge.AngularSpeed = 20
+            hinge.LimitsEnabled = true
+            hinge.LowerAngle = -30
+            hinge.UpperAngle = 45
+            hinge.TargetAngle = 60
+
+            local slider = workspace:FindFirstChild("Slider", true)
+            slider.ActuatorType = Enum.ActuatorType.Motor
+            slider.MotorMaxForce = 1e6
+            slider.Velocity = -20
+        "#,
+        )
+        .exec()
+        .unwrap();
+
+        pump_frames(&lua, &ctx, &sched, 45, 1.0 / 60.0);
+        lua.load(
+            r#"
+            local hinge = workspace:FindFirstChildWhichIsA("HingeConstraint", true)
+            assert(math.abs(hinge.CurrentAngle - 45.0) < 1.0, tostring(hinge.CurrentAngle))
+            assert(math.abs(workspace.Carriage.Position.X - (-2.0)) < 0.05, tostring(workspace.Carriage.Position))
+        "#,
+        )
+        .exec()
+        .unwrap();
+    }
+
+    #[test]
+    fn custom_physical_properties_bounce_friction_dynamic_collisions_no_collision_and_void_height() {
+        let (lua, ctx, sched) = setup_world(vec![json!({
+            "id": "server_void_part",
+            "class_name": "Part",
+            "name": "ServerVoidPart",
+            "parent": "ws",
+            "server_owned": true,
+            "properties": {
+                "Anchored": false,
+                "CanCollide": false,
+                "Size": {"$vector3": [2.0, 2.0, 2.0]},
+                "CFrame": {"$cframe": {"position": [0.0, -600.0, 0.0], "rotation": [1,0,0,0,1,0,0,0,1]}}
+            }
+        })]);
+
+        lua.load(
+            r#"
+            setphysicsenabled(true)
+            workspace.FallenPartsDestroyHeight = -50
+
+            -- 1. Bouncy ball (Elasticity = 0.9) vs dull ball (Elasticity = 0.0) dropped from Y = 11
+            local bouncy = Instance.new("Part", workspace)
+            bouncy.Name = "BouncyBall"
+            bouncy.Anchored = false
+            bouncy.Size = Vector3.new(2, 2, 2)
+            bouncy.CFrame = CFrame.new(-20, 11, 0)
+            bouncy.CustomPhysicalProperties = PhysicalProperties.new(1.0, 0.3, 0.9)
+
+            -- 2. Ice slider (Friction = 0.0) vs Rubber slider (Friction = 2.0) on Baseplate (Y = 1)
+            local ice = Instance.new("Part", workspace)
+            ice.Name = "IceBlock"
+            ice.Anchored = false
+            ice.Size = Vector3.new(2, 2, 2)
+            ice.CFrame = CFrame.new(0, 1, -30)
+            ice.CustomPhysicalProperties = PhysicalProperties.new(1.0, 0.0, 0.0)
+            ice.AssemblyLinearVelocity = Vector3.new(20, 0, 0)
+
+            local rubber = Instance.new("Part", workspace)
+            rubber.Name = "RubberBlock"
+            rubber.Anchored = false
+            rubber.Size = Vector3.new(2, 2, 2)
+            rubber.CFrame = CFrame.new(0, 1, -40)
+            rubber.CustomPhysicalProperties = PhysicalProperties.new(1.0, 2.0, 0.0)
+            rubber.AssemblyLinearVelocity = Vector3.new(20, 0, 0)
+
+            -- 3. Dynamic Part-vs-Part elastic collision (CueBall -> TargetBall) + Touched signal
+            dyn_touches = 0
+            local cue = Instance.new("Part", workspace)
+            cue.Name = "CueBall"
+            cue.Anchored = false
+            cue.Size = Vector3.new(2, 2, 2)
+            cue.CFrame = CFrame.new(-5, 1, 30)
+            cue.CustomPhysicalProperties = PhysicalProperties.new(1.0, 0.0, 1.0)
+            cue.AssemblyLinearVelocity = Vector3.new(24, 0, 0)
+            cue.Touched:Connect(function(other)
+                if other.Name == "TargetBall" then dyn_touches += 1 end
+            end)
+
+            local target = Instance.new("Part", workspace)
+            target.Name = "TargetBall"
+            target.Anchored = false
+            target.Size = Vector3.new(2, 2, 2)
+            target.CFrame = CFrame.new(2, 1, 30)
+            target.CustomPhysicalProperties = PhysicalProperties.new(1.0, 0.0, 1.0)
+
+            -- 4. NoCollisionConstraint lets GhostA pass straight through GhostB
+            local ga = Instance.new("Part", workspace)
+            ga.Name = "GhostA"
+            ga.Anchored = false
+            ga.Size = Vector3.new(2, 2, 2)
+            ga.CFrame = CFrame.new(-5, 1, 45)
+            ga.CustomPhysicalProperties = PhysicalProperties.new(1.0, 0.0, 0.0)
+            ga.AssemblyLinearVelocity = Vector3.new(30, 0, 0)
+
+            local gb = Instance.new("Part", workspace)
+            gb.Name = "GhostB"
+            gb.Anchored = false
+            gb.Size = Vector3.new(2, 2, 2)
+            gb.CFrame = CFrame.new(2, 1, 45)
+            gb.CustomPhysicalProperties = PhysicalProperties.new(1.0, 0.0, 0.0)
+
+            local ncc = Instance.new("NoCollisionConstraint", ga)
+            ncc.Part0 = ga
+            ncc.Part1 = gb
+
+            -- 5. Debris spawned off Baseplate falls below FallenPartsDestroyHeight (-50) and gets destroyed!
+            local debris = Instance.new("Part", workspace)
+            debris.Name = "VoidDebris"
+            debris.Anchored = false
+            debris.CanCollide = false
+            debris.CFrame = CFrame.new(400, -40, 400)
+            debris.AssemblyLinearVelocity = Vector3.new(0, -40, 0)
+        "#,
+        )
+        .exec()
+        .unwrap();
+
+        // After 28 frames (~0.467s), BouncyBall hit Baseplate around 0.32s and rebounded high above Y = 5!
+        pump_frames(&lua, &ctx, &sched, 28, 1.0 / 60.0);
+        lua.load(
+            r#"
+            assert(workspace.BouncyBall.Position.Y > 5.0, "expected bounce > 5, got " .. tostring(workspace.BouncyBall.Position.Y))
+            assert(workspace.IceBlock.Position.X > 8.5, tostring(workspace.IceBlock.Position.X))
+            assert(workspace.RubberBlock.Position.X < 1.0 and math.abs(workspace.RubberBlock.AssemblyLinearVelocity.X) < 1e-3)
+            assert(dyn_touches >= 1, "expected CueBall.Touched to fire on TargetBall")
+            assert(workspace.TargetBall.Position.X > 5.0, tostring(workspace.TargetBall.Position.X))
+            -- GhostA passed clean through GhostB at X = 2 without moving GhostB!
+            assert(workspace.GhostA.Position.X > 7.0, tostring(workspace.GhostA.Position.X))
+            assert(math.abs(workspace.GhostB.Position.X - 2.0) < 1e-3, tostring(workspace.GhostB.Position.X))
+            -- VoidDebris fell below -50 and was destroyed, while server_owned ServerVoidPart stayed untouched!
+            assert(workspace:FindFirstChild("VoidDebris") == nil)
+            assert(workspace:FindFirstChild("ServerVoidPart") ~= nil)
+        "#,
+        )
+        .exec()
+        .unwrap();
     }
 }

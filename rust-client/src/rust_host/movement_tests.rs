@@ -29,6 +29,9 @@ fn fixture() -> WorldRef {
 fn runtime() -> (Lua, WorldRef) {
     let lua = Lua::new();
     let world = fixture();
+    // Signal handlers run as scheduler threads.
+    let sched = std::rc::Rc::new(std::cell::RefCell::new(super::super::scheduler::Scheduler::new()));
+    super::super::scheduler::install(&lua, &sched).unwrap();
     signals::install(&lua, &world).unwrap();
     world::install(&lua, &world).unwrap();
     numeric::install(&lua).unwrap();
@@ -414,8 +417,12 @@ fn actor_intent_allowance_rejects_jump_before_property_mutation() {
 #[test]
 fn tool_lifecycle_signals_local_mouse_cas_and_grip_basis_sync() {
     let (lua, _world) = runtime();
-    lua.load(
+    // Roblox runs event handlers deferred, at the next resumption point, so
+    // the script yields once (settle) before checking what its handlers saw.
+    let script: mlua::Function = lua.load(
         r#"
+        return function()
+        local function settle() task.wait() end
         local cas = game:GetService("ContextActionService")
         local lp = game:GetService("Players").LocalPlayer
         local char = lp.Character
@@ -463,14 +470,18 @@ fn tool_lifecycle_signals_local_mouse_cas_and_grip_basis_sync() {
         tool.Deactivated:Connect(function() deactivated += 1 end)
 
         tool:Activate()
+        settle()
         assert(activated == 1)
         tool.Enabled = false
         tool:Activate()
+        settle()
         assert(activated == 1) -- suppressed while disabled
         tool:Deactivate()
+        settle()
         assert(deactivated == 1)
         tool.Enabled = true
         tool:Activate()
+        settle()
         assert(activated == 2)
 
         -- Equipping & Unequipping via EquipTool, UnequipTools, and direct Parent assignment
@@ -494,12 +505,14 @@ fn tool_lifecycle_signals_local_mouse_cas_and_grip_basis_sync() {
 
         hum:EquipTool(tool)
         assert(tool.Parent == char)
+        settle()
         assert(equippedCount == 1 and unequippedCount == 0)
         assert(typeof(lastMouse) == "Instance" and lastMouse.ClassName == "PlayerMouse")
         assert(#casEquipped == 1 and casEquipped[1] == tool and #casUnequipped == 0)
 
         hum:UnequipTools()
         assert(tool.Parent == nil)
+        settle()
         assert(equippedCount == 1 and unequippedCount == 1)
         assert(#casUnequipped == 1 and casUnequipped[1] == tool)
 
@@ -507,21 +520,39 @@ fn tool_lifecycle_signals_local_mouse_cas_and_grip_basis_sync() {
         local npc = Instance.new("Model", workspace)
         local npcHum = Instance.new("Humanoid", npc)
         tool.Parent = npc
+        settle()
         assert(equippedCount == 2 and lastMouse == nil)
         assert(#casEquipped == 1)
         npcHum:UnequipTools()
+        settle()
         assert(unequippedCount == 2 and #casUnequipped == 1)
 
         -- Direct Parent into LocalPlayer.Character fires both Equipped(mouse) and LocalToolEquipped
         tool.Parent = char
+        settle()
         assert(equippedCount == 3 and typeof(lastMouse) == "Instance")
         assert(#casEquipped == 2)
         tool.Parent = workspace
+        settle()
         assert(unequippedCount == 3 and #casUnequipped == 2)
+        done = true
+        end
         "#,
     )
-    .exec()
+    .eval()
     .unwrap();
+    let sched = lua.app_data_ref::<super::super::scheduler::SchedulerRef>().unwrap().clone();
+    super::super::scheduler::enqueue(&lua, script, mlua::MultiValue::new()).unwrap();
+    for _ in 0..200 {
+        let report = super::super::scheduler::step(&lua, &sched, std::time::Instant::now(), std::time::Duration::from_millis(50));
+        if lua.globals().get::<bool>("done").unwrap_or(false) {
+            break;
+        }
+        if let Some(error) = report.errors.first() {
+            panic!("tool lifecycle script failed: {error}");
+        }
+    }
+    assert!(lua.globals().get::<bool>("done").unwrap_or(false), "tool lifecycle script finished");
 }
 
 #[test]

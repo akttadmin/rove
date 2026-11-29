@@ -6503,6 +6503,7 @@ pub(crate) mod terrain_voxels {
     }
 }
 
+#[allow(unused_imports)]
 pub(crate) use terrain_voxels::{terrain_has_sparse_voxels, terrain_solid_aabb_near};
 
 pub fn install(_lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {

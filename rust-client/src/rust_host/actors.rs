@@ -2328,10 +2328,13 @@ pub(super) fn step_with_received(
         if !journal.is_empty() {
             let root_cursor = root_world.borrow().effects.get("mutations")
                 .and_then(Json::as_array).map_or(0, Vec::len);
+            // Clone the handle so the actor isn't borrowed for the whole match
+            // (the Ok arm updates it).
+            let actor_world = actor.borrow().world.clone();
             match super::actor_shadow::merge_actor_journal_traced(
                 root_lua,
                 root_world,
-                &actor.borrow().world,
+                &actor_world,
                 actor_id,
                 &journal,
                 has_movement,

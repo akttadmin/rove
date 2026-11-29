@@ -4119,48 +4119,10 @@ pub fn set_property(
     key: &str,
     value: Json,
 ) -> mlua::Result<()> {
-    // A Tool moving into or out of a character equips or unequips it, which
-    // is how Roblox raises Tool.Equipped / Tool.Unequipped (EquipTool and
-    // UnequipTools work by reparenting too).
-    let tool_before = (key == "Parent" && is_a(ctx, id, "Tool"))
-        .then(|| ctx.borrow().nodes.parent(id).flatten());
-    set_property_value(lua, ctx, id, key, value)?;
-    if let Some(old_parent) = tool_before {
-        let new_parent = ctx.borrow().nodes.parent(id).flatten();
-        if old_parent != new_parent {
-            if old_parent.as_deref().is_some_and(|p| is_character(ctx, p)) {
-                super::signals::fire(lua, ctx, id, "Unequipped", MultiValue::new())?;
-            }
-            if new_parent.as_deref().is_some_and(|p| is_character(ctx, p)) {
-                let mouse = local_mouse_for(lua, ctx, new_parent.as_deref().unwrap_or_default());
-                super::signals::fire(lua, ctx, id, "Equipped", MultiValue::from_vec(vec![mouse]))?;
-            }
-        }
-    }
-    Ok(())
+    set_property_value(lua, ctx, id, key, value)
 }
 
-/// A Model with a live Humanoid directly inside it.
-fn is_character(ctx: &WorldRef, id: &str) -> bool {
-    is_a(ctx, id, "Model")
-        && children(ctx, id)
-            .iter()
-            .any(|child| is_a(ctx, child, "Humanoid") && ctx.borrow().nodes.is_live(child))
-}
 
-/// The local player's Mouse when `character` is theirs; nil otherwise.
-fn local_mouse_for(lua: &Lua, ctx: &WorldRef, character: &str) -> Value {
-    let Ok(character_value) = instance(lua, ctx, character) else {
-        return Value::Nil;
-    };
-    let lookup = lua.load(
-        "local character = ... local player = game:GetService('Players').LocalPlayer \
-         if player and player.Character == character then return player:GetMouse() end",
-    );
-    lookup
-        .call::<Value>(character_value)
-        .unwrap_or(Value::Nil)
-}
 
 fn set_property_value(
     lua: &Lua,
@@ -7379,29 +7341,7 @@ fn enum_value(lua: &Lua, ctx: &WorldRef, kind: &str, value: u32) -> mlua::Result
     Ok(MultiValue::from_vec(vec![value_from_json(lua, ctx, &json!({"$enum": {"type": kind, "value": value}}))?]))
 }
 
-/// Accessories the character is wearing (Accessory and legacy Hat).
-fn humanoid_get_accessories(lua: &Lua, ctx: &WorldRef, id: &str, _: MultiValue) -> mlua::Result<MultiValue> {
-    let table = lua.create_table()?;
-    if let Some(character) = humanoid_character(ctx, id) {
-        for child in children(ctx, &character) {
-            if ctx.borrow().nodes.is_live(&child) && is_a(ctx, &child, "Accoutrement") {
-                table.push(instance(lua, ctx, &child)?)?;
-            }
-        }
-    }
-    Ok(MultiValue::from_vec(vec![Value::Table(table)]))
-}
 
-fn humanoid_remove_accessories(lua: &Lua, ctx: &WorldRef, id: &str, _: MultiValue) -> mlua::Result<MultiValue> {
-    if let Some(character) = humanoid_character(ctx, id) {
-        for child in children(ctx, &character) {
-            if ctx.borrow().nodes.is_live(&child) && is_a(ctx, &child, "Accoutrement") {
-                destroy_instance(lua, ctx, &child)?;
-            }
-        }
-    }
-    Ok(MultiValue::new())
-}
 
 /// Enum.Limb for an R6 or R15 body part of this character; Unknown otherwise.
 fn humanoid_get_limb(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
@@ -7476,45 +7416,7 @@ fn arg_number(args: &[Value], index: usize, method: &str) -> mlua::Result<f64> {
     }
 }
 
-/// A purchase prompt with no window to show: it behaves as if the player
-/// closed it, so the matching ...Finished event fires with "not purchased"
-/// and scripts waiting on it carry on.
-fn purchase_prompt(
-    lua: &Lua,
-    ctx: &WorldRef,
-    id: &str,
-    args: MultiValue,
-    method: &str,
-    finished: &str,
-    user_id_first: bool,
-) -> mlua::Result<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
-    let player = arg_instance(&args, 0, method)?;
-    if !is_a(ctx, &player, "Player") {
-        return Err(mlua::Error::RuntimeError(format!("{method} expects a Player")));
-    }
-    let item = arg_number(&args, 1, method)?;
-    let who = if user_id_first {
-        value_from_json(lua, ctx, &get_property(ctx, &player, "UserId").unwrap_or(json!(0)))?
-    } else {
-        instance(lua, ctx, &player)?
-    };
-    super::signals::fire(lua, ctx, id, finished, MultiValue::from_vec(vec![who, Value::Number(item), Value::Boolean(false)]))?;
-    Ok(MultiValue::new())
-}
 
-fn mps_prompt_game_pass(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
-    purchase_prompt(lua, ctx, id, args, "PromptGamePassPurchase", "PromptGamePassPurchaseFinished", false)
-}
-fn mps_prompt_product(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
-    purchase_prompt(lua, ctx, id, args, "PromptProductPurchase", "PromptProductPurchaseFinished", true)
-}
-fn mps_prompt_asset(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
-    purchase_prompt(lua, ctx, id, args, "PromptPurchase", "PromptPurchaseFinished", false)
-}
-fn mps_prompt_bundle(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
-    purchase_prompt(lua, ctx, id, args, "PromptBundlePurchase", "PromptBundlePurchaseFinished", false)
-}
 fn mps_prompt_subscription(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlua::Result<MultiValue> {
     // Subscription ids are strings ("EXP-..."); the Finished event passes it back.
     let list: Vec<Value> = args.into_iter().collect();
@@ -7530,22 +7432,10 @@ fn mps_prompt_subscription(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue
     Ok(MultiValue::new())
 }
 
-fn tool_activate(lua: &Lua, ctx: &WorldRef, id: &str, _: MultiValue) -> mlua::Result<MultiValue> {
-    super::signals::fire(lua, ctx, id, "Activated", MultiValue::new())?;
-    Ok(MultiValue::new())
-}
-fn tool_deactivate(lua: &Lua, ctx: &WorldRef, id: &str, _: MultiValue) -> mlua::Result<MultiValue> {
-    super::signals::fire(lua, ctx, id, "Deactivated", MultiValue::new())?;
-    Ok(MultiValue::new())
-}
 
 #[derive(Default)]
 struct CameraRolls(HashMap<(usize, String), f64>);
 
-fn camera_render_cframe(lua: &Lua, ctx: &WorldRef, id: &str, _: MultiValue) -> mlua::Result<MultiValue> {
-    let cframe = get_property(ctx, id, "CFrame")?;
-    Ok(MultiValue::from_vec(vec![value_from_json(lua, ctx, &cframe)?]))
-}
 fn camera_get_roll(lua: &Lua, ctx: &WorldRef, id: &str, _: MultiValue) -> mlua::Result<MultiValue> {
     let roll = lua
         .app_data_ref::<CameraRolls>()
@@ -7563,19 +7453,6 @@ fn camera_set_roll(lua: &Lua, ctx: &WorldRef, id: &str, args: MultiValue) -> mlu
         rolls.0.insert((world_identity(ctx), id.to_owned()), roll);
     }
     Ok(MultiValue::new())
-}
-fn camera_parts_obscuring(lua: &Lua, _: &WorldRef, _: &str, args: MultiValue) -> mlua::Result<MultiValue> {
-    let args: Vec<Value> = args.into_iter().collect();
-    for (index, name) in [(0, "castPoints"), (1, "ignoreList")] {
-        if !matches!(args.get(index), Some(Value::Table(_))) {
-            return Err(mlua::Error::RuntimeError(format!(
-                "invalid argument #{} to 'GetPartsObscuringTarget' ({name} must be a table)",
-                index + 1
-            )));
-        }
-    }
-    // Nothing is drawn, so nothing is in the way of the camera.
-    Ok(MultiValue::from_vec(vec![Value::Table(lua.create_table()?)]))
 }
 fn camera_zoom_to_extents(_: &Lua, _: &WorldRef, _: &str, _: MultiValue) -> mlua::Result<MultiValue> {
     Ok(MultiValue::new())
@@ -7659,17 +7536,9 @@ fn register_server_only_methods(ctx: &WorldRef) {
 
 fn register_effect_methods(ctx: &WorldRef) {
     register_server_only_methods(ctx);
-    register_method_if_missing(ctx, "MarketplaceService", "PromptGamePassPurchase", mps_prompt_game_pass);
-    register_method_if_missing(ctx, "MarketplaceService", "PromptProductPurchase", mps_prompt_product);
-    register_method_if_missing(ctx, "MarketplaceService", "PromptPurchase", mps_prompt_asset);
-    register_method_if_missing(ctx, "MarketplaceService", "PromptBundlePurchase", mps_prompt_bundle);
     register_method_if_missing(ctx, "MarketplaceService", "PromptSubscriptionPurchase", mps_prompt_subscription);
-    register_method_if_missing(ctx, "Tool", "Activate", tool_activate);
-    register_method_if_missing(ctx, "Tool", "Deactivate", tool_deactivate);
-    register_method_if_missing(ctx, "Camera", "GetRenderCFrame", camera_render_cframe);
     register_method_if_missing(ctx, "Camera", "GetRoll", camera_get_roll);
     register_method_if_missing(ctx, "Camera", "SetRoll", camera_set_roll);
-    register_method_if_missing(ctx, "Camera", "GetPartsObscuringTarget", camera_parts_obscuring);
     register_method_if_missing(ctx, "Camera", "ZoomToExtents", camera_zoom_to_extents);
     // A headless client has no gamepads, sensors or on-screen keyboard.
     register_method_if_missing(ctx, "UserInputService", "GetConnectedGamepads", empty_list);
@@ -7679,8 +7548,6 @@ fn register_effect_methods(ctx: &WorldRef) {
     register_method_if_missing(ctx, "UserInputService", "GamepadSupports", always_false);
     register_method_if_missing(ctx, "UserInputService", "GetImageForKeyCode", empty_string);
     register_method_if_missing(ctx, "UserInputService", "GetStringForKeyCode", uis_string_for_keycode);
-    register_method_if_missing(ctx, "Humanoid", "GetAccessories", humanoid_get_accessories);
-    register_method_if_missing(ctx, "Humanoid", "RemoveAccessories", humanoid_remove_accessories);
     register_method_if_missing(ctx, "Humanoid", "GetLimb", humanoid_get_limb);
     register_method_if_missing(ctx, "Humanoid", "GetBodyPartR15", humanoid_get_body_part_r15);
     register_method_if_missing(ctx, "ParticleEmitter", "Emit", emitter_emit);
@@ -7690,10 +7557,7 @@ fn register_effect_methods(ctx: &WorldRef) {
     register_method_if_missing(ctx, "Trail", "Clear", effect_clear);
 }
 
-// Group, ownership, product, user and badge lookups from Roblox's public web
-// APIs (kept beside world.rs so mod.rs stays untouched).
-#[path = "web_lookup.rs"]
-pub(crate) mod web_lookup;
+use super::web_lookup;
 
 pub fn install(lua: &Lua, ctx: &WorldRef) -> mlua::Result<()> {
     lua.set_app_data(Rc::downgrade(ctx));

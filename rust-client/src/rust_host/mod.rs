@@ -67,6 +67,7 @@ pub mod values;
 pub mod property_map;
 pub mod small_map;
 pub mod world;
+pub(crate) mod web_lookup;
 pub(crate) mod world_aliases;
 
 pub fn install_bindings(lua: &mlua::Lua, ctx: &world::WorldRef) -> mlua::Result<()> {

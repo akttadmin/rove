@@ -573,7 +573,8 @@ fn run_on_actor_works_in_standalone_bindings_and_session_with_world_sync_and_iso
         }
     }
     assert!(completed, "{final_resp}");
-    assert_eq!(final_resp["values"], json!([1, "parallel-ok"]));
+    assert_eq!(final_resp["values"][0].as_f64(), Some(1.0), "{final_resp}");
+    assert_eq!(final_resp["values"][1], json!("parallel-ok"));
 }
 
 #[test]

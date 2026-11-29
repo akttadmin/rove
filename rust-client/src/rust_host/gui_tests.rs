@@ -1092,6 +1092,7 @@ fn gui_service_screen_resolution_selected_object_and_selection_signals() {
         world::World::from_snapshot(&headless_data, None).unwrap(),
     ));
     super::super::value_types::install(&headless_lua).unwrap();
+    super::super::numeric::install(&headless_lua).unwrap();
     world::install(&headless_lua, &headless_ctx).unwrap();
     install(&headless_lua, &headless_ctx).unwrap();
     let res: [f64; 2] = headless_lua
