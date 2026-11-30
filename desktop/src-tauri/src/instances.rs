@@ -377,6 +377,9 @@ impl Manager {
         // server sent it out of order). Queue it until the object arrives
         // instead of stopping the Luau engine over it.
         command.env("ROVE_TOLERATE_UNKNOWN_SETS", "1");
+        // One stderr line per script HTTP request (no query strings), shown in
+        // the console's debug view.
+        command.env("ROVE_HTTP_LOG", "1");
         // The account's proxy, or none: never inherit one from this app's environment.
         match &inst.proxy {
             Some(proxy) => command.env(crate::socks5::PROXY_ENV, proxy),
@@ -1030,6 +1033,58 @@ mod tests {
         assert!(!view.failed, "{:?}", view.end_reason);
         assert!(view.rejoin_at.is_none());
         assert!(events.lock().unwrap().iter().any(|e| e == "rove://instances"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A script's HttpGet shows up as one debug line (for the console's debug
+    /// view) and never carries the query string, where loaders put keys.
+    #[test]
+    fn script_http_requests_are_logged_for_the_debug_view_without_keys() {
+        let Some(worker) = worker() else {
+            eprintln!("no rove-session-worker build; skipping");
+            return;
+        };
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let server = thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(_) if std::time::Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+                    Err(_) => return,
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            let mut request = [0u8; 4096];
+            let _ = stream.read(&mut request);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\nConnection: close\r\n\r\nprint('loaded')");
+        });
+        let emit: Emit = Arc::new(|_, _| {});
+        let dir = std::env::temp_dir().join(format!("rove-desktop-test-{}", uuid::Uuid::new_v4().simple()));
+        let manager = Manager::new(emit, worker, dir.join("handoff"));
+        let options = LaunchOptions { lightweight: false, physics: true, lua_memory_mib: 32, minutes: 1, auto_rejoin: false, endless: false };
+        let id = manager
+            .spawn(LaunchSpec { account_id: None, label: "sandbox".into(), sandbox: true, place_id: None, job_id: None,
+                private_link: None, game_name: Some("Local sandbox".into()), options }, None, None)
+            .unwrap();
+        wait("Luau readiness", || manager.views().iter().any(|v| v.id == id && v.luau_ready));
+        let url = format!("http://127.0.0.1:{port}/files/AbCdEf0123456789XyZ0123456789abcd/loader.lua?script_key=FAKE_SECRET_KEY");
+        manager.execute(&[id], &format!("local s = game:HttpGet('{url}'); print('got ' .. #s)"));
+        let expected = format!("http GET http://127.0.0.1:{port}/files/AbCdEf…/loader.lua?… → 200 OK · 15 B");
+        wait("the request's debug line", || {
+            manager.logs(Some(id), 500).iter().any(|l| l.level == "debug" && l.text.starts_with(&expected))
+        });
+        wait("the script's print", || manager.logs(Some(id), 500).iter().any(|l| l.text == "got 15"));
+        // The console's echo of the sent script is the user's own text; the
+        // client's own (debug) lines must never repeat a key from a URL.
+        let logs = manager.logs(Some(id), 500);
+        assert!(logs.iter().filter(|l| l.level == "debug").all(|l| !l.text.contains("FAKE_SECRET_KEY")), "a key reached the debug log");
+        manager.stop(&[id]);
+        wait("the client to end", || manager.views().iter().any(|v| v.id == id && v.ended_at.is_some()));
+        server.join().unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }
 }

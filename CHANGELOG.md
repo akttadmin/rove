@@ -2,6 +2,35 @@
 
 newest first. each entry says what changed, how it was tested, and what's still open.
 
+## 2026-11-30: a debug view in the execute console
+
+### added
+
+- **debug** sits next to all / output / errors in the execute console. it shows everything, plus the client's own log, which was always collected but never shown. that log covers engine messages, startup, and now script http requests.
+- **one line per script http request** (`HttpGet`, `request`, …). for example: `http GET https://host/path → 200 OK · 14527 B · 312 ms`, or `→ failed: <why>`.
+  - the worker writes it to stderr only when `ROVE_HTTP_LOG` is set. the desktop app sets it for its clients, so the terminal dashboard stays quiet.
+  - **no keys in the log:** query strings, fragments and logins are dropped. path segments longer than 24 characters keep only their first 6. urls inside error messages are cleaned the same way.
+  - the request code moved into its own `http()` function in `rust-client/src/network.rs`. its behavior didn't change.
+
+### tests
+
+- `rust-client`, written first and seen failing:
+  - the line shows status, size and time.
+  - query strings and fragments are never shown.
+  - token-like path segments are shortened.
+  - errors don't repeat the full url.
+- desktop, end to end with the real worker: a sandbox script's `HttpGet` to a local server shows up as one debug line with the query and token hidden, and no debug line contains the key.
+- results on windows 11:
+  - rust-client lib: 1171 passed
+  - desktop lib: 32 passed
+  - terminal: 61 + 4 passed
+  - `npm run build`: passed
+  - `npx tauri build`: built the app and installer
+
+### known issues / not done
+
+- the console still echoes the script you send, as before. if your script holds a key, so does that echo line.
+- requests the client makes for itself (joining, assets) aren't logged. only script http is.
 ## 2026-11-30: the desktop app runs on windows
 
 ### fixed

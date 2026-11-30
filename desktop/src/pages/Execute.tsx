@@ -10,7 +10,8 @@ import { keys, modKey } from "../lib/platform";
 import { live, useStore } from "../lib/store";
 import type { LogLine, ScriptMeta } from "../lib/types";
 
-type Level = "all" | "output" | "errors";
+// `debug` adds the client's own log: its HTTP requests and engine messages.
+type Level = "all" | "output" | "errors" | "debug";
 
 function loadTabs(): { open: string[]; active: string | null } {
   try {
@@ -257,7 +258,7 @@ function Console() {
   const lines = useMemo(() => {
     const out: LogLine[] = [];
     for (const l of logs) {
-      if (l.level === "debug") continue;
+      if (l.level === "debug" && level !== "debug") continue;
       if (consoleFilter != null && l.instance !== consoleFilter) continue;
       if (level === "output" && !["print", "warn", "result", "error", "input"].includes(l.level)) continue;
       if (level === "errors" && !["error", "warn"].includes(l.level)) continue;
@@ -276,6 +277,7 @@ function Console() {
           <Segmented<Level> value={level} onChange={setLevel} options={[
             { value: "all", label: "all" }, { value: "output", label: "output" },
             { value: "errors", label: <>errors{errors > 0 && <span className="count">{errors}</span>}</> },
+            { value: "debug", label: "debug" },
           ]} />
           <select className="mini-select" value={consoleFilter ?? ""} onChange={(e) => setConsoleFilter(e.target.value ? Number(e.target.value) : null)}>
             <option value="">every client</option>
@@ -307,4 +309,4 @@ function Console() {
   );
 }
 
-const GLYPH: Record<string, string> = { input: "›", print: " ", warn: "!", error: "×", result: "=", notice: "·", job: "·" };
+const GLYPH: Record<string, string> = { input: "›", print: " ", warn: "!", error: "×", result: "=", notice: "·", job: "·", debug: "~" };

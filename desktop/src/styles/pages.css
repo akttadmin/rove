@@ -196,6 +196,7 @@
 .cl.lv-error { background: color-mix(in srgb, var(--red) 5%, transparent); }
 .cl.lv-error .cl-glyph, .cl.lv-error .cl-text { color: var(--red); }
 .cl.lv-notice .cl-text, .cl.lv-job .cl-text { color: var(--faint); }
+.cl.lv-debug .cl-glyph, .cl.lv-debug .cl-text { color: var(--faint); font-size: 11.5px; }
 
 /* ---------- settings ---------- */
 .settings { display: grid; grid-template-columns: 220px minmax(0, 1fr); gap: 28px; align-items: start; }

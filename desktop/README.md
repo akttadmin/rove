@@ -27,7 +27,10 @@ terminal UI uses), so the RAM shown per client is that process's own RSS.
 - **execute**: Monaco editor with Luau highlighting and completions from the
   Roblox API dump (typed member chains, services, enums) plus every global a
   Rove client exposes. Script library with autosave and auto-execute on join,
-  ⌘↵ to run (the selection, if any) in the ticked clients, merged output.
+  ⌘↵ to run (the selection, if any) in the ticked clients, merged output. The
+  console's **debug** view adds the client's own log, including each script
+  HTTP request (method, host and path, status, size, time; never query
+  strings, where keys go).
 - **monitor**: per-client memory over 90 s / 5 min / 15 min, CPU, ping.
 - **settings**: launch defaults, execution, accent colours, cursor, grain,
   reduced motion, vault status, data folder.
