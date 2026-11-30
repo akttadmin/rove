@@ -1,7 +1,6 @@
-# The x86_64 Homebrew rustc/cmake run under Rosetta and cannot dlopen the
-# arm64-only libxcrun. bin/cargo wraps these settings.
-[env]
-CMAKE = "/opt/homebrew/bin/cmake"
+# CMAKE is not set here: cargo's [env] can't be per-platform, and a macOS
+# path breaks every Windows build. On an arm64 Mac whose Homebrew cmake runs
+# under Rosetta ("unable to load libxcrun"), use bin/cargo, which pins it.
 
 [target.x86_64-pc-windows-msvc]
 # ship the CRT with the executable so the download works without extra DLLs.

@@ -74,4 +74,5 @@ Testing conventions in this repo:
 - **One account per worker process.** Per-account settings (cookie, proxy, lightweight mode) are process-wide in the worker. Frontends (desktop `instances.rs`, terminal `backend.rs`) translate them into worker args or env.
 - **Keep frontends in sync.** A desktop IPC change touches `src-tauri/src/lib.rs` (command + `generate_handler!`), `src/lib/types.ts`, the page, and `src/lib/mock.ts` so `npm run dev` keeps working.
 - **Document user-visible behavior** in `docs/` and link it from `README.md` or the component README. User-facing docs here are short and lowercase-casual. Match that voice.
+- **Log every change in `CHANGELOG.md`.** Add a dated entry at the top: what changed, design notes, the tests you added, which suites you ran and their results, anything fixed along the way, and known issues. Put it in the same commit as the change.
 - Commit only when asked. Branch first if you're on `main`.

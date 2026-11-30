@@ -2,6 +2,24 @@
 
 newest first. each entry says what changed, how it was tested, and what's still open.
 
+## 2026-11-29: windows builds no longer need `CMAKE` set
+
+### fixed
+
+- `.cargo/config.toml` forced `CMAKE = "/opt/homebrew/bin/cmake"` on every platform. on windows that path doesn't exist, so building the official luau vm (`rove-runtime-sys`) failed with "the system cannot find the path specified". that broke `build-windows.ps1`, `cargo test` and the windows ci jobs, unless `CMAKE` was set by hand.
+  - the setting is removed. cargo's `[env]` can't be per-platform, so cmake is now found on `PATH` like any other tool.
+  - the arm64-mac workaround (homebrew cmake under rosetta can't load libxcrun) stays where it already lived, in `bin/cargo`. `terminal/run.sh` now pins `/opt/homebrew/bin/cmake` on the mac too, when `CMAKE` isn't already set.
+- the entry below said ci wasn't affected. that was wrong: the windows ci jobs use the same config and don't set `CMAKE`.
+
+### tests
+
+- with `CMAKE` unset and a fresh target dir on windows 11, `rove-runtime-sys` built from scratch and `vm_boundary` passed (8/8).
+- not run: the mac paths (`bin/cargo`, `terminal/run.sh`). there was no mac available.
+
+### process
+
+- `CLAUDE.md` now asks for a `CHANGELOG.md` entry with every change.
+
 ## 2026-11-29: per-account socks5 proxies
 
 ### added
@@ -81,7 +99,7 @@ all suites were run locally on windows 11 (rust 1.92.0, msvc):
 
 ### known issues / not done
 
-- `.cargo/config.toml` sets `CMAKE = "/opt/homebrew/bin/cmake"`, which only exists on macOS. a local windows build of `rove-runtime-sys` fails unless `CMAKE` is set in the environment. this isn't new, and ci isn't affected.
+- ~~`.cargo/config.toml` sets a macos-only `CMAKE`~~: fixed in the entry above.
 - the desktop app is still macos-only.
   - a windows port needs a keyring instead of keychain, a windows handoff-file acl, and bundle targets.
   - on windows today, proxies work through `rove.exe`, the terminal, and `ROVE_PROXY`.

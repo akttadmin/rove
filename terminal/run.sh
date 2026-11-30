@@ -26,6 +26,11 @@ if [ -n "${ROVE_RUST_BIN:-}" ]; then
     RUSTDOC="$ROVE_RUST_BIN/rustdoc"
     PATH="$ROVE_RUST_BIN:$PATH"
     export RUSTC RUSTDOC PATH
+    # an x86_64 cmake under rosetta can't load libxcrun; pin the native one.
+    if [ -z "${CMAKE:-}" ] && [ -x /opt/homebrew/bin/cmake ]; then
+        CMAKE=/opt/homebrew/bin/cmake
+        export CMAKE
+    fi
 elif command -v cargo >/dev/null 2>&1; then
     ROVE_CARGO=$(command -v cargo)
 elif [ -x "$HOME/.cargo/bin/cargo" ]; then
