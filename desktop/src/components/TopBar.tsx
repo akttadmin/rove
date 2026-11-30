@@ -2,6 +2,7 @@ import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useRef, useState } from "react";
 import mark from "../assets/mark.svg";
 import { bytes, mb } from "../lib/format";
+import { keys } from "../lib/platform";
 import { accountLabel, live, useStore } from "../lib/store";
 import type { Page } from "../lib/types";
 import { Avatar, StatusDot } from "./Controls";
@@ -35,7 +36,7 @@ export function TopBar() {
       <Island />
       <nav className="topnav">
         {NAV.map((n) => (
-          <button key={n.page} data-tour={`nav-${n.page}`} aria-current={page === n.page ? "page" : undefined} onClick={() => go(n.page)} title={`⌘${n.key}`}>
+          <button key={n.page} data-tour={`nav-${n.page}`} aria-current={page === n.page ? "page" : undefined} onClick={() => go(n.page)} title={keys(`⌘${n.key}`)}>
             {n.label}
             {page === n.page && <motion.span layoutId="nav-underline" className="underline" transition={{ type: "spring", stiffness: 480, damping: 38 }} />}
           </button>
@@ -46,7 +47,7 @@ export function TopBar() {
           <WizardSprite pose="idle" scale={0.5} />
         </button>
         <button className="kbd-hint" data-tour="palette-hint" onClick={() => setPalette(true)} title="Command menu">
-          ⌘K
+          {keys("⌘K")}
         </button>
         {running.length > 0 ? (
           <button className="topbar-cta danger" onClick={stopAll}>

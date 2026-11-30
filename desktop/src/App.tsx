@@ -4,6 +4,7 @@ import { Cursor } from "./components/Cursor";
 import { Palette } from "./components/Palette";
 import { Toasts } from "./components/Toasts";
 import { NAV, TopBar } from "./components/TopBar";
+import { modKey } from "./lib/platform";
 import { useStore } from "./lib/store";
 import { Accounts } from "./pages/Accounts";
 import { Execute } from "./pages/Execute";
@@ -29,7 +30,7 @@ export function App() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (!e.metaKey) return;
+      if (!modKey(e)) return;
       if (e.key.toLowerCase() === "k") {
         e.preventDefault();
         setPalette(!useStore.getState().palette);

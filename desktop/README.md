@@ -1,6 +1,6 @@
 # Rove desktop
 
-A macOS app for running Rove clients: an encrypted account vault, a smart
+A macOS and Windows app for running Rove clients: an encrypted account vault, a smart
 Play box, batch launching across servers, a public server browser, live
 memory/CPU monitoring, and a Monaco Luau editor that runs scripts in any
 selection of clients. It looks like rove.wtf (same palette, type, window
@@ -44,13 +44,19 @@ including game UDP, and fails rather than going direct. See
 ## Security
 
 - The vault (`vault.bin`) is AES-256-GCM encrypted; its random key lives in
-  the macOS Keychain (`wtf.rove.desktop` / `vault-key`), never on disk.
+  the macOS Keychain or the Windows Credential Manager (`wtf.rove.desktop` /
+  `vault-key`), never on disk.
 - Cookies are only sent to `*.roblox.com`. A client receives its cookie
-  through a single-use 0600 file in an owner-only folder, deleted as soon as
+  through a single-use private file in an owner-only folder (0600/0700 on
+  macOS; on Windows an ACL for only you, SYSTEM and administrators, the same
+  rule the client checks before it reads the file), deleted as soon as
   the client has signed in (or after 45 s, or when it exits).
-- Data lives in `~/Library/Application Support/wtf.rove.desktop` (0700).
+- Data lives in `~/Library/Application Support/wtf.rove.desktop` (0700) on
+  macOS, and `%APPDATA%\wtf.rove.desktop` on Windows.
 
 ## Build
+
+macOS:
 
 ```sh
 # the session worker (bundled as a sidecar)
@@ -62,6 +68,20 @@ cp ~/.cache/rove-terminal/target/release/rove-terminal src-tauri/binaries/rove-s
 npm install
 npx tauri build --bundles app   # needs a native cargo first on PATH on this Mac
 ```
+
+Windows (PowerShell, from the repo root; needs Rust MSVC, CMake, Node):
+
+```powershell
+cargo build --locked --release --features embedded-worker --manifest-path terminal/Cargo.toml --target-dir target/terminal
+Copy-Item target\terminal\release\rove-terminal.exe desktop\src-tauri\binaries\rove-session-worker-x86_64-pc-windows-msvc.exe -Force
+cd desktop
+npm install
+npx tauri dev     # run it with live reload
+npx tauri build   # → src-tauri\target\release\bundle\nsis\Rove_<version>_x64-setup.exe
+```
+
+`tauri.windows.conf.json` switches the bundle to an NSIS installer. Shortcuts
+use Ctrl where the Mac uses ⌘. Window recording (demo mode) is macOS-only.
 
 `npm run dev` serves the interface in a browser with simulated clients
 (design previews only). `npm run api-data` regenerates the editor's API data.

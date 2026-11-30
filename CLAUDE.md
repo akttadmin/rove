@@ -12,14 +12,14 @@ Rove is a third-party Roblox client written in Rust. It embeds the official Luau
 | `rust-client/` | The `headless_luau` crate and the `rove` binary: account auth, join coordinator, live session, engine host (`rust_host/`), HTTP/WebSocket for scripts (`network.rs`), worker proxy routing (`proxy.rs`). |
 | `rust-runtime-sys/` | FFI to the vendored official Luau VM (needs CMake + a C++17 compiler). |
 | `terminal/` | Ratatui dashboard. Its `--worker` mode (feature `embedded-worker`) is the **session worker** every frontend spawns, one process per account. |
-| `desktop/` | Tauri 2 + React/TypeScript app (macOS today): encrypted account vault, batch launching, Monaco editor. Talks to workers over newline-delimited JSON on stdin/stdout. |
+| `desktop/` | Tauri 2 + React/TypeScript app (macOS and Windows): encrypted account vault, batch launching, Monaco editor. Talks to workers over newline-delimited JSON on stdin/stdout. |
 | `ui/` | Browser preview served by `rove serve`. |
 | `animation-codec/` | Animation asset decoder. |
 | `runtime/` | Legacy C++ host, kept only for comparison (`--no-default-features`). Not in the normal build. |
 | `vendor/` | Pinned, patched upstream code (luau, quinn-proto, wtransport, …). Don't edit without a reason recorded in `THIRD_PARTY.md`. |
 | `docs/` | One markdown file per feature/finding. Check here before changing a subsystem. |
 
-Platforms: **Windows** (MSVC, `build-windows.ps1` → `dist/rove-windows-x64/rove.exe`) and **macOS** (desktop app + terminal). Linux mostly works for development. A change must not break either platform. Use `#[cfg(windows)]` / `#[cfg(unix)]` branches, never assume `HOME`, `/tmp`, `open`, or a missing `.exe` suffix.
+Platforms: **Windows** (MSVC, `build-windows.ps1` → `dist/rove-windows-x64/rove.exe`, plus the desktop app) and **macOS** (desktop app + terminal). Linux mostly works for development. A change must not break either platform. Use `#[cfg(windows)]` / `#[cfg(unix)]` branches, never assume `HOME`, `/tmp`, `open`, or a missing `.exe` suffix.
 
 ## Commands
 
@@ -69,9 +69,10 @@ Testing conventions in this repo:
   - go only to `*.roblox.com` (desktop `Rbx::call` enforces this).
   Redact in `Debug` impls (see `IssuedAllocation`, `ProxyConfig`).
 - **Bound everything that comes from outside:** body sizes, frame sizes, header counts, retry counts, cache sizes. Follow the existing `MAX_*` constants.
-- **Dependencies are pinned and builds are `--locked`.** Adding a crate or a crate feature changes `Cargo.lock` in several workspaces (`rust-client`, `terminal`, `client-core`). Prefer std when it's small. Shared std-only code can be included across crates with `#[path = …]`, as `terminal` does with `memory.rs` and `desktop` does with `socks5.rs`. If you must add a dependency, update every affected lockfile and `THIRD_PARTY.md`.
+- **Dependencies are pinned and builds are `--locked`.** Adding a crate or a crate feature changes `Cargo.lock` in several workspaces (`rust-client`, `terminal`, `client-core`). Prefer std when it's small. Shared std-only code can be included across crates with `#[path = …]`, as `terminal` does with `memory.rs` and `desktop` does with `socks5.rs` and `windows_private.rs`. If you must add a dependency, update every affected lockfile and `THIRD_PARTY.md`.
 - **Small, focused changes.** Match the surrounding style. The codebase is dense; don't reformat code you aren't changing. Explain *why* in comments, not *what*.
 - **One account per worker process.** Per-account settings (cookie, proxy, lightweight mode) are process-wide in the worker. Frontends (desktop `instances.rs`, terminal `backend.rs`) translate them into worker args or env.
+- **Desktop platform differences** go through `desktop/src/lib/platform.ts` (`modKey`, `keys()`, `KEY_STORE`) on the frontend and `#[cfg]` in `src-tauri`. Copy is written with Mac keys; `keys()` turns ⌘ into Ctrl on Windows. Secret files go through `util.rs` helpers, never `fs::write`.
 - **Keep frontends in sync.** A desktop IPC change touches `src-tauri/src/lib.rs` (command + `generate_handler!`), `src/lib/types.ts`, the page, and `src/lib/mock.ts` so `npm run dev` keeps working.
 - **Document user-visible behavior** in `docs/` and link it from `README.md` or the component README. User-facing docs here are short and lowercase-casual. Match that voice.
 - **Log every change in `CHANGELOG.md`.** Add a dated entry at the top: what changed, design notes, the tests you added, which suites you ran and their results, anything fixed along the way, and known issues. Put it in the same commit as the change.

@@ -4,6 +4,7 @@
 // then puts back the settings and script text it changed.
 import { demoEditor, dropModel } from "../components/Editor";
 import { call } from "../lib/ipc";
+import { IS_MAC, keys, modKey } from "../lib/platform";
 import { useStore } from "../lib/store";
 import type { Instance, ScriptMeta, Settings } from "../lib/types";
 import { startTour, useTour } from "./state";
@@ -307,7 +308,7 @@ export async function runDemo() {
     await read();
     await moveTo(document.querySelector('[data-tour="palette-hint"]')!);
     at = stepId();
-    await press("k", "⌘ K", { metaKey: true });
+    await press("k", keys("⌘ K"), IS_MAC ? { metaKey: true } : { ctrlKey: true });
     await nextStep(at);
     const search = await until("the command menu", () => document.querySelector<HTMLInputElement>(".palette input"));
     await read();
@@ -364,7 +365,7 @@ export function installDemo(auto: boolean) {
     void runDemo().finally(() => (running = false));
   };
   window.addEventListener("keydown", (e) => {
-    if (e.metaKey && e.altKey && e.code === "KeyD") {
+    if (modKey(e) && e.altKey && e.code === "KeyD") {
       e.preventDefault();
       start();
     }

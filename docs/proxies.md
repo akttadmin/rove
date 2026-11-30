@@ -20,7 +20,7 @@ host:1080:user:pass
 
 `%`-escape special characters in a url-form username or password (`p%40ss` for `p@ss`). http and socks4 proxies are refused.
 
-## desktop app (macos)
+## desktop app
 
 - **accounts → shield icon** on a row assigns that account's proxy. **select several → proxy** pastes one proxy per line. they're handed out in order, and repeat when there are fewer proxies than accounts. **remove proxy** goes back to direct.
 - **add accounts** has an optional proxy field. it's used for the sign-in check too, so roblox first sees the cookie from the proxy's address.
@@ -28,7 +28,7 @@ host:1080:user:pass
 - proxy logins are stored in the encrypted vault. the interface only ever sees `host:port`.
 - a change applies on the account's next launch. auto-rejoin keeps the proxy.
 
-## windows and the command line
+## command line
 
 the session worker reads its proxy from `ROVE_PROXY`. a value that's set but invalid stops the worker before it makes any connection.
 

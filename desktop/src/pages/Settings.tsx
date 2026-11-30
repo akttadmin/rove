@@ -4,6 +4,7 @@ import { Range, Segmented, Switch } from "../components/Controls";
 import { Icon, type IconName } from "../components/Icon";
 import { ParticleR } from "../components/ParticleR";
 import { call, errorText } from "../lib/ipc";
+import { KEY_STORE } from "../lib/platform";
 import { useStore } from "../lib/store";
 import type { Accent, ServerMode } from "../lib/types";
 import { startTour } from "../tour/state";
@@ -118,7 +119,7 @@ export function Settings() {
           {section === "security" && (
             <>
               <Group title="Account vault">
-                <Row title="Status" desc={info?.vault_error ?? `${accounts.length} accounts, encrypted with AES-256-GCM. The key lives in your macOS Keychain, so a copied vault file can't be opened elsewhere.`}>
+                <Row title="Status" desc={info?.vault_error ?? `${accounts.length} accounts, encrypted with AES-256-GCM. The key lives in your ${KEY_STORE}, so a copied vault file can't be opened elsewhere.`}>
                   <span className={`pill ${info?.vault_error ? "bad" : "ok"}`}><Icon name={info?.vault_error ? "lock" : "shield"} size={12} />{info?.vault_error ? "locked" : "unlocked"}</span>
                 </Row>
                 <Row title="Sign-in handoff" desc="A client gets its account's cookie through a single-use, owner-only file that's deleted as soon as it has signed in. Cookies are never logged and only go to roblox.com.">

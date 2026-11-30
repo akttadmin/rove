@@ -1,6 +1,7 @@
 import { AnimatePresence, motion } from "motion/react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Icon } from "../components/Icon";
+import { keys } from "../lib/platform";
 import { useStore } from "../lib/store";
 import type { Page } from "../lib/types";
 import { tourBus, type TourEvent } from "./bus";
@@ -385,7 +386,7 @@ function Dock(props: {
               <motion.div key={problem.title} className="td-problem" initial={{ opacity: 0, height: 0 }} animate={{ opacity: 1, height: "auto" }} exit={{ opacity: 0, height: 0 }}>
                 <div className="td-problem-in">
                   <div className="td-problem-title"><PixelWarn /> {problem.title}</div>
-                  <div className="td-problem-fix"><span className="label">how to fix it</span>{problem.fix}</div>
+                  <div className="td-problem-fix"><span className="label">how to fix it</span>{keys(problem.fix)}</div>
                   {problem.actions && (
                     <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
                       {problem.actions.map((a) => <button key={a.label} className="btn sm" onClick={(e) => { e.stopPropagation(); a.run(); }}>{a.label}</button>)}

@@ -2,6 +2,7 @@ import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Switch } from "../components/Controls";
 import { Icon, type IconName } from "../components/Icon";
+import { IS_MAC } from "../lib/platform";
 import { accountLabel, useStore } from "../lib/store";
 import type { Accent } from "../lib/types";
 import { Coach, MusicToggle, VoiceToggle } from "./Coach";
@@ -188,7 +189,7 @@ function Welcome({ onSkip }: { onSkip: () => void }) {
 // ---------- how Rove works: four runes to flip ----------
 
 const RUNES: { icon: IconName; title: string; text: string; say: string }[] = [
-  { icon: "users", title: "accounts", text: "Your Roblox sign-ins, locked in an encrypted vault. Add as many alts as you like.", say: "**Accounts** hold your sign-ins. They're encrypted, and the key lives in your Mac's Keychain." },
+  { icon: "users", title: "accounts", text: "Your Roblox sign-ins, locked in an encrypted vault. Add as many alts as you like.", say: `**Accounts** hold your sign-ins. They're encrypted, and the key lives in your ${IS_MAC ? "Mac's Keychain" : "Windows Credential Manager"}.` },
   { icon: "play", title: "play", text: "Join any game with one account or twenty. Pick servers, follow friends, paste private links.", say: "**Play** sends your accounts into games, one at a time or all at once." },
   { icon: "code", title: "execute", text: "Write Luau once, run it in every client at the same time, and read the output live.", say: "**Execute** is my favourite. Write a script once and it runs in every client you pick." },
   { icon: "activity", title: "monitor", text: "Every client is its own process. See exactly how much memory and CPU each one uses.", say: "**Monitor** shows what every client costs. Spoiler: not much." },

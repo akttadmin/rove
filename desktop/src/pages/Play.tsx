@@ -6,6 +6,7 @@ import { compact } from "../lib/format";
 import { useDebounced } from "../lib/hooks";
 import { call, errorText } from "../lib/ipc";
 import { detect } from "../lib/detect";
+import { keys, modKey } from "../lib/platform";
 import { accountLabel, useStore } from "../lib/store";
 import type { GameCard, GameRef, Presence, ServerMode } from "../lib/types";
 import { tourEmit } from "../tour/bus";
@@ -148,7 +149,7 @@ export function Play() {
 
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
-      if (e.metaKey && e.key === "Enter") { e.preventDefault(); void doLaunch(); }
+      if (modKey(e) && e.key === "Enter") { e.preventDefault(); void doLaunch(); }
     };
     window.addEventListener("keydown", key);
     return () => window.removeEventListener("keydown", key);
@@ -328,7 +329,7 @@ export function Play() {
             <button className="btn primary lg launch-btn" disabled={!ready || busy} onClick={doLaunch}>
               <Icon name="play" size={14} />
               {busy ? "launching…" : picked.length > 1 ? `launch ${picked.length} clients` : "launch"}
-              <span className="k">⌘↵</span>
+              <span className="k">{keys("⌘↵")}</span>
             </button>
             <div className="row sandbox-row">
               <button className="btn" data-tour="sandbox-button" onClick={doSandbox}><Icon name="sandbox" size={15} /> sandbox</button>

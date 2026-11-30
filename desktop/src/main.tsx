@@ -6,6 +6,9 @@ import "./styles/pages.css";
 import "./styles/tour.css";
 
 import { call, inApp } from "./lib/ipc";
+import { markPlatform } from "./lib/platform";
+
+markPlatform();
 
 if (inApp) {
   void call<string>("demo_mode").then(async (mode) => {

@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { keys } from "../lib/platform";
 import sheet from "../assets/wizard/sprites@2x.png";
 import still from "../assets/wizard/still@2x.png";
 
@@ -58,10 +59,11 @@ export function parseRich(text: string): Seg[] {
   const out: Seg[] = [];
   for (const part of text.split(/(\*\*[^*]+\*\*|`[^`]+`|\[[^\]\s][^\]]{0,8}\])/)) {
     if (!part) continue;
-    if (part.startsWith("**")) out.push({ t: part.slice(2, -2), k: "b" });
+    if (part.startsWith("**")) out.push({ t: keys(part.slice(2, -2)), k: "b" });
     else if (part.startsWith("`")) out.push({ t: part.slice(1, -1), k: "code" });
-    else if (part.startsWith("[")) out.push({ t: part.slice(1, -1), k: "kbd" });
-    else out.push({ t: part, k: "text" });
+    // keys after splitting: [Ctrl+Shift+I] is longer than a kbd chip's pattern allows.
+    else if (part.startsWith("[")) out.push({ t: keys(part.slice(1, -1)), k: "kbd" });
+    else out.push({ t: keys(part), k: "text" });
   }
   return out;
 }

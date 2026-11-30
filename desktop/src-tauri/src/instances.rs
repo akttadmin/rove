@@ -415,6 +415,14 @@ impl Manager {
             handoff = Some(path);
         }
         command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        // The worker is a console program; from a GUI app on Windows each one
+        // would otherwise open its own console window.
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(e) => {
@@ -968,9 +976,7 @@ mod tests {
     use super::*;
 
     fn worker() -> Option<PathBuf> {
-        let path = std::env::var_os("ROVE_WORKER_BIN")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".cache/rove-terminal/target/release/rove-session-worker"));
+        let path = crate::worker_path();
         path.is_file().then_some(path)
     }
 

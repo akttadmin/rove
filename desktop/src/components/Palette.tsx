@@ -1,5 +1,6 @@
 import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { keys } from "../lib/platform";
 import { accountLabel, live, useStore } from "../lib/store";
 import type { Page } from "../lib/types";
 import { Icon, type IconName } from "./Icon";
@@ -44,7 +45,7 @@ export function Palette() {
 
   const items = useMemo<Item[]>(() => {
     const list: Item[] = [
-      ...NAV.map((n) => ({ id: `go-${n.page}`, group: "Go to", label: n.label, hint: `⌘${n.key}`, icon: PAGE_ICONS[n.page], run: () => go(n.page) })),
+      ...NAV.map((n) => ({ id: `go-${n.page}`, group: "Go to", label: n.label, hint: keys(`⌘${n.key}`), icon: PAGE_ICONS[n.page], run: () => go(n.page) })),
       {
         id: "sandbox", group: "Actions", label: "Open a local sandbox client", icon: "sandbox", run: () => {
           if (!settings) return;

@@ -1,5 +1,6 @@
 // Turn an error from Rove or Roblox into what happened and how to fix it.
 import type { VoiceId } from "./lines";
+import { IS_MAC, KEY_STORE } from "../lib/platform";
 export interface Explained {
   title: string;
   fix: string;
@@ -35,10 +36,10 @@ const RULES: Rule[] = [
     title: "I couldn't reach Roblox",
     fix: "Check your internet connection (and any VPN or firewall that blocks roblox.com), then try again.",
   })],
-  [/keychain|vault/i, () => ({
+  [/keychain|credential manager|key store|vault/i, () => ({
     voice: "err.vault",
     title: "The vault is locked",
-    fix: "Rove keeps the vault's key in your macOS Keychain. When macOS asks, choose Allow (or Always Allow), then try again.",
+    fix: IS_MAC ? "Rove keeps the vault's key in your macOS Keychain. When macOS asks, choose Allow (or Always Allow), then try again." : `Rove keeps the vault's key in the ${KEY_STORE}, under wtf.rove.desktop. Make sure you're signed in to your own Windows account, then try again.`,
   })],
   [/worker is missing|client worker/i, () => ({
     voice: "err.worker",

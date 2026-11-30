@@ -1,7 +1,8 @@
 //! The account vault. The whole vault file is AES-256-GCM encrypted; its
-//! random 256-bit key lives in the macOS Keychain (never on disk). A copied
-//! `vault.bin` is unreadable without this user's Keychain item. Cookies never
-//! leave the backend except in a one-launch 0600 handoff file for a worker.
+//! random 256-bit key lives in the OS key store (the macOS Keychain, or the
+//! Windows Credential Manager), never on disk. A copied `vault.bin` is
+//! unreadable without this user's key-store item. Cookies never leave the
+//! backend except in a one-launch private handoff file for a worker.
 use crate::util;
 use aes_gcm::{
     aead::{Aead, KeyInit},
@@ -16,6 +17,9 @@ use std::{fs, path::{Path, PathBuf}};
 const KEYCHAIN_SERVICE: &str = "wtf.rove.desktop";
 const KEYCHAIN_ACCOUNT: &str = "vault-key";
 const MAGIC: &[u8; 5] = b"RVLT1";
+
+/// Where the vault key lives, as people know it.
+const KEY_STORE: &str = if cfg!(windows) { "Windows Credential Manager" } else if cfg!(target_os = "macos") { "Keychain" } else { "system key store" };
 
 #[derive(Serialize, Deserialize, Clone, Default)]
 pub struct Account {
@@ -161,25 +165,25 @@ impl Vault {
 
 fn keychain_key() -> Result<[u8; 32], String> {
     let entry = keyring::Entry::new(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT)
-        .map_err(|e| format!("Keychain is unavailable: {e}"))?;
+        .map_err(|e| format!("The {KEY_STORE} is unavailable: {e}"))?;
     match entry.get_password() {
         Ok(encoded) => {
             let bytes = B64
                 .decode(encoded.trim())
-                .map_err(|_| "The vault key in the Keychain is damaged".to_owned())?;
+                .map_err(|_| format!("The vault key in the {KEY_STORE} is damaged"))?;
             bytes
                 .try_into()
-                .map_err(|_| "The vault key in the Keychain is damaged".to_owned())
+                .map_err(|_| format!("The vault key in the {KEY_STORE} is damaged"))
         }
         Err(keyring::Error::NoEntry) => {
             let mut key = [0u8; 32];
             rand::rngs::OsRng.fill_bytes(&mut key);
             entry
                 .set_password(&B64.encode(key))
-                .map_err(|e| format!("Could not store the vault key in the Keychain: {e}"))?;
+                .map_err(|e| format!("Could not store the vault key in the {KEY_STORE}: {e}"))?;
             Ok(key)
         }
-        Err(e) => Err(format!("Keychain access was refused: {e}")),
+        Err(e) => Err(format!("{KEY_STORE} access was refused: {e}")),
     }
 }
 
@@ -205,7 +209,7 @@ fn decrypt(key: &[u8; 32], blob: &[u8]) -> Result<Vec<u8>, String> {
     let nonce = &blob[MAGIC.len()..MAGIC.len() + 12];
     cipher
         .decrypt(Nonce::from_slice(nonce), &blob[MAGIC.len() + 12..])
-        .map_err(|_| "The vault could not be unlocked with this Mac's Keychain key".into())
+        .map_err(|_| format!("The vault could not be unlocked with this computer's {KEY_STORE} key"))
 }
 
 /// Proxies for `count` accounts from pasted lines (one proxy per line), in
@@ -244,6 +248,17 @@ pub fn clean_cookie(raw: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// keyring quietly uses an in-memory mock when no native backend is
+    /// compiled in: the vault would open once and be unreadable after a
+    /// restart. Creating an entry doesn't touch the real key store.
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn the_vault_key_lives_in_the_os_key_store_not_a_mock() {
+        let entry = keyring::Entry::new(KEYCHAIN_SERVICE, KEYCHAIN_ACCOUNT).unwrap();
+        assert!(!entry.get_credential().is::<keyring::mock::MockCredential>());
+    }
+
     #[test]
     fn round_trip_and_tamper() {
         let key = [7u8; 32];

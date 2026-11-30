@@ -67,6 +67,8 @@ img { -webkit-user-drag: none; }
   padding: 0 16px 0 88px; border-bottom: 1px solid var(--line);
   background: var(--bg);
 }
+/* the 88px clears the Mac window buttons; Windows has its own title bar */
+:root:not([data-platform="mac"]) .topbar { padding-left: 16px; }
 .brand { display: flex; align-items: center; gap: 9px; font-weight: 600; font-size: 15.5px; letter-spacing: -.035em; flex: none; }
 .brand img { width: 22px; height: 22px; border-radius: 6px; }
 .topnav { position: relative; display: flex; margin-left: auto; }

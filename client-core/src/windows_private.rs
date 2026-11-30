@@ -338,10 +338,17 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
 
+    // std-only so the desktop app can include this file (and its tests) by path.
     fn directory() -> std::path::PathBuf {
-        let mut random = [0; 16];
-        crate::entropy::fill(&mut random).unwrap();
-        let name: String = random.iter().map(|b| format!("{b:02x}")).collect();
+        use std::hash::{BuildHasher, Hasher};
+        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+        hasher.write_u128(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        );
+        let name = format!("{:016x}-{}", hasher.finish(), std::process::id());
         let path = std::env::temp_dir().join(format!("rove-private-{name}"));
         drop(create_directory(&path).unwrap());
         path

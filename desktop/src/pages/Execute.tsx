@@ -6,6 +6,7 @@ import { Icon } from "../components/Icon";
 import { Window } from "../components/Window";
 import { clock, mb, tagColor } from "../lib/format";
 import { call, errorText, inApp } from "../lib/ipc";
+import { keys, modKey } from "../lib/platform";
 import { live, useStore } from "../lib/store";
 import type { LogLine, ScriptMeta } from "../lib/types";
 
@@ -107,8 +108,8 @@ export function Execute() {
   };
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
-      if (e.metaKey && e.key === "Enter" && !(e.target as Element)?.closest?.(".monaco-editor")) { e.preventDefault(); runActive(); }
-      if (e.metaKey && e.key.toLowerCase() === "n") { e.preventDefault(); void newScript(); }
+      if (modKey(e) && e.key === "Enter" && !(e.target as Element)?.closest?.(".monaco-editor")) { e.preventDefault(); runActive(); }
+      if (modKey(e) && e.key.toLowerCase() === "n") { e.preventDefault(); void newScript(); }
     };
     window.addEventListener("keydown", key);
     return () => window.removeEventListener("keydown", key);
@@ -123,20 +124,20 @@ export function Execute() {
       <div className="exec-head">
         <div>
           <h1 className="page-title">execute<span className="accent">.</span></h1>
-          <div className="page-sub">Write Luau once and run it in any of your clients. <span className="mono faint">⌘↵ run · ⌘S save · ⌘N new</span></div>
+          <div className="page-sub">Write Luau once and run it in any of your clients. <span className="mono faint">{keys("⌘↵ run · ⌘S save · ⌘N new")}</span></div>
         </div>
         <div className="row">
           <button className="btn" onClick={openFile}><Icon name="upload" size={15} /> open file</button>
           <motion.button key={flash} className="btn primary run-btn" disabled={!chosen.length} onClick={runActive}
             animate={flash ? { scale: [1, 0.96, 1] } : undefined} transition={{ duration: 0.25 }}>
-            <Icon name="play" size={13} /> execute on {chosen.length || "—"} <span className="k">⌘↵</span>
+            <Icon name="play" size={13} /> execute on {chosen.length || "—"} <span className="k">{keys("⌘↵")}</span>
           </motion.button>
         </div>
       </div>
 
       <div className="exec">
         <Window className="w-scripts" title={<><b>scripts</b> · {scripts.length}</>}
-          actions={<button className="iconbtn" title="New script (⌘N)" onClick={() => newScript()}><Icon name="plus" size={15} /></button>}>
+          actions={<button className="iconbtn" title={keys("New script (⌘N)")} onClick={() => newScript()}><Icon name="plus" size={15} /></button>}>
           <div className="scripts">
             <div className="search scripts-search">
               <Icon name="search" size={13} />

@@ -2,6 +2,56 @@
 
 newest first. each entry says what changed, how it was tested, and what's still open.
 
+## 2026-11-30: the desktop app runs on windows
+
+### fixed
+
+- **the vault key was never saved on windows.** `keyring` only had its macos backend compiled in, so on windows it used an in-memory mock, and the vault couldn't be unlocked after a restart. the `windows-native` backend now keeps the key in windows credential manager (`wtf.rove.desktop` / `vault-key`).
+- **files weren't private on windows.** the data folder, vault, scripts and cookie handoffs were only locked down with unix permissions. on windows they now use the worker's own acl rules (`client-core/src/windows_private.rs`, shared by `#[path]`): only you, SYSTEM and administrators, nothing inherited.
+  - this also fixes sign-in. the worker refuses a cookie file anyone else can read, so a handoff made under an inherited grant would have failed.
+  - an existing folder other users can read is refused, not silently used.
+
+### added
+
+- **finding the worker**: `rove-session-worker.exe` beside the app. the dev-build fallback uses `USERPROFILE` when `HOME` isn't set.
+- **hidden worker consoles**: workers start with `CREATE_NO_WINDOW`, so each client doesn't open a console window.
+- **open data folder** uses explorer on windows (`xdg-open` on linux).
+- **shortcuts**: ctrl where the mac uses ⌘, via `desktop/src/lib/platform.ts`.
+  - `modKey` checks the right modifier.
+  - `keys()` rewrites ⌘/⌥ in labels, the wizard's lines and fix tips. ⌥⌘I becomes ctrl+shift+i.
+- **wording**: the key store is named per platform (keychain or windows credential manager) in the vault errors, the accounts and settings pages, and the wizard. the vault-error tip matches the new messages.
+- **title bar**: the top bar drops its 88px gap for the mac window buttons on windows.
+- **packaging**: `tauri.windows.conf.json` builds an nsis installer with the `.ico` icon. the mac config is unchanged.
+- **docs**: windows build steps in `desktop/README.md`. `CLAUDE.md` covers the platform helpers.
+
+### tests
+
+new tests, written first, and seen failing for the right reason before the fix:
+
+- the vault key isn't stored in keyring's mock store.
+- a cookie handoff made inside a folder that grants Everyone read still passes the worker's `windows_private::open_read` check.
+- atomic writes replace the file, stay private, and leave no temp files.
+- an existing shared folder is refused.
+- the worker is found with its `.exe` suffix. `ROVE_WORKER_BIN` wins, and the fallback uses `USERPROFILE`.
+
+the shared `windows_private.rs` tests now use a std-only temp name (they used `client-core`'s `entropy`), so they run in both crates.
+
+run on windows 11:
+
+| suite | result |
+|---|---|
+| desktop `--lib` | 31 passed, including the real sandbox worker |
+| client-core `windows_private` | 3 passed |
+| desktop `npm run build` | passed |
+| `npx tauri build` | `rove-desktop.exe` + `Rove_0.1.0_x64-setup.exe` built |
+| built app, `ROVE_SELFTEST=1` | ok. the vault opened, the bundled worker was found, a sandbox ran a script (`42`), and the app quit |
+
+### known issues / not done
+
+- not run on a mac this time. the mac paths are unchanged apart from shared code (the `util.rs` refactor and the `platform.ts` labels).
+- not tested: a real account signing in through the windows app. that needs a live cookie and the network. the handoff is covered by the acl test above.
+- the wizard's recorded voice still says "keychain" on windows. the text on screen is correct.
+- window recording (demo mode) is still macos-only.
 ## 2026-11-29: windows builds no longer need `CMAKE` set
 
 ### fixed
@@ -100,7 +150,5 @@ all suites were run locally on windows 11 (rust 1.92.0, msvc):
 ### known issues / not done
 
 - ~~`.cargo/config.toml` sets a macos-only `CMAKE`~~: fixed in the entry above.
-- the desktop app is still macos-only.
-  - a windows port needs a keyring instead of keychain, a windows handoff-file acl, and bundle targets.
-  - on windows today, proxies work through `rove.exe`, the terminal, and `ROVE_PROXY`.
+- ~~the desktop app is still macos-only~~: ported in the 2026-11-30 entry.
 - residential or "rotating" proxies that only do tcp can sign in but can't join games, because roblox game traffic is udp. use **test** in the desktop app to check a proxy before you assign it.

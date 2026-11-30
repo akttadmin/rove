@@ -10,6 +10,12 @@ mod roblox;
 mod socks5;
 mod util;
 mod vault;
+// The worker's own private-file ACLs, shared by path so the app writes
+// cookie handoffs exactly the way the worker checks them.
+#[cfg(windows)]
+#[path = "../../../client-core/src/windows_private.rs"]
+#[allow(dead_code)]
+mod windows_private;
 
 use instances::{LaunchOptions, LaunchSpec, Manager};
 use library::{GameRef, Library};
@@ -64,17 +70,24 @@ impl AppState {
 }
 
 fn worker_path() -> PathBuf {
-    if let Some(path) = std::env::var_os("ROVE_WORKER_BIN") {
+    find_worker(|key| std::env::var_os(key), std::env::current_exe().ok())
+}
+
+/// `ROVE_WORKER_BIN`, else the sidecar bundled beside the app, else the
+/// terminal's dev build. Tauri keeps the platform suffix (`.exe`) on sidecars.
+fn find_worker(env: impl Fn(&str) -> Option<std::ffi::OsString>, exe: Option<PathBuf>) -> PathBuf {
+    if let Some(path) = env("ROVE_WORKER_BIN") {
         return path.into();
     }
-    if let Ok(exe) = std::env::current_exe() {
-        let bundled = exe.with_file_name("rove-session-worker");
+    let name = format!("rove-session-worker{}", std::env::consts::EXE_SUFFIX);
+    if let Some(exe) = exe {
+        let bundled = exe.with_file_name(&name);
         if bundled.is_file() {
             return bundled;
         }
     }
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-    home.join(".cache/rove-terminal/target/release/rove-session-worker")
+    let home = env("HOME").or_else(|| env("USERPROFILE")).map(PathBuf::from).unwrap_or_default();
+    home.join(".cache/rove-terminal/target/release").join(name)
 }
 
 // ---------- app ----------
@@ -95,7 +108,8 @@ fn app_info(state: State<'_, AppState>) -> Value {
 
 #[tauri::command]
 fn open_data_dir(state: State<'_, AppState>) -> Res<()> {
-    std::process::Command::new("open")
+    let opener = if cfg!(windows) { "explorer" } else if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    std::process::Command::new(opener)
         .arg(&state.data_dir)
         .spawn()
         .map(|_| ())
@@ -886,4 +900,37 @@ pub fn run() {
                 }
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<OsString> {
+        let pairs: Vec<(String, OsString)> = pairs.iter().map(|(k, v)| (k.to_string(), v.into())).collect();
+        move |key| pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
+    }
+
+    #[test]
+    fn the_bundled_worker_beside_the_app_is_found_with_its_platform_suffix() {
+        let dir = std::env::temp_dir().join(format!("rove-worker-path-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let worker = dir.join(format!("rove-session-worker{}", std::env::consts::EXE_SUFFIX));
+        std::fs::write(&worker, b"").unwrap();
+        assert_eq!(find_worker(env(&[]), Some(dir.join("rove-desktop.exe"))), worker);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_explicit_worker_wins() {
+        assert_eq!(find_worker(env(&[("ROVE_WORKER_BIN", "C:/w.exe")]), None), PathBuf::from("C:/w.exe"));
+    }
+
+    #[test]
+    fn the_dev_build_fallback_uses_the_windows_profile_when_home_is_unset() {
+        let path = find_worker(env(&[("USERPROFILE", "C:/Users/someone")]), None);
+        assert!(path.starts_with("C:/Users/someone"), "{}", path.display());
+        assert!(path.to_string_lossy().ends_with(&format!("rove-session-worker{}", std::env::consts::EXE_SUFFIX)));
+    }
 }

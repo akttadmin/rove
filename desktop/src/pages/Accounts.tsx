@@ -4,6 +4,7 @@ import { Avatar, Check, Empty, Modal } from "../components/Controls";
 import { Icon } from "../components/Icon";
 import { ACCOUNT_COLORS, ago, compact } from "../lib/format";
 import { call, errorText } from "../lib/ipc";
+import { IS_MAC, KEY_STORE } from "../lib/platform";
 import { accountLabel, useStore } from "../lib/store";
 import type { Account } from "../lib/types";
 import { cookieProblem, tourEmit } from "../tour/bus";
@@ -79,7 +80,7 @@ export function Accounts() {
           try { await call("vault_retry"); useStore.setState({ info: { ...info, vault_error: null } }); void useStore.getState().refreshAccounts(); }
           catch (e) { toast("error", "Still locked", errorText(e)); }
         }}>try again</button>}>
-          {info.vault_error}. Rove keeps the vault key in your Keychain; allow access when macOS asks.
+          {info.vault_error}. Rove keeps the vault key in your {KEY_STORE}{IS_MAC ? "; allow access when macOS asks" : ""}.
         </Empty>
       </div>
     );
@@ -132,7 +133,7 @@ export function Accounts() {
       {accounts.length === 0 ? (
         <div className="card" style={{ padding: "54px 20px" }}>
           <Empty icon="users" title="No accounts yet" action={<button className="btn primary" onClick={() => setAdding(true)}><Icon name="plus" size={15} /> add your first account</button>}>
-            Paste a .ROBLOSECURITY cookie for each account. Rove checks it with Roblox, then keeps it in an encrypted vault whose key lives in your Keychain.
+            Paste a .ROBLOSECURITY cookie for each account. Rove checks it with Roblox, then keeps it in an encrypted vault whose key lives in your {KEY_STORE}.
           </Empty>
         </div>
       ) : (
@@ -258,7 +259,7 @@ function AddAccounts({ open, onClose, groups }: { open: boolean; onClose: () => 
       </label>
       <div className="note-row">
         <Icon name="shield" size={14} />
-        <span>Cookies are encrypted with AES-256-GCM; the key is stored in your macOS Keychain. They're only ever sent to roblox.com.</span>
+        <span>Cookies are encrypted with AES-256-GCM; the key is stored in your {KEY_STORE}. They're only ever sent to roblox.com.</span>
       </div>
       {results && (
         <div className="results">
