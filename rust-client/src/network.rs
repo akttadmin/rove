@@ -374,6 +374,44 @@ fn websocket_url(raw: &str, base: Option<&url::Url>) -> Result<url::Url, String>
     }
     Ok(url)
 }
+/// Dial `url` directly (no proxy configured).
+fn direct_stream(url: &url::Url, port: u16, deadline: Instant) -> Result<TcpStream, String> {
+    // Name resolution is synchronous in std::net::ToSocketAddrs and can
+    // exceed the connection deadline. All resolved-address connection,
+    // TLS, and WebSocket handshake I/O shares the absolute deadline.
+    let addresses = match url.host().ok_or("WebSocket URL requires a host")? {
+        url::Host::Ipv4(address) => vec![std::net::SocketAddr::new(
+            std::net::IpAddr::V4(address),
+            port,
+        )],
+        url::Host::Ipv6(address) => vec![std::net::SocketAddr::new(
+            std::net::IpAddr::V6(address),
+            port,
+        )],
+        url::Host::Domain(host) => (host, port)
+            .to_socket_addrs()
+            .map_err(|e| e.to_string())?
+            .collect::<Vec<_>>(),
+    };
+    let mut last_connect_error = None;
+    for address in addresses {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match TcpStream::connect_timeout(&address, remaining) {
+            Ok(stream) => return Ok(stream),
+            Err(error) => last_connect_error = Some(error),
+        }
+    }
+    if Instant::now() >= deadline {
+        return Err("WebSocket connect deadline exceeded".into());
+    }
+    Err(last_connect_error
+        .map(|e| e.to_string())
+        .unwrap_or_else(|| "WebSocket URL resolved to no addresses".into()))
+}
+
 #[allow(dead_code)]
 fn connect_socket(raw: &str) -> Result<Socket, String> {
     connect_socket_with_timeout(raw, WEBSOCKET_CONNECT_TIMEOUT)
@@ -395,48 +433,19 @@ fn connect_socket_with_timeout(raw: &str, deadline_budget: Duration) -> Result<S
         let port = url
             .port_or_known_default()
             .ok_or("WebSocket URL requires a port")?;
-        // Name resolution is synchronous in std::net::ToSocketAddrs and can
-        // exceed the connection deadline. All resolved-address connection,
-        // TLS, and WebSocket handshake I/O below shares the absolute deadline.
-        let addresses = match url.host().ok_or("WebSocket URL requires a host")? {
-            url::Host::Ipv4(address) => vec![std::net::SocketAddr::new(
-                std::net::IpAddr::V4(address),
-                port,
-            )],
-            url::Host::Ipv6(address) => vec![std::net::SocketAddr::new(
-                std::net::IpAddr::V6(address),
-                port,
-            )],
-            url::Host::Domain(host) => (host, port)
-                .to_socket_addrs()
-                .map_err(|e| e.to_string())?
-                .collect::<Vec<_>>(),
-        };
-        let mut connected = None;
-        let mut last_connect_error = None;
-        for address in addresses {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
-            match TcpStream::connect_timeout(&address, remaining) {
-                Ok(stream) => {
-                    connected = Some(stream);
-                    break;
+        let stream = match crate::proxy::upstream()? {
+            // Through the account's proxy; the proxy resolves the name.
+            Some(proxy) => {
+                let host = url.host_str().ok_or("WebSocket URL requires a host")?;
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err("WebSocket connect deadline exceeded".into());
                 }
-                Err(error) => last_connect_error = Some(error),
+                let target = rove_client_core::socks5::Target::host(host, port);
+                rove_client_core::socks5::connect(proxy, &target, remaining)
+                    .map_err(|e| format!("WebSocket proxy connection failed: {e}"))?
             }
-        }
-        let stream = match connected {
-            Some(stream) => stream,
-            None if Instant::now() >= deadline => {
-                return Err("WebSocket connect deadline exceeded".into());
-            }
-            None => {
-                return Err(last_connect_error
-                    .map(|e| e.to_string())
-                    .unwrap_or_else(|| "WebSocket URL resolved to no addresses".into()))
-            }
+            None => direct_stream(&url, port, deadline)?,
         };
         stream.set_nodelay(true).map_err(|e| e.to_string())?;
         let stream = DeadlineStream {
@@ -603,7 +612,7 @@ fn operation_with_ws_timeout(v: Value, websocket_timeout: Duration) -> Result<Va
             }
             static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
             let agent = AGENT.get_or_init(|| {
-                ureq::AgentBuilder::new()
+                crate::proxy::agent_builder()
                     .timeout(HTTP_REQUEST_TIMEOUT)
                     .redirects(3)
                     .build()

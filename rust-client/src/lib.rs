@@ -57,6 +57,7 @@ mod isr_clock;
 mod received_world_ready;
 pub mod ping_responder;
 pub mod program_check;
+pub mod proxy;
 pub mod render_assets;
 pub mod render_projection;
 pub mod runtime_owner;

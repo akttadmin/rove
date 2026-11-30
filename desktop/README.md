@@ -34,6 +34,13 @@ terminal UI uses), so the RAM shown per client is that process's own RSS.
 
 ⌘1–7 switch pages, ⌘K opens the command menu.
 
+## Proxies
+
+Each account can have its own SOCKS5 proxy (shield icon on its row, or select
+several → **proxy**, one per line). The client sends everything through it,
+including game UDP, and fails rather than going direct. See
+[../docs/proxies.md](../docs/proxies.md).
+
 ## Security
 
 - The vault (`vault.bin`) is AES-256-GCM encrypted; its random key lives in

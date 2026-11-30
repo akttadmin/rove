@@ -22,6 +22,7 @@ pub mod runtime_delta;
 pub mod runtime_snapshot;
 pub mod schema;
 pub mod session;
+pub mod socks5;
 pub mod terminal;
 pub mod timing;
 #[cfg(feature = "transport")]

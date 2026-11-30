@@ -3,6 +3,11 @@ mod instances;
 mod recorder;
 mod library;
 mod roblox;
+// The workers' own std-only SOCKS5 client, shared by path so the app and the
+// worker parse proxies identically.
+#[path = "../../../client-core/src/socks5.rs"]
+#[allow(dead_code)]
+mod socks5;
 mod util;
 mod vault;
 
@@ -129,8 +134,20 @@ fn accounts_list(state: State<'_, AppState>) -> Res<Vec<AccountView>> {
     state.with_vault(|v| Ok(v.views()))
 }
 
+/// Add accounts by cookie. `proxy` (optional) is assigned to every account in
+/// this paste and is used for the sign-in check itself, so the cookie is first
+/// seen by Roblox from the proxy's address.
 #[tauri::command]
-async fn accounts_add(state: State<'_, AppState>, cookies: Vec<String>, group: Option<String>) -> Res<Vec<Value>> {
+async fn accounts_add(
+    state: State<'_, AppState>,
+    cookies: Vec<String>,
+    group: Option<String>,
+    proxy: Option<String>,
+) -> Res<Vec<Value>> {
+    let proxy = match proxy.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+        Some(raw) => Some(socks5::ProxyConfig::parse(raw).map_err(|e| format!("Proxy: {e}"))?.to_url()),
+        None => None,
+    };
     let mut results = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for (index, raw) in cookies.iter().enumerate().take(200) {
@@ -141,12 +158,16 @@ async fn accounts_add(state: State<'_, AppState>, cookies: Vec<String>, group: O
         if !seen.insert(cookie.clone()) {
             continue;
         }
-        match state.rbx.authenticated(&cookie).await {
+        let account = roblox::As { cookie: &cookie, proxy: proxy.as_deref() };
+        match state.rbx.authenticated(account).await {
             Ok((user_id, name, display_name)) => {
-                let robux = state.rbx.robux(&cookie, user_id).await;
+                let robux = state.rbx.robux(account, user_id).await;
                 let added = state.with_vault(|vault| {
                     let now = util::now_ms();
                     let existed = if let Some(existing) = vault.accounts.iter_mut().find(|a| a.user_id == user_id) {
+                        if let Some(proxy) = &proxy {
+                            existing.proxy = proxy.clone();
+                        }
                         existing.cookie = cookie.clone();
                         existing.name = name.clone();
                         existing.display_name = display_name.clone();
@@ -168,6 +189,7 @@ async fn accounts_add(state: State<'_, AppState>, cookies: Vec<String>, group: O
                             status: "valid".into(),
                             robux,
                             cookie: cookie.clone(),
+                            proxy: proxy.clone().unwrap_or_default(),
                             ..Default::default()
                         });
                         false
@@ -222,6 +244,36 @@ fn accounts_update(state: State<'_, AppState>, ids: Vec<String>, patch: AccountP
     })
 }
 
+/// Assign SOCKS5 proxies to accounts: one per line, given to `ids` in order
+/// and cycling when there are fewer proxies than accounts. No lines clears
+/// them (direct). Takes effect on each account's next launch.
+#[tauri::command]
+fn accounts_set_proxy(state: State<'_, AppState>, ids: Vec<String>, proxies: Vec<String>) -> Res<Vec<AccountView>> {
+    let assigned = vault::assign_proxies(ids.len(), &proxies)?;
+    state.with_vault(|vault| {
+        for (id, proxy) in ids.iter().zip(assigned) {
+            vault.get_mut(id).ok_or("That account is gone")?.proxy = proxy;
+        }
+        vault.save()?;
+        Ok(vault.views())
+    })
+}
+
+/// Check a proxy: can it reach Roblox, and does it relay UDP (game traffic)?
+/// With `id` and no `proxy`, checks that account's saved proxy.
+#[tauri::command]
+async fn proxy_check(state: State<'_, AppState>, proxy: Option<String>, id: Option<String>) -> Res<roblox::ProxyCheck> {
+    let raw = match (proxy, id) {
+        (Some(proxy), _) => proxy,
+        (None, Some(id)) => state.with_vault(|v| Ok(v.get(&id).ok_or("That account is gone")?.proxy.clone()))?,
+        (None, None) => return Err("Nothing to check".into()),
+    };
+    if raw.trim().is_empty() {
+        return Err("This account has no proxy".into());
+    }
+    Ok(state.rbx.check_proxy(&raw).await)
+}
+
 #[tauri::command]
 fn accounts_reorder(state: State<'_, AppState>, ids: Vec<String>) -> Res<Vec<AccountView>> {
     state.with_vault(|vault| {
@@ -247,21 +299,22 @@ fn accounts_remove(state: State<'_, AppState>, ids: Vec<String>) -> Res<Vec<Acco
 /// Re-check sign-ins and refresh Robux. Returns the updated list.
 #[tauri::command]
 async fn accounts_check(state: State<'_, AppState>, ids: Vec<String>) -> Res<Vec<AccountView>> {
-    let targets: Vec<(String, String)> = state.with_vault(|vault| {
+    let targets: Vec<(String, String, String)> = state.with_vault(|vault| {
         Ok(vault
             .accounts
             .iter()
             .filter(|a| ids.is_empty() || ids.contains(&a.id))
-            .map(|a| (a.id.clone(), a.cookie.clone()))
+            .map(|a| (a.id.clone(), a.cookie.clone(), a.proxy.clone()))
             .collect())
     })?;
     let rbx = state.rbx.clone();
-    let checks = futures::future::join_all(targets.into_iter().map(|(id, cookie)| {
+    let checks = futures::future::join_all(targets.into_iter().map(|(id, cookie, proxy)| {
         let rbx = rbx.clone();
         async move {
-            let auth = rbx.authenticated(&cookie).await;
+            let account = roblox::As { cookie: &cookie, proxy: Some(proxy.as_str()) };
+            let auth = rbx.authenticated(account).await;
             let robux = match &auth {
-                Ok((user_id, _, _)) => rbx.robux(&cookie, *user_id).await,
+                Ok((user_id, _, _)) => rbx.robux(account, *user_id).await,
                 Err(_) => None,
             };
             (id, auth, robux)
@@ -296,23 +349,23 @@ async fn accounts_check(state: State<'_, AppState>, ids: Vec<String>) -> Res<Vec
 /// Avatars (public) and each account's own presence.
 #[tauri::command]
 async fn accounts_info(state: State<'_, AppState>) -> Res<Value> {
-    let targets: Vec<(u64, String)> = state.with_vault(|vault| {
+    let targets: Vec<(u64, String, String)> = state.with_vault(|vault| {
         Ok(vault
             .accounts
             .iter()
             .filter(|a| a.status != "expired")
-            .map(|a| (a.user_id, a.cookie.clone()))
+            .map(|a| (a.user_id, a.cookie.clone(), a.proxy.clone()))
             .collect())
     })?;
-    let ids: Vec<u64> = targets.iter().map(|(id, _)| *id).collect();
+    let ids: Vec<u64> = targets.iter().map(|(id, _, _)| *id).collect();
     let rbx = state.rbx.clone();
     let (avatars, presences) = tokio::join!(
         rbx.headshots(&ids),
-        futures::future::join_all(targets.iter().map(|(id, cookie)| {
+        futures::future::join_all(targets.iter().map(|(id, cookie, proxy)| {
             let rbx = rbx.clone();
-            let cookie = cookie.clone();
+            let (cookie, proxy) = (cookie.clone(), proxy.clone());
             let id = *id;
-            async move { rbx.presence(&cookie, &[id]).await }
+            async move { rbx.presence(roblox::As { cookie: &cookie, proxy: Some(proxy.as_str()) }, &[id]).await }
         }))
     );
     let presence: HashMap<String, Value> = presences
@@ -355,10 +408,15 @@ async fn user_lookup(state: State<'_, AppState>, name: String) -> Res<Value> {
 async fn user_follow(state: State<'_, AppState>, name: String) -> Res<Value> {
     let (id, name, display) = state.rbx.user_by_name(&name).await?;
     let cookie = state.with_vault(|v| {
-        Ok(v.accounts.iter().find(|a| a.status != "expired").map(|a| a.cookie.clone()))
+        Ok(v.accounts.iter().find(|a| a.status != "expired").map(|a| (a.cookie.clone(), a.proxy.clone())))
     })?;
     let presence = match cookie {
-        Some(cookie) => state.rbx.presence(&cookie, &[id]).await.into_iter().next(),
+        Some((cookie, proxy)) => state
+            .rbx
+            .presence(roblox::As { cookie: &cookie, proxy: Some(proxy.as_str()) }, &[id])
+            .await
+            .into_iter()
+            .next(),
         None => None,
     };
     let avatar = state.rbx.headshots(&[id]).await.remove(&id);
@@ -414,7 +472,7 @@ fn launch(app: tauri::AppHandle, state: State<'_, AppState>, request: LaunchRequ
             return Err("A server ID looks like 8-4-4-4-12 hexadecimal digits".into());
         }
     }
-    let mut specs: Vec<(LaunchSpec, Option<String>)> = Vec::new();
+    let mut specs: Vec<(LaunchSpec, Option<(String, Option<String>)>)> = Vec::new();
     if request.sandbox > 0 {
         for n in 0..request.sandbox.min(16) {
             specs.push((
@@ -455,7 +513,8 @@ fn launch(app: tauri::AppHandle, state: State<'_, AppState>, request: LaunchRequ
                         game_name: target.game_name.clone(),
                         options: request.options.clone(),
                     },
-                    Some(account.cookie.clone()),
+                    // A stored proxy that no longer parses stops the launch (never direct).
+                    Some((account.cookie.clone(), account.proxy_config()?.map(|p| p.to_url()))),
                 ));
             }
             Ok(())
@@ -521,7 +580,11 @@ fn launch(app: tauri::AppHandle, state: State<'_, AppState>, request: LaunchRequ
         let mut launched = 0;
         let mut failed = 0;
         let mut first_id: Option<u32> = None;
-        for (index, (mut spec, cookie)) in specs.into_iter().enumerate() {
+        for (index, (mut spec, secrets)) in specs.into_iter().enumerate() {
+            let (cookie, proxy) = match secrets {
+                Some((cookie, proxy)) => (Some(cookie), proxy),
+                None => (None, None),
+            };
             if cancel.load(Ordering::Relaxed) {
                 break;
             }
@@ -546,7 +609,7 @@ fn launch(app: tauri::AppHandle, state: State<'_, AppState>, request: LaunchRequ
             spec.job_id = jobs[index].clone();
             let label = spec.label.clone();
             emit(launched, failed, false, &label, "");
-            match manager.spawn(spec, cookie) {
+            match manager.spawn(spec, cookie, proxy) {
                 Ok(id) => {
                     launched += 1;
                     first_id.get_or_insert(id);
@@ -778,6 +841,8 @@ pub fn run() {
             accounts_list,
             accounts_add,
             accounts_update,
+            accounts_set_proxy,
+            proxy_check,
             accounts_reorder,
             accounts_remove,
             accounts_check,

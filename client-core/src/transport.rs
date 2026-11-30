@@ -37,6 +37,9 @@ pub enum TransportError {
     StreamProtocolError,
     DatagramFailure,
     Routing(ChannelError),
+    /// The configured SOCKS5 proxy could not carry the game's UDP traffic.
+    /// The session fails instead of connecting directly.
+    Proxy(String),
 }
 
 impl std::fmt::Display for TransportError {
@@ -71,6 +74,7 @@ impl std::fmt::Display for TransportError {
             Self::StreamFailure => f.write_str("WebTransport reliable stream failed"),
             Self::DatagramFailure => f.write_str("WebTransport datagram failed"),
             Self::Routing(error) => write!(f, "invalid routing envelope: {error}"),
+            Self::Proxy(error) => write!(f, "proxy: {error}"),
         }
     }
 }
@@ -425,10 +429,13 @@ mod quinn_socket {
 
     /// A single-datagram socket adapter that inserts/removes the allocation's
     /// RUPP routing header. It binds only an ephemeral local UDP port and only
-    /// sends to the fixed allocation endpoint.
+    /// sends to the fixed allocation endpoint. With a SOCKS5 proxy, every
+    /// datagram is additionally wrapped for, and only exchanged with, the
+    /// proxy's UDP relay.
     pub struct RuppUdpSocket {
         io: Arc<UdpSocket>,
         route: Mutex<RuppTransport>,
+        relay: Option<crate::socks5::UdpAssociation>,
     }
 
     impl fmt::Debug for RuppUdpSocket {
@@ -440,14 +447,42 @@ mod quinn_socket {
     }
 
     impl RuppUdpSocket {
+        /// Bind for this process's proxy (`ROVE_PROXY`), or directly when none
+        /// is configured.
         pub async fn bind(allocation: &IssuedAllocation) -> Result<Arc<Self>, TransportError> {
+            let proxy = crate::socks5::process_proxy().map_err(TransportError::Proxy)?;
+            Self::bind_through(allocation, proxy).await
+        }
+
+        pub async fn bind_through(
+            allocation: &IssuedAllocation,
+            proxy: Option<&crate::socks5::ProxyConfig>,
+        ) -> Result<Arc<Self>, TransportError> {
             let route = RuppTransport::new(allocation)?;
-            let socket = std::net::UdpSocket::bind(if allocation.endpoint.is_ipv4() {
-                "0.0.0.0:0"
-            } else {
-                "[::]:0"
-            })
-            .map_err(|_| TransportError::InvalidEndpoint)?;
+            let relay = match proxy {
+                None => None,
+                Some(proxy) => {
+                    let proxy = proxy.clone();
+                    let association = tokio::task::spawn_blocking(move || {
+                        crate::socks5::udp_associate(&proxy, crate::socks5::HANDSHAKE_TIMEOUT)
+                    })
+                    .await
+                    .map_err(|_| TransportError::Proxy("UDP setup was interrupted".into()))?
+                    .map_err(|error| {
+                        TransportError::Proxy(format!(
+                            "the proxy could not relay the game's UDP traffic ({error}); \
+                             Roblox needs a SOCKS5 proxy with UDP support"
+                        ))
+                    })?;
+                    Some(association)
+                }
+            };
+            let ipv4 = match &relay {
+                Some(association) => association.relay().is_ipv4(),
+                None => allocation.endpoint.is_ipv4(),
+            };
+            let socket = std::net::UdpSocket::bind(if ipv4 { "0.0.0.0:0" } else { "[::]:0" })
+                .map_err(|_| TransportError::InvalidEndpoint)?;
             socket
                 .set_nonblocking(true)
                 .map_err(|_| TransportError::InvalidEndpoint)?;
@@ -455,7 +490,13 @@ mod quinn_socket {
             Ok(Arc::new(Self {
                 io: Arc::new(io),
                 route: Mutex::new(route),
+                relay,
             }))
+        }
+
+        /// The proxy relay datagrams go through, if any.
+        pub fn proxy_relay(&self) -> Option<SocketAddr> {
+            self.relay.as_ref().map(|association| association.relay())
         }
 
         pub fn stats(&self) -> TransportStats {
@@ -493,10 +534,17 @@ mod quinn_socket {
                 .route
                 .lock()
                 .map_err(|_| io::Error::other("RUPP state poisoned"))?;
-            let datagram = route
+            let mut datagram = route
                 .wrap_outgoing(transmit.destination, transmit.contents)
                 .map_err(to_io_error)?;
-            match self.io.try_send_to(&datagram, transmit.destination) {
+            let send_to = match &self.relay {
+                Some(association) => {
+                    datagram = crate::socks5::wrap_udp(transmit.destination, &datagram);
+                    association.relay()
+                }
+                None => transmit.destination,
+            };
+            match self.io.try_send_to(&datagram, send_to) {
                 Ok(written) if written == datagram.len() => {
                     route.record_send_success(transmit.contents.len());
                     Ok(())
@@ -527,13 +575,23 @@ mod quinn_socket {
                     Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
                     Err(error) => return Poll::Ready(Err(error)),
                 };
+                let envelope = match &self.relay {
+                    // Only the relay may talk to a proxied socket; anything
+                    // else is dropped like stray UDP.
+                    Some(association) if source != association.relay() => continue,
+                    Some(_) => match crate::socks5::unwrap_udp(&packet[..length]) {
+                        Ok((_, payload)) => payload,
+                        Err(_) => continue,
+                    },
+                    None => &packet[..length],
+                };
                 let inbound = match self
                     .route
                     .lock()
                     .map_err(|_| io::Error::other("RUPP state poisoned"))
                     .and_then(|mut route| {
                         route
-                            .unwrap_incoming(&packet[..length])
+                            .unwrap_incoming(envelope)
                             .map_err(to_io_error)
                     }) {
                     Ok(packet) => packet,
@@ -598,14 +656,21 @@ pub use quinn_socket::Socket as RuppUdpSocket;
 pub async fn create_quinn_endpoint(
     allocation: &IssuedAllocation,
 ) -> Result<(quinn::Endpoint, std::sync::Arc<RuppUdpSocket>), TransportError> {
-    let (endpoint, socket, _) = build_quinn_endpoint(allocation, None).await?;
+    let (endpoint, socket, _) = build_quinn_endpoint(allocation, None, process_proxy()?).await?;
     Ok((endpoint, socket))
+}
+
+/// This process's SOCKS5 proxy for game traffic (see `socks5`).
+#[cfg(feature = "transport")]
+fn process_proxy() -> Result<Option<&'static crate::socks5::ProxyConfig>, TransportError> {
+    crate::socks5::process_proxy().map_err(TransportError::Proxy)
 }
 
 #[cfg(feature = "transport")]
 async fn build_quinn_endpoint(
     allocation: &IssuedAllocation,
     delivery: Option<std::sync::Arc<delivery::DatagramDelivery>>,
+    proxy: Option<&crate::socks5::ProxyConfig>,
 ) -> Result<
     (
         quinn::Endpoint,
@@ -615,7 +680,7 @@ async fn build_quinn_endpoint(
     TransportError,
 > {
     allocation.validate()?;
-    let socket = RuppUdpSocket::bind(allocation).await?;
+    let socket = RuppUdpSocket::bind_through(allocation, proxy).await?;
     let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
     let certificate_failure = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
     let verifier = std::sync::Arc::new(PinnedServerVerifier {
@@ -679,7 +744,8 @@ pub async fn connect_quic(
     ),
     TransportError,
 > {
-    let (endpoint, socket, certificate_failure) = build_quinn_endpoint(allocation, None).await?;
+    let (endpoint, socket, certificate_failure) =
+        build_quinn_endpoint(allocation, None, process_proxy()?).await?;
     let server_name = allocation.endpoint.ip().to_string();
     let connection = endpoint
         .connect(allocation.endpoint, &server_name)
@@ -725,7 +791,25 @@ pub async fn connect_webtransport_with_delivery(
     ),
     TransportError,
 > {
-    let (endpoint, socket, certificate_failure) = build_quinn_endpoint(allocation, delivery).await?;
+    connect_webtransport_through(allocation, delivery, process_proxy()?).await
+}
+
+/// Like [`connect_webtransport_with_delivery`] with an explicit proxy
+/// (`None` = direct) instead of this process's `ROVE_PROXY`.
+#[cfg(feature = "transport")]
+pub async fn connect_webtransport_through(
+    allocation: &IssuedAllocation,
+    delivery: Option<std::sync::Arc<delivery::DatagramDelivery>>,
+    proxy: Option<&crate::socks5::ProxyConfig>,
+) -> Result<
+    (
+        quinn::Endpoint,
+        wtransport::Connection,
+        std::sync::Arc<RuppUdpSocket>,
+    ),
+    TransportError,
+> {
+    let (endpoint, socket, certificate_failure) = build_quinn_endpoint(allocation, delivery, proxy).await?;
     let client = wtransport::Endpoint::from_quinn_endpoint(endpoint.clone());
     let capabilities = format!("{:016x}", allocation.capabilities);
     let url = format!(
@@ -1064,6 +1148,55 @@ mod tests {
     #[cfg(feature = "transport")]
     #[tokio::test]
     async fn loopback_webtransport_uses_issued_certificate_pin_and_real_session() {
+        loopback_webtransport_session(None).await;
+    }
+
+    /// The same full session, with every datagram going through a SOCKS5 UDP
+    /// relay: the client socket must only ever talk to the relay.
+    #[cfg(feature = "transport")]
+    #[tokio::test]
+    async fn loopback_webtransport_runs_through_a_socks5_udp_relay() {
+        let proxy = crate::socks5::fake::start(crate::socks5::fake::Options { login: Some(("acct".into(), "pw".into())), udp: true });
+        let config = crate::socks5::ProxyConfig {
+            host: proxy.addr.ip().to_string(),
+            port: proxy.addr.port(),
+            username: Some("acct".into()),
+            password: Some("pw".into()),
+        };
+        let relay = loopback_webtransport_session(Some(config)).await;
+        assert_eq!(relay.map(|r| r.ip()), Some(proxy.addr.ip()));
+        let seen = proxy.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].0, 3, "one UDP ASSOCIATE and nothing else");
+    }
+
+    #[cfg(feature = "transport")]
+    #[tokio::test]
+    async fn proxied_transport_fails_closed_when_the_proxy_has_no_udp() {
+        let proxy = crate::socks5::fake::start(crate::socks5::fake::Options { login: None, udp: false });
+        let config = crate::socks5::ProxyConfig {
+            host: proxy.addr.ip().to_string(),
+            port: proxy.addr.port(),
+            username: None,
+            password: None,
+        };
+        let allocation = IssuedAllocation {
+            endpoint: "127.0.0.1:9".parse().unwrap(),
+            backend: std::net::Ipv4Addr::new(10, 0, 0, 1),
+            token: [0x45; 16],
+            certificate_sha256: vec![[7; 32]],
+            capabilities: 0x10_0000,
+        };
+        match connect_webtransport_through(&allocation, None, Some(&config)).await {
+            Err(TransportError::Proxy(message)) => assert!(message.contains("UDP"), "{message}"),
+            Err(other) => panic!("expected a proxy error, got {other:?}"),
+            Ok(_) => panic!("a TCP-only proxy must not produce a session"),
+        }
+    }
+
+    /// Runs the loopback session; returns the proxy relay the socket used.
+    #[cfg(feature = "transport")]
+    async fn loopback_webtransport_session(proxy: Option<crate::socks5::ProxyConfig>) -> Option<SocketAddr> {
         use crate::channels::{frame, reliable_header};
         use crate::transport::session::{
             receive_unreliable, send_unreliable, ReliableReceiver, ReliableSender,
@@ -1179,7 +1312,7 @@ mod tests {
             capabilities,
         };
         let delivery=std::sync::Arc::new(delivery::DatagramDelivery::default());
-        let (endpoint, connection, socket) = match connect_webtransport_with_delivery(&allocation,Some(delivery.clone())).await {
+        let (endpoint, connection, socket) = match connect_webtransport_through(&allocation,Some(delivery.clone()),proxy.as_ref()).await {
             Ok(connected) => connected,
             Err(error) => {
                 let server_outcome =
@@ -1254,6 +1387,7 @@ mod tests {
 
         relay_task.abort();
         server_task.await.unwrap();
+        socket.proxy_relay()
     }
 
     async fn rejection_fixture(bad_pin: bool) -> Result<(), TransportError> {

@@ -100,7 +100,7 @@ pub fn seed(version: &str) {
 
 fn fetch() -> Option<String> {
     let url = format!("https://{ENDPOINT_HOST}/v2/client-version/{PLATFORM}");
-    let agent = ureq::AgentBuilder::new()
+    let agent = crate::proxy::agent_builder()
         .timeout(Duration::from_secs(6))
         .build();
     let response = agent.get(url.as_str()).call().ok()?;

@@ -19,6 +19,10 @@ extern crate self as rove_client_core;
 #[allow(dead_code)]
 mod memory_budget;
 mod search;
+// The std-only SOCKS5 parser, to validate --proxy without linking the core.
+#[path = "../../client-core/src/socks5.rs"]
+#[allow(dead_code)]
+mod socks5;
 mod syntax;
 mod theme;
 mod ui;
@@ -36,7 +40,8 @@ const MAX_SESSION_SECONDS: u64 = 30 * 24 * 60 * 60;
 #[cfg(feature = "embedded-worker")]
 const _: () = assert!(MAX_SESSION_SECONDS == headless_luau::live_session::MAX_SESSION_SECONDS);
 
-const HELP: &str = "rove terminal — live RAM, game search, and Luau\n\n  terminal/run.sh [--credential-file FILE] [--place-id ID]\n  terminal/run.sh --offline\n\n  --seconds 1..2592000    session duration (default: 3600)\n  --lua-memory-mib 8..512 Luau allocator cap (default: 32)\n  --no-physics           disable own-character physics\n  --lightweight          omit visual/audio asset properties\n  --job-id UUID          join this public server of the place\n  --private-link URL     join a private server share link\n  --search NAME          print public Roblox search results\n  --images MODE          auto (default), blocks, off; kitty/iterm2/sixel override\n\n  Ctrl+K actions · F2 search · Alt+1/2/3 views · Ctrl+T theme · Ctrl+Q quit\n  Enter runs Luau · Alt+Enter adds a line · :run PATH loads a script\n\nWhole-client RAM uses a 128 MB soft budget, growing by 10 MB with a 10 MB buffer.\nThis includes the dashboard and is separate from the Luau script cap.\n\nSet ROVE_COOKIE_FILE or pass --credential-file. Cookies are never typed in the UI.";
+const HELP: &str = "rove terminal — live RAM, game search, and Luau\n\n  terminal/run.sh [--credential-file FILE] [--place-id ID]\n  terminal/run.sh --offline\n\n  --seconds 1..2592000    session duration (default: 3600)\n  --lua-memory-mib 8..512 Luau allocator cap (default: 32)\n  --no-physics           disable own-character physics\n  --lightweight          omit visual/audio asset properties\n  --job-id UUID          join this public server of the place\n  --private-link URL     join a private server share link\n  --proxy URL            SOCKS5 proxy for the session (needs UDP support)\n  --search NAME          print public Roblox search results\n  --images MODE          auto (default), blocks, off; kitty/iterm2/sixel override\n\n  Ctrl+K actions · F2 search · Alt+1/2/3 views · Ctrl+T theme · Ctrl+Q quit\n  Enter runs Luau · Alt+Enter adds a line · :run PATH loads a script\n\nWhole-client RAM uses a 128 MB soft budget, growing by 10 MB with a 10 MB buffer.\nThis includes the dashboard and is separate from the Luau script cap.\n\nSet ROVE_COOKIE_FILE or pass --credential-file. Cookies are never typed in the UI.
+ROVE_PROXY works like --proxy.";
 
 fn main() {
     if let Err(error) = run() {
@@ -96,6 +101,11 @@ fn run() -> Result<(), String> {
             "--search" => query = Some(args.next().ok_or("Missing search query")?),
             "--job-id" => {
                 options.job_id = Some(args.next().ok_or("Missing server (job) id")?)
+            }
+            "--proxy" => {
+                let raw = args.next().ok_or("Missing proxy (socks5://host:port)")?;
+                let proxy = socks5::ProxyConfig::parse(&raw).map_err(|e| e.to_string())?;
+                options.proxy = Some(proxy.to_url());
             }
             "--private-link" => {
                 target = Some(Target::PrivateLink(

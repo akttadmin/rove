@@ -100,7 +100,7 @@ fn state(lua: &Lua) -> StateRef {
     if let Some(state) = lua.app_data_ref::<StateRef>() {
         return state.clone();
     }
-    let agent = ureq::AgentBuilder::new()
+    let agent = crate::proxy::agent_builder()
         .timeout(Duration::from_secs(10))
         .redirects(0)
         .user_agent("Rove")

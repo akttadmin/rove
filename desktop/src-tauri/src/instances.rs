@@ -96,6 +96,8 @@ pub struct InstanceView {
     pub end_reason: Option<String>,
     pub failed: bool,
     pub rejoin_at: Option<u64>,
+    /// The proxy this client goes through (`host:port`), if any.
+    pub proxy: Option<String>,
     pub generation: u32,
     pub pending: usize,
     pub ram: Vec<u64>,
@@ -105,6 +107,7 @@ struct Instance {
     id: u32,
     spec: LaunchSpec,
     cookie: Option<String>,
+    proxy: Option<String>,
     user_name: Option<String>,
     display_name: Option<String>,
     user_id: Option<u64>,
@@ -191,6 +194,7 @@ impl Instance {
             end_reason: self.end_reason.clone(),
             failed: self.failed,
             rejoin_at: self.rejoin_at,
+            proxy: self.proxy.as_deref().and_then(|p| crate::socks5::ProxyConfig::parse(p).ok()).map(|p| p.redacted()),
             generation: self.generation,
             pending: self.pending.len(),
             ram: self.ram.iter().skip(skip).map(|(_, b)| *b).collect(),
@@ -296,7 +300,10 @@ impl Manager {
         self.autoexec_enabled.store(enabled, Ordering::Relaxed);
     }
 
-    pub fn spawn(self: &Arc<Self>, spec: LaunchSpec, cookie: Option<String>) -> Result<u32, String> {
+    /// Start a client. `proxy` (canonical SOCKS5 URL) reaches the worker in
+    /// `ROVE_PROXY`; the worker sends all of its traffic through it, and
+    /// fails rather than connecting directly.
+    pub fn spawn(self: &Arc<Self>, spec: LaunchSpec, cookie: Option<String>, proxy: Option<String>) -> Result<u32, String> {
         if !self.worker.is_file() {
             return Err(format!("The Rove client worker is missing ({})", self.worker.display()));
         }
@@ -311,6 +318,7 @@ impl Manager {
                 id,
                 spec,
                 cookie,
+                proxy,
                 user_name: None,
                 display_name: None,
                 user_id: None,
@@ -369,6 +377,11 @@ impl Manager {
         // server sent it out of order). Queue it until the object arrives
         // instead of stopping the Luau engine over it.
         command.env("ROVE_TOLERATE_UNKNOWN_SETS", "1");
+        // The account's proxy, or none: never inherit one from this app's environment.
+        match &inst.proxy {
+            Some(proxy) => command.env(crate::socks5::PROXY_ENV, proxy),
+            None => command.env_remove(crate::socks5::PROXY_ENV),
+        };
         command.arg("--worker").args([
             "--seconds",
             &spec.options.seconds().to_string(),
@@ -986,7 +999,7 @@ mod tests {
         let options = LaunchOptions { lightweight: false, physics: true, lua_memory_mib: 32, minutes: 1, auto_rejoin: false, endless: false };
         let id = manager
             .spawn(LaunchSpec { account_id: None, label: "sandbox".into(), sandbox: true, place_id: None, job_id: None,
-                private_link: None, game_name: Some("Local sandbox".into()), options }, None)
+                private_link: None, game_name: Some("Local sandbox".into()), options }, None, None)
             .unwrap();
         // Queued before Luau is ready, then flushed on readiness.
         let early = manager.execute(&[id], "print('queued early')");

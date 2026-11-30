@@ -25,6 +25,9 @@ export interface Account {
   checked_at: number;
   status: "valid" | "expired" | "unchecked" | string;
   robux: number | null;
+  /** host:port of the account's SOCKS5 proxy (never the password), or "". */
+  proxy: string;
+  proxy_auth: boolean;
 }
 
 export interface Presence {
@@ -61,6 +64,8 @@ export interface Instance {
   end_reason: string | null;
   failed: boolean;
   rejoin_at: number | null;
+  /** host:port of the SOCKS5 proxy this client uses, if any. */
+  proxy: string | null;
   generation: number;
   pending: number;
   ram: number[];

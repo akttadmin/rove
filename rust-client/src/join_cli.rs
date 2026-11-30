@@ -199,7 +199,11 @@ fn parse(args: &[String]) -> Result<Command, String> {
 /// Run an already parsed `auth` or `join` command. Parser validation and
 /// private-target file validation occur before any network access.
 pub fn run(args: &[String]) -> Result<Value, String> {
-    match parse(args)? {
+    let command = parse(args)?;
+    // ROVE_PROXY (SOCKS5) carries every connection of this process. A bad
+    // value stops here, before any network access, instead of going direct.
+    crate::proxy::check()?;
+    match command {
         Command::Auth { credential_file } => {
             let mut account = load_account(credential_file.as_ref())?;
             account.validate().map_err(|error| error.to_string())?;

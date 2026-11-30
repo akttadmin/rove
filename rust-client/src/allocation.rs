@@ -88,7 +88,7 @@ struct UreqTransport(ureq::Agent);
 impl UreqTransport {
     fn new() -> Self {
         Self(
-            ureq::AgentBuilder::new()
+            crate::proxy::agent_builder()
                 .timeout(Duration::from_secs(20))
                 .redirects(0)
                 .build(),

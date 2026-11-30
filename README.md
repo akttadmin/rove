@@ -31,6 +31,8 @@ rust-client/target/release/rove serve --snapshot tests/fixtures/world_snapshot.j
 
 the old c++ host stays in `runtime` for comparison with `--no-default-features`. it is not compiled by the normal build. some legacy compatibility helpers are still unported; [the migration notes](docs/rust-host.md) list the gaps and the local engine smoke command.
 
+accounts can each use their own socks5 proxy (with udp support). [proxy setup](docs/proxies.md) covers the desktop app, `ROVE_PROXY` and `--proxy`. changes are logged in [CHANGELOG.md](CHANGELOG.md).
+
 `--lightweight` is optional on live joins. it drops visual/audio asset properties to save ram, so scripts can't read those properties in that mode. this is still a work in progress.
 
 to run the rust tests:

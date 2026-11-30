@@ -22,6 +22,7 @@ export function Accounts() {
   const [selected, setSelected] = useState<string[]>([]);
   const [adding, setAdding] = useState(false);
   const [editing, setEditing] = useState<Account[] | null>(null);
+  const [proxying, setProxying] = useState<Account[] | null>(null);
   const [checking, setChecking] = useState(false);
 
   useEffect(() => {
@@ -120,6 +121,7 @@ export function Accounts() {
               <span className="mono muted" style={{ fontSize: 12 }}>{selected.length} selected</span>
               <button className="btn sm" onClick={() => launchSelected(selected)}><Icon name="play" size={12} /> launch</button>
               <button className="btn sm" onClick={() => setEditing(accounts.filter((a) => selected.includes(a.id)))}><Icon name="edit" size={13} /> edit</button>
+              <button className="btn sm" onClick={() => setProxying(accounts.filter((a) => selected.includes(a.id)))}><Icon name="shield" size={13} /> proxy</button>
               <button className="btn sm" onClick={() => checkAll(selected)}><Icon name="refresh" size={13} /> check</button>
               <button className="btn sm danger" onClick={() => remove(selected)}><Icon name="trash" size={13} /> remove</button>
             </motion.div>
@@ -166,7 +168,7 @@ export function Accounts() {
                         <span className="acc-name ellipsis">{accountLabel(a)}</span>
                         {a.alias && <span className="faint ellipsis" style={{ fontSize: 12.5 }}>{a.display_name}</span>}
                       </div>
-                      <div className="mono faint ellipsis" style={{ fontSize: 11.5 }}>@{a.name} · {a.user_id}{a.note ? ` · ${a.note}` : ""}</div>
+                      <div className="mono faint ellipsis" style={{ fontSize: 11.5 }}>@{a.name} · {a.user_id}{a.proxy ? ` · via ${a.proxy}` : ""}{a.note ? ` · ${a.note}` : ""}</div>
                     </div>
                   </div>
                   <span className="muted ellipsis">{a.group || <span className="faint">—</span>}</span>
@@ -182,6 +184,7 @@ export function Accounts() {
                   <span className="row-actions">
                     <button className={`iconbtn ${a.favorite ? "on" : ""}`} onClick={() => toggleFav(a)} title="Favorite"><Icon name={a.favorite ? "starFill" : "star"} size={15} /></button>
                     <button className="iconbtn" onClick={() => launchSelected([a.id])} title="Launch"><Icon name="play" size={13} /></button>
+                    <button className={`iconbtn ${a.proxy ? "on" : ""}`} onClick={() => setProxying([a])} title={a.proxy ? `Proxy: ${a.proxy}` : "Assign a proxy"}><Icon name="shield" size={14} /></button>
                     <button className="iconbtn" onClick={() => setEditing([a])} title="Edit"><Icon name="edit" size={15} /></button>
                   </span>
                 </Reorder.Item>
@@ -192,6 +195,7 @@ export function Accounts() {
         </div>
       )}
       <AddAccounts open={adding} onClose={() => setAdding(false)} groups={groups} />
+      <ProxyAccounts targets={proxying} onClose={() => setProxying(null)} />
       <EditAccounts targets={editing} onClose={() => setEditing(null)} groups={groups} onRemove={(ids) => { setEditing(null); void remove(ids); }} />
     </div>
   );
@@ -202,6 +206,7 @@ function AddAccounts({ open, onClose, groups }: { open: boolean; onClose: () => 
   const refreshInfo = useStore((s) => s.refreshAccountInfo);
   const [text, setText] = useState("");
   const [group, setGroup] = useState("");
+  const [proxy, setProxy] = useState("");
   const [busy, setBusy] = useState(false);
   const [results, setResults] = useState<{ ok: boolean; name?: string; display_name?: string; error?: string; updated?: boolean }[] | null>(null);
   const cookies = text.split(/\n+/).map((l) => l.trim()).filter(Boolean);
@@ -218,7 +223,7 @@ function AddAccounts({ open, onClose, groups }: { open: boolean; onClose: () => 
     setBusy(true);
     tourEmit({ type: "account-checking" });
     try {
-      const res = await call<typeof results>("accounts_add", { cookies, group: group.trim() || null });
+      const res = await call<typeof results>("accounts_add", { cookies, group: group.trim() || null, proxy: proxy.trim() || null });
       setResults(res);
       tourEmit({ type: "account-results", results: (res ?? []).map((r) => ({ ok: r.ok, name: r.display_name || r.name, error: r.error })) });
       setAccounts(await call<Account[]>("accounts_list"));
@@ -247,6 +252,10 @@ function AddAccounts({ open, onClose, groups }: { open: boolean; onClose: () => 
         <input className="input" list="rove-groups" value={group} onChange={(e) => setGroup(e.target.value)} placeholder="e.g. alts" />
         <datalist id="rove-groups">{groups.map((g) => <option key={g} value={g} />)}</datalist>
       </label>
+      <label className="field">
+        <span>SOCKS5 proxy (optional)</span>
+        <input className="input mono" value={proxy} onChange={(e) => setProxy(e.target.value)} placeholder="socks5://user:pass@host:1080" spellCheck={false} data-native-cursor />
+      </label>
       <div className="note-row">
         <Icon name="shield" size={14} />
         <span>Cookies are encrypted with AES-256-GCM; the key is stored in your macOS Keychain. They're only ever sent to roblox.com.</span>
@@ -259,6 +268,86 @@ function AddAccounts({ open, onClose, groups }: { open: boolean; onClose: () => 
               <span className="grow ellipsis">{r.ok ? <>{r.display_name} <span className="faint mono">@{r.name}</span>{r.updated && <span className="faint"> · sign-in updated</span>}</> : r.error}</span>
             </div>
           ))}
+        </div>
+      )}
+    </Modal>
+  );
+}
+
+type ProxyCheck = { ok: boolean; proxy: string; ms: number | null; udp: boolean; error: string | null };
+
+/** Assign SOCKS5 proxies: one per line, given to the accounts in order (cycling). */
+function ProxyAccounts({ targets, onClose }: { targets: Account[] | null; onClose: () => void }) {
+  const setAccounts = useStore((s) => s.setAccounts);
+  const toast = useStore((s) => s.toast);
+  const [text, setText] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [check, setCheck] = useState<ProxyCheck | null>(null);
+  const [checking, setChecking] = useState(false);
+  const single = targets?.length === 1 ? targets[0] : null;
+  const lines = text.split(/\n+/).map((l) => l.trim()).filter(Boolean);
+  useEffect(() => {
+    if (targets) { setText(""); setCheck(null); }
+  }, [targets]);
+  const save = async (proxies: string[]) => {
+    if (!targets) return;
+    setBusy(true);
+    try {
+      setAccounts(await call<Account[]>("accounts_set_proxy", { ids: targets.map((t) => t.id), proxies }));
+      toast("ok", proxies.length ? `Proxy assigned to ${targets.length} account${targets.length > 1 ? "s" : ""}` : "Proxy removed", "Applies from each account's next launch");
+      onClose();
+    } catch (e) {
+      toast("error", "Proxy not saved", errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const test = async () => {
+    setChecking(true);
+    setCheck(null);
+    try {
+      setCheck(await call<ProxyCheck>("proxy_check", lines[0] ? { proxy: lines[0] } : { id: single?.id }));
+    } catch (e) {
+      setCheck({ ok: false, proxy: "", ms: null, udp: false, error: errorText(e) });
+    } finally {
+      setChecking(false);
+    }
+  };
+  const current = targets?.filter((t) => t.proxy) ?? [];
+  return (
+    <Modal open={!!targets} onClose={onClose} width={600}
+      title={single ? `Proxy for ${accountLabel(single)}` : `Proxies for ${targets?.length} accounts`}
+      subtitle={single
+        ? (single.proxy ? `Currently via ${single.proxy}${single.proxy_auth ? " (with login)" : ""}.` : "Currently connecting directly.")
+        : "One proxy per line, assigned in order. Fewer proxies than accounts? They repeat."}
+      footer={<>
+        {current.length > 0 && <button className="btn ghost danger" style={{ marginRight: "auto" }} disabled={busy} onClick={() => save([])}><Icon name="x" size={14} /> remove proxy</button>}
+        <button className="btn ghost" disabled={checking || (!lines[0] && !single?.proxy)} onClick={test}>
+          <Icon name="refresh" size={13} className={checking ? "spin" : ""} /> {checking ? "testing…" : "test"}
+        </button>
+        <button className="btn ghost" onClick={onClose}>cancel</button>
+        <button className="btn primary" disabled={!lines.length || busy} onClick={() => save(lines)}>save</button>
+      </>}>
+      <textarea className="textarea" rows={single ? 2 : 5} value={text} onChange={(e) => setText(e.target.value)} spellCheck={false} data-native-cursor
+        placeholder={"socks5://user:pass@host:1080\nhost:1080:user:pass"} />
+      <div className="note-row">
+        <Icon name="shield" size={14} />
+        <span>
+          SOCKS5 only. Everything the account's client sends goes through its proxy: sign-in, joining, scripts and game traffic. If the proxy fails, the client fails too and won't fall back to your own connection.
+          Roblox game traffic is UDP, so the proxy needs UDP support (many residential proxies are TCP-only). Proxy logins are kept in the encrypted vault.
+        </span>
+      </div>
+      {check && (
+        <div className="results">
+          <div className="row result">
+            <span style={{ color: check.ok && check.udp ? "var(--green)" : check.ok ? "var(--amber, #e8c391)" : "var(--red)" }}>
+              <Icon name={check.ok ? "check" : "x"} size={14} />
+            </span>
+            <span className="grow ellipsis">
+              {check.ok ? <>Reached Roblox via <span className="mono">{check.proxy}</span> in {check.ms} ms · UDP {check.udp ? "supported" : "not supported"}</> : check.error}
+            </span>
+          </div>
+          {check.ok && check.error && <div className="faint" style={{ fontSize: 12.5, padding: "4px 0 0 24px" }}>{check.error}</div>}
         </div>
       )}
     </Modal>

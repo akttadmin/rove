@@ -31,6 +31,9 @@ pub struct Options {
     pub lightweight: bool,
     /// A specific public server (job id) of the target place.
     pub job_id: Option<String>,
+    /// SOCKS5 proxy for the session (canonical `socks5h://` URL). Handed to
+    /// the worker in `ROVE_PROXY`, never on its command line.
+    pub proxy: Option<String>,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -41,6 +44,7 @@ impl Default for Options {
             physics: true,
             lightweight: false,
             job_id: None,
+            proxy: None,
         }
     }
 }
@@ -106,6 +110,9 @@ impl Backend {
         }
         if let Some(job) = &options.job_id {
             command.args(["--job-id", job]);
+        }
+        if let Some(proxy) = &options.proxy {
+            command.env(crate::socks5::PROXY_ENV, proxy);
         }
         let mut child = command
             .stdin(Stdio::piped())
@@ -403,6 +410,10 @@ fn join(
     cancel: &CancellationToken,
 ) -> Result<Value, String> {
     control.update(json!({"phase":"authenticating"}));
+    // Before any network use: a bad proxy stops the join instead of going direct.
+    if let Some(proxy) = headless_luau::proxy::check()? {
+        control.emit(json!({"kind":"notice","message":format!("Connecting through SOCKS5 proxy {proxy}")}));
+    }
     control.emit(json!({"kind":"notice","message":"Checking the saved Roblox session…"}));
     let mut account = match options.credential_file {
         Some(path) => AccountSession::from_private_file(path),

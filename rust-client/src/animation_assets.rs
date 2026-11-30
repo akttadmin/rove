@@ -153,7 +153,7 @@ impl AnimationAssetBackend {
                 .and_then(|p| fs::canonicalize(p).ok())
                 .filter(|p| p.is_dir()),
             account: account.map(Mutex::new),
-            cdn: ureq::AgentBuilder::new()
+            cdn: crate::proxy::agent_builder()
                 .timeout(Duration::from_secs(12))
                 .redirects(0)
                 .build(),

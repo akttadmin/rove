@@ -31,6 +31,7 @@ let accounts: Account[] = [
   id: `acc${i + 1}`, user_id: 1_000_000 + i * 7919, name: name as string, display_name: display as string, alias: "", note: "",
   group: group as string, color: color as string, favorite: fav as boolean, order: i, added_at: Date.now() - (i + 2) * 86400e3,
   checked_at: Date.now() - (i + 1) * 3600e3, status: i === 5 ? "expired" : "valid", robux: robux as number | null,
+  proxy: i === 1 || i === 2 ? `203.0.113.${10 + i}:1080` : "", proxy_auth: i === 1,
 }));
 
 let scripts: ScriptMeta[] = [
@@ -63,7 +64,7 @@ function makeInstance(label: string, accountId: string | null, game: GameCard | 
     user_id: acc?.user_id ?? null, place_id: game?.place_id ?? null, job_id: null, private: false,
     game_name: sandbox ? "Local sandbox" : game?.name ?? null, phase: "", status: "starting", luau_ready: false,
     rss: 0, peak: 0, cpu: 0, rtt_ms: null, active_jobs: 0, started_at: Date.now() - age, connected_at: null,
-    ended_at: null, end_reason: null, failed: false, rejoin_at: null, generation: 1, pending: 0, ram: [],
+    ended_at: null, end_reason: null, failed: false, rejoin_at: null, proxy: acc?.proxy || null, generation: 1, pending: 0, ram: [],
     _t0: Date.now() - age, _target: 26e6 + Math.random() * 30e6,
   };
 }
@@ -133,6 +134,14 @@ function strip(i: Instance & { _t0?: number; _target?: number }): Instance {
   return { ...rest, ram: [...rest.ram] };
 }
 
+/** The host:port the real backend would show for a pasted proxy line. */
+function mockProxy(raw: string | null | undefined): string {
+  const text = (raw ?? "").trim().replace(/^socks5h?:\/\//i, "");
+  if (!text) return "";
+  const host = text.includes("@") ? text.slice(text.lastIndexOf("@") + 1) : text.split(":").slice(0, 2).join(":");
+  return host.replace(/\/$/, "");
+}
+
 function details(placeId: number): GameDetails {
   const g = GAMES.find((x) => x.place_id === placeId) ?? { ...GAMES[0], place_id: placeId, name: `Place ${placeId}` };
   return {
@@ -170,7 +179,7 @@ export async function mockCall(cmd: string, a: Record<string, any>): Promise<unk
         if (text.length < 100 || /\s/.test(text)) return { index: i, ok: false, error: "That doesn't look like a .ROBLOSECURITY cookie" };
         if (/EXPIRED/.test(text)) return { index: i, ok: false, error: "Roblox says this sign-in has expired" };
         const n = accounts.length + 1;
-        const acc: Account = { id: `acc${Date.now()}${i}`, user_id: 2_000_000 + n, name: `wizard_apprentice${n}`, display_name: `Apprentice ${n}`, alias: "", note: "", group: a.group ?? "", color: "", favorite: false, order: n, added_at: Date.now(), checked_at: Date.now(), status: "valid", robux: 0 };
+        const acc: Account = { id: `acc${Date.now()}${i}`, user_id: 2_000_000 + n, name: `wizard_apprentice${n}`, display_name: `Apprentice ${n}`, alias: "", note: "", group: a.group ?? "", color: "", favorite: false, order: n, added_at: Date.now(), checked_at: Date.now(), status: "valid", robux: 0, proxy: mockProxy(a.proxy as string | null), proxy_auth: /@/.test(String(a.proxy ?? "")) };
         accounts = [...accounts, acc];
         return { index: i, ok: true, name: acc.name, display_name: acc.display_name, user_id: acc.user_id, updated: false };
       });
@@ -178,6 +187,23 @@ export async function mockCall(cmd: string, a: Record<string, any>): Promise<unk
     case "accounts_update":
       accounts = accounts.map((x) => ((a.ids as string[]).includes(x.id) ? { ...x, ...a.patch } : x));
       return accounts;
+    case "accounts_set_proxy": {
+      const lines = (a.proxies as string[]).map((l) => l.trim()).filter(Boolean);
+      const ids = a.ids as string[];
+      accounts = accounts.map((x) => {
+        const i = ids.indexOf(x.id);
+        if (i < 0) return x;
+        const line = lines.length ? lines[i % lines.length] : "";
+        return { ...x, proxy: mockProxy(line), proxy_auth: /@|:.*:.*:/.test(line) };
+      });
+      return accounts;
+    }
+    case "proxy_check": {
+      await new Promise((r) => setTimeout(r, 700));
+      const proxy = a.proxy ? mockProxy(a.proxy as string) : accounts.find((x) => x.id === a.id)?.proxy ?? "";
+      const udp = !proxy.startsWith("203.0.113.12");
+      return { ok: true, proxy, ms: 140 + Math.round(Math.random() * 90), udp, error: udp ? null : "This proxy doesn't relay UDP, so it can sign in but can't carry a game session" };
+    }
     case "accounts_remove":
       accounts = accounts.filter((x) => !(a.ids as string[]).includes(x.id));
       return accounts;
